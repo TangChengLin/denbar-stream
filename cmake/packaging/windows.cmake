@@ -1,6 +1,14 @@
 # windows specific packaging
 install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
 
+# Keep operational verification and public contracts with the Windows package.
+# These rules only copy files; service changes remain explicit operator steps.
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION "." COMPONENT assets)
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/tools/denbar/"
+        DESTINATION "tools/denbar" COMPONENT assets FILES_MATCHING PATTERN "*.ps1")
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/docs/denbar/"
+        DESTINATION "docs/denbar" COMPONENT assets FILES_MATCHING PATTERN "*.md" PATTERN "*.json")
+
 # Hardening: include zlib1.dll (loaded via LoadLibrary() in openssl's libcrypto.a)
 install(FILES "${ZLIB}" DESTINATION "." COMPONENT application)
 

@@ -130,28 +130,18 @@ endif()
 
 list(APPEND PLATFORM_TARGET_FILES ${NVENC_SOURCES})
 
-# Embed build provenance in one translation unit rather than inferring it from
-# the report collector's checkout. Unknown source metadata remains explicit.
-set(DENBAR_SOURCE_JSON "null")
-set(DENBAR_DIRTY_JSON "null")
-if(GIT_EXECUTABLE)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_SOURCE_DIR}" rev-parse HEAD
-            OUTPUT_VARIABLE DENBAR_SOURCE_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE DENBAR_GIT_RESULT)
-    if(DENBAR_GIT_RESULT EQUAL 0 AND DENBAR_SOURCE_COMMIT MATCHES "^[0-9a-f]+$")
-        set(DENBAR_SOURCE_JSON "\"${DENBAR_SOURCE_COMMIT}\"")
-        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_SOURCE_DIR}" status --porcelain --untracked-files=normal --ignore-submodules=all
-                OUTPUT_VARIABLE DENBAR_SOURCE_CHANGES RESULT_VARIABLE DENBAR_STATUS_RESULT)
-        if(DENBAR_STATUS_RESULT EQUAL 0)
-            if(DENBAR_SOURCE_CHANGES STREQUAL "")
-                set(DENBAR_DIRTY_JSON "false")
-            else()
-                set(DENBAR_DIRTY_JSON "true")
-            endif()
-        endif()
-    endif()
-endif()
-file(SHA256 "${CMAKE_SOURCE_DIR}/docs/denbar/dependencies.lock.json" DENBAR_LOCK_HASH)
-configure_file("${CMAKE_SOURCE_DIR}/cmake/denbar-build-info.cpp.in" "${CMAKE_BINARY_DIR}/denbar-build-info.cpp" @ONLY)
+# Refresh provenance before every compile graph; configure_file changes the
+# translation unit only when the observed fingerprint actually changes.
+add_custom_target(denbar_build_info
+        COMMAND "${CMAKE_COMMAND}"
+                "-DDENBAR_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+                "-DDENBAR_BINARY_DIR=${CMAKE_BINARY_DIR}"
+                "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+                -P "${CMAKE_SOURCE_DIR}/cmake/denbar-build-info.cmake"
+        BYPRODUCTS "${CMAKE_BINARY_DIR}/denbar-build-info.cpp"
+        COMMENT "Refreshing Denbar source provenance"
+        VERBATIM)
+list(APPEND SUNSHINE_TARGET_DEPENDENCIES denbar_build_info)
 
 set(SUNSHINE_TARGET_FILES
         "${CMAKE_BINARY_DIR}/denbar-build-info.cpp"

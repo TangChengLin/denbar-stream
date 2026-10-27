@@ -180,6 +180,8 @@ namespace denbar {
   std::string host_runtime::begin_run() {
     std::lock_guard lock(mutex_);
     diagnostics_.run_id = new_id();
+    run_started_ = std::chrono::steady_clock::now();
+    diagnostics_.stage_timing.emplace();
     const auto profile = store_.status().active;
     diagnostics_.profile_revision = profile ? profile->revision : "";
     diagnostics_.requested_media.reset();
@@ -196,6 +198,9 @@ namespace denbar {
       return;
     }
     diagnostics_.requested_media = std::move(request);
+    if (diagnostics_.stage_timing && !diagnostics_.stage_timing->negotiated_us) {
+      diagnostics_.stage_timing->negotiated_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - run_started_).count();
+    }
     diagnostics_.stage = "negotiated";
   }
 
@@ -206,6 +211,9 @@ namespace denbar {
     }
     diagnostics_.encoder_configuration = std::move(media);
     diagnostics_.codec_implementation = std::move(codec);
+    if (diagnostics_.stage_timing && !diagnostics_.stage_timing->encoder_created_us) {
+      diagnostics_.stage_timing->encoder_created_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - run_started_).count();
+    }
     diagnostics_.stage = "encoder_created";
   }
 
@@ -216,6 +224,9 @@ namespace denbar {
     }
     diagnostics_.stage = std::move(stage);
     diagnostics_.error = std::move(reason);
+    if (diagnostics_.stage_timing && !diagnostics_.stage_timing->error_us) {
+      diagnostics_.stage_timing->error_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - run_started_).count();
+    }
   }
 
   std::string host_runtime::management_json() const {

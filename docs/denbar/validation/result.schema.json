@@ -1,0 +1,1082 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TangChengLin/denbar-stream/result.schema.json",
+  "title": "Denbar phase-one correlated observation report",
+  "description": "Observed measurements and explicit unknowns; this report does not certify a hardware mode.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "observedAtUtc",
+    "collector",
+    "server",
+    "client",
+    "selection",
+    "media",
+    "measurements",
+    "evidence",
+    "qualification",
+    "pipeline"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "runId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{32}$"
+    },
+    "observedAtUtc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "collector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceCommit",
+        "sourceDirty",
+        "dependenciesSha256"
+      ],
+      "properties": {
+        "sourceCommit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "sourceDirty": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "dependenciesSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceCommit",
+        "sourceDirty",
+        "dependenciesSha256",
+        "binarySha256",
+        "profileRevision",
+        "hardwareInventorySha256",
+        "hardware"
+      ],
+      "properties": {
+        "sourceCommit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "sourceDirty": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "dependenciesSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "binarySha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "profileRevision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "hardwareInventorySha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hardware": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "os",
+            "cpu",
+            "ramBytes",
+            "gpus",
+            "displays"
+          ],
+          "properties": {
+            "os": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "caption",
+                "version",
+                "build",
+                "architecture"
+              ],
+              "properties": {
+                "caption": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 512
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 512
+                },
+                "build": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 512
+                },
+                "architecture": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 512
+                }
+              }
+            },
+            "cpu": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "cores",
+                "logicalProcessors"
+              ],
+              "properties": {
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 512
+                },
+                "cores": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "logicalProcessors": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            },
+            "ramBytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "gpus": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "maxItems": 64,
+              "items": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "driverVersion",
+                  "driverDate",
+                  "status",
+                  "actualEncoder",
+                  "adapterId",
+                  "vendorId",
+                  "deviceId"
+                ],
+                "properties": {
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "driverVersion": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "driverDate": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "status": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "actualEncoder": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "adapterId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "vendorId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "deviceId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  }
+                }
+              }
+            },
+            "displays": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "maxItems": 64,
+              "items": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "outputId",
+                  "width",
+                  "height",
+                  "refreshHz",
+                  "source",
+                  "monitor",
+                  "targetId",
+                  "refreshNumerator",
+                  "refreshDenominator",
+                  "active",
+                  "evidence"
+                ],
+                "properties": {
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "outputId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "width": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "height": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "refreshHz": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "source": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "monitor": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  },
+                  "targetId": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "refreshNumerator": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "refreshDenominator": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "active": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "evidence": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "client": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "version",
+        "sourceCommit",
+        "dependenciesSha256",
+        "presenter",
+        "reportSha256"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "standard-moonlight",
+            "rk3576-moonlight-embedded",
+            "denbar-shell"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "sourceCommit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "dependenciesSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "presenter": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "backend",
+            "qpa",
+            "owner",
+            "fourcc",
+            "modifier"
+          ],
+          "properties": {
+            "backend": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            },
+            "qpa": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            },
+            "owner": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            },
+            "fourcc": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            },
+            "modifier": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            }
+          }
+        },
+        "reportSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestedEncoder",
+        "actualEncoder",
+        "captureBackend",
+        "captureAdapter",
+        "encodeAdapter",
+        "outputId",
+        "captureAdapterId",
+        "encodeAdapterId",
+        "error",
+        "hardware"
+      ],
+      "properties": {
+        "requestedEncoder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "actualEncoder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "captureBackend": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "captureAdapter": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "encodeAdapter": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "outputId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "captureAdapterId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "encodeAdapterId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "hardware": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requested",
+        "encoderConfiguration",
+        "codecImplementation",
+        "parsedBitstream"
+      ],
+      "properties": {
+        "requested": {
+          "$ref": "#/$defs/media"
+        },
+        "encoderConfiguration": {
+          "$ref": "#/$defs/media"
+        },
+        "codecImplementation": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "parsedBitstream": {
+          "type": "null"
+        }
+      }
+    },
+    "measurements": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "layers",
+        "stageLatency",
+        "inputToPhoton",
+        "clockCalibration"
+      ],
+      "properties": {
+        "layers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "captured",
+            "encoded",
+            "received",
+            "decoded",
+            "submitted",
+            "presented",
+            "physical"
+          ],
+          "properties": {
+            "captured": {
+              "$ref": "#/$defs/layer"
+            },
+            "encoded": {
+              "$ref": "#/$defs/layer"
+            },
+            "received": {
+              "$ref": "#/$defs/layer"
+            },
+            "decoded": {
+              "$ref": "#/$defs/layer"
+            },
+            "submitted": {
+              "$ref": "#/$defs/layer"
+            },
+            "presented": {
+              "$ref": "#/$defs/layer"
+            },
+            "physical": {
+              "$ref": "#/$defs/layer"
+            }
+          }
+        },
+        "stageLatency": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "clockDomain",
+            "reservedUs",
+            "negotiatedUs",
+            "encoderCreatedUs",
+            "errorUs"
+          ],
+          "properties": {
+            "clockDomain": {
+              "const": "server-steady"
+            },
+            "reservedUs": {
+              "const": 0
+            },
+            "negotiatedUs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "encoderCreatedUs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "errorUs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        },
+        "inputToPhoton": {
+          "type": "null"
+        },
+        "clockCalibration": {
+          "type": "null"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "diagnosticsSha256",
+        "frameSamplesSha256"
+      ],
+      "properties": {
+        "diagnosticsSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "frameSamplesSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "qualification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "reason",
+        "g3ThirtyMinutes",
+        "thermalTwoHours",
+        "menuTransitions100",
+        "reconnects20"
+      ],
+      "properties": {
+        "status": {
+          "const": "Pending"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "g3ThirtyMinutes": {
+          "type": "null"
+        },
+        "thermalTwoHours": {
+          "type": "null"
+        },
+        "menuTransitions100": {
+          "type": "null"
+        },
+        "reconnects20": {
+          "type": "null"
+        }
+      }
+    },
+    "pipeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stage",
+        "error"
+      ],
+      "properties": {
+        "stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        }
+      }
+    }
+  },
+  "$defs": {
+    "distribution": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "unit",
+        "sampleCount",
+        "sampleDefinition",
+        "method",
+        "min",
+        "max",
+        "p50",
+        "p95",
+        "p99"
+      ],
+      "properties": {
+        "unit": {
+          "const": "ms"
+        },
+        "sampleCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sampleDefinition": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "method": {
+          "const": "nearest-rank"
+        },
+        "min": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p50": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p95": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p99": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clockDomain",
+        "startNs",
+        "endNs",
+        "boundary",
+        "distinctFrames",
+        "duplicates",
+        "drops",
+        "dropDefinition",
+        "invalidSamples",
+        "invalidLatencySamples",
+        "outOfOrder",
+        "distinctFps",
+        "latencyMs",
+        "frameIntervalMs",
+        "frameIdSource"
+      ],
+      "properties": {
+        "clockDomain": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "startNs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "endNs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "boundary": {
+          "const": "[start,end)"
+        },
+        "distinctFrames": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "duplicates": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "drops": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "dropDefinition": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "invalidSamples": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "invalidLatencySamples": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "outOfOrder": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "distinctFps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "latencyMs": {
+          "$ref": "#/$defs/distribution"
+        },
+        "frameIntervalMs": {
+          "$ref": "#/$defs/distribution"
+        },
+        "frameIdSource": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        }
+      }
+    },
+    "layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "reason",
+        "windows"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "unknown",
+            "observed"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/window"
+          }
+        }
+      }
+    },
+    "media": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "codec",
+        "width",
+        "height",
+        "targetFps",
+        "bitrateKbps"
+      ],
+      "properties": {
+        "codec": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "targetFps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "bitrateKbps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

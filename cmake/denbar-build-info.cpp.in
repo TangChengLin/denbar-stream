@@ -6,7 +6,7 @@
 
 namespace denbar {
   /**
-   * @brief Read immutable build provenance embedded at CMake configuration time.
+   * @brief Read immutable build provenance embedded before the compile graph runs.
    * @return JSON object with source revision, tracked/untracked dirty state and dependency-lock digest.
    */
   std::string build_info_json() {

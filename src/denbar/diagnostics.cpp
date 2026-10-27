@@ -53,12 +53,19 @@ namespace denbar {
   std::string serialize_diagnostics(const diagnostic_snapshot_t &snapshot) {
     using json = nlohmann::json;
     const auto &selection = snapshot.selection;
+    const auto offset = [](const std::optional<int64_t> &value) -> json {
+      return value ? json(*value) : json(nullptr);
+    };
+    json timing = nullptr;
+    if (snapshot.stage_timing) {
+      timing = {{"clockDomain", "server-steady"}, {"reservedUs", 0}, {"negotiatedUs", offset(snapshot.stage_timing->negotiated_us)}, {"encoderCreatedUs", offset(snapshot.stage_timing->encoder_created_us)}, {"errorUs", offset(snapshot.stage_timing->error_us)}};
+    }
     const auto media = [](const std::optional<mode_request_t> &value) -> json {
       if (!value) {
         return nullptr;
       }
       return {{"codec", value->codec}, {"width", value->width}, {"height", value->height}, {"targetFps", value->fps}, {"bitrateKbps", value->bitrate_kbps}};
     };
-    return json {{"build", json::parse(build_info_json())}, {"schemaVersion", snapshot.schema_version}, {"runId", snapshot.run_id}, {"profileRevision", snapshot.profile_revision}, {"selection", {{"requestedEncoder", selection.requested_encoder}, {"actualEncoder", selection.actual_encoder}, {"captureBackend", selection.capture_backend}, {"captureAdapter", selection.capture_adapter}, {"encodeAdapter", selection.encode_adapter}, {"outputId", selection.output_id}, {"captureAdapterId", selection.capture_adapter_id}, {"encodeAdapterId", selection.encode_adapter_id}, {"hardware", selection.hardware}, {"error", selection.error}}}, {"requestedMedia", media(snapshot.requested_media)}, {"encoderConfiguration", media(snapshot.encoder_configuration)}, {"codecImplementation", snapshot.codec_implementation}, {"stage", snapshot.stage}, {"error", snapshot.error}}.dump(2);
+    return json {{"build", json::parse(build_info_json())}, {"schemaVersion", snapshot.schema_version}, {"runId", snapshot.run_id}, {"profileRevision", snapshot.profile_revision}, {"selection", {{"requestedEncoder", selection.requested_encoder}, {"actualEncoder", selection.actual_encoder}, {"captureBackend", selection.capture_backend}, {"captureAdapter", selection.capture_adapter}, {"encodeAdapter", selection.encode_adapter}, {"outputId", selection.output_id}, {"captureAdapterId", selection.capture_adapter_id}, {"encodeAdapterId", selection.encode_adapter_id}, {"hardware", selection.hardware}, {"error", selection.error}}}, {"requestedMedia", media(snapshot.requested_media)}, {"encoderConfiguration", media(snapshot.encoder_configuration)}, {"codecImplementation", snapshot.codec_implementation}, {"stageTiming", timing}, {"stage", snapshot.stage}, {"error", snapshot.error}}.dump(2);
   }
 }  // namespace denbar

@@ -74,6 +74,36 @@ protected:
   }
 };
 
+TEST_F(DenbarHost, StageTimingsUseOneRunClockAndIgnoreRepeatedOrStaleCallbacks) {
+  denbar::host_runtime host(path, gate, []() {
+  });
+  host.initialize();
+  host.record_error("startup", "probe failed");
+  EXPECT_TRUE(nlohmann::json::parse(host.diagnostics_json())["stageTiming"].is_null());
+  const auto first = host.begin_run();
+  const auto reserved = nlohmann::json::parse(host.diagnostics_json())["stageTiming"];
+  EXPECT_EQ(reserved["clockDomain"], "server-steady");
+  EXPECT_EQ(reserved["reservedUs"], 0);
+  EXPECT_TRUE(reserved["negotiatedUs"].is_null());
+  const denbar::mode_request_t media {"hevc", 1920, 1080, 60, 20000};
+  host.record_request(media, first);
+  host.record_encoder(media, "hevc_qsv", first);
+  host.record_error("transport", "closed", first);
+  const auto observed = nlohmann::json::parse(host.diagnostics_json())["stageTiming"];
+  EXPECT_GE(observed["negotiatedUs"].get<int64_t>(), 0);
+  EXPECT_GE(observed["encoderCreatedUs"].get<int64_t>(), observed["negotiatedUs"].get<int64_t>());
+  EXPECT_GE(observed["errorUs"].get<int64_t>(), observed["encoderCreatedUs"].get<int64_t>());
+  host.record_request(media, first);
+  host.record_encoder(media, "hevc_qsv", first);
+  host.record_error("transport", "closed again", first);
+  EXPECT_EQ(nlohmann::json::parse(host.diagnostics_json())["stageTiming"], observed);
+  host.begin_run();
+  host.record_request(media, first);
+  host.record_encoder(media, "hevc_qsv", first);
+  host.record_error("transport", "stale", first);
+  EXPECT_EQ(nlohmann::json::parse(host.diagnostics_json())["stageTiming"], reserved);
+}
+
 TEST_F(DenbarHost, AllActualListenersAndEncoderMustBeReadyBeforeOpeningAdmission) {
   denbar::host_runtime host(path, gate, [&]() {
     ++restarts;

@@ -4,6 +4,9 @@
  */
 #pragma once
 
+// standard includes
+#include <chrono>
+
 // local includes
 #include "../config.h"
 #include "diagnostics.h"
@@ -138,6 +141,7 @@ namespace denbar {
     std::function<void()> restart_;  ///< Existing platform mechanism, not a new service manager.
     mutable std::mutex mutex_;  ///< Protects diagnostics and readiness aggregation.
     diagnostic_snapshot_t diagnostics_;  ///< Typed observations only.
+    std::chrono::steady_clock::time_point run_started_;  ///< Clock origin valid only when stage_timing exists.
     unsigned readiness_ {};  ///< Each required component contributes one bit.
     bool initialized_ {};  ///< Startup recovery has completed once.
     bool startup_done_ {};  ///< Terminal startup state prevents stale readiness confirmations.

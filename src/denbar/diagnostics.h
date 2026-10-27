@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
 #include <optional>
 
 // local includes
@@ -29,6 +30,15 @@ namespace denbar {
   };
 
   /**
+   * @brief First stage observations in microseconds since reservation on one server steady clock.
+   */
+  struct stage_timing_t {
+    std::optional<int64_t> negotiated_us;  ///< First complete media request, not network latency.
+    std::optional<int64_t> encoder_created_us;  ///< First successful encoder creation, not frame presentation.
+    std::optional<int64_t> error_us;  ///< First reported error in this run; absent until observed.
+  };
+
+  /**
    * @brief Whitelisted diagnostic information suitable for authenticated management export.
    */
   struct diagnostic_snapshot_t {
@@ -39,6 +49,7 @@ namespace denbar {
     std::optional<mode_request_t> requested_media;  ///< Original RTSP media request before overhead adjustments.
     std::optional<mode_request_t> encoder_configuration;  ///< Successful encoder settings, not measured presentation throughput.
     std::string codec_implementation;  ///< Created codec implementation, for example hevc_qsv.
+    std::optional<stage_timing_t> stage_timing;  ///< One run's first event offsets; null before reservation.
     std::string stage;  ///< Latest pipeline stage observed for this run.
     std::string error;  ///< Latest credential-free error.
   };

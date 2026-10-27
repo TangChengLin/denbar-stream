@@ -15,6 +15,7 @@
 #include <fstream>
 #include <new>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -47,6 +48,8 @@
 #include "config.h"
 #include "confighttp.h"
 #include "crypto.h"
+#include "denbar/host.h"
+#include "denbar/listener.h"
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
@@ -1253,7 +1256,18 @@ namespace confighttp {
 
     print_req(request);
 
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+    const auto cleanup = denbar::session_gate().begin_cancel();
+    if (!cleanup) {
+      response->write(SimpleWeb::StatusCode::client_error_conflict, "Configuration is busy");
+      return;
+    }
+    auto release_cleanup = util::fail_guard([&] {
+      denbar::session_gate().end_config_update(*cleanup);
+    });
+    rtsp_stream::terminate_sessions();
     proc::proc.terminate();
+    display_device::revert_configuration();
 
     nlohmann::json output_tree;
     output_tree["status"] = true;
@@ -1368,16 +1382,13 @@ namespace confighttp {
       nlohmann::json output_tree;
       std::string uuid = input_tree.value("uuid", "");
       bool enabled = input_tree.value("enabled", true);
+      std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
       output_tree["status"] = nvhttp::set_client_enabled(uuid, enabled);
 
       if (!enabled && output_tree["status"]) {
         auto cert = nvhttp::get_cert_by_uuid(uuid);
         if (!cert.empty()) {
           rtsp_stream::terminate_sessions_by_cert(cert);
-        }
-
-        if (rtsp_stream::session_count() == 0 && proc::proc.running() > 0) {
-          proc::proc.terminate();
         }
       }
 
@@ -1424,11 +1435,13 @@ namespace confighttp {
       nlohmann::json output_tree;
       const nlohmann::json input_tree = nlohmann::json::parse(ss);
       const std::string uuid = input_tree.value("uuid", "");
+      std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+      const auto cert = nvhttp::get_cert_by_uuid(uuid);
       const bool removed = nvhttp::unpair_client(uuid);
       output_tree["status"] = removed;
 
-      if (removed && nvhttp::get_all_clients().empty()) {
-        proc::proc.terminate();
+      if (removed && !cert.empty()) {
+        rtsp_stream::terminate_sessions_by_cert(cert);
       }
 
       send_response(response, output_tree);
@@ -1457,12 +1470,34 @@ namespace confighttp {
 
     print_req(request);
 
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+    const auto cleanup = denbar::session_gate().begin_cancel();
+    if (!cleanup) {
+      response->write(SimpleWeb::StatusCode::client_error_conflict, "Configuration is busy");
+      return;
+    }
+    auto release_cleanup = util::fail_guard([&] {
+      denbar::session_gate().end_config_update(*cleanup);
+    });
     nvhttp::erase_all_clients();
+    rtsp_stream::terminate_sessions();
     proc::proc.terminate();
+    display_device::revert_configuration();
 
     nlohmann::json output_tree;
     output_tree["status"] = true;
     send_response(response, output_tree);
+  }
+
+  /**
+   * @brief Project profile authority into the existing configuration key vocabulary.
+   * @param profile Immutable startup policy.
+   * @return Supported Sunshine keys with string values matching the configuration API.
+   */
+  nlohmann::json denbar_config_values(const denbar::profile_t &profile) {
+    auto video = config::video;
+    denbar::overlay_profile(video, profile);
+    return {{"capture", video.capture}, {"encoder", video.encoder}, {"adapter_name", video.adapter_name}, {"output_name", video.output_name}, {"hevc_mode", std::to_string(video.hevc_mode)}, {"av1_mode", std::to_string(video.av1_mode)}};
   }
 
   /**
@@ -1489,8 +1524,150 @@ namespace confighttp {
     for (auto &[name, value] : vars) {
       output_tree[name] = std::move(value);
     }
+    if (const auto profile = denbar::active_profile()) {
+      output_tree.update(denbar_config_values(*profile));
+    }
 
     send_response(response, output_tree);
+  }
+
+  /**
+   * @brief Send a non-cacheable Denbar management response through existing HTTPS.
+   * @param response Response stream.
+   * @param code HTTP result.
+   * @param json Serialized, credential-free response body.
+   * @param download Whether to download the public host capability manifest.
+   */
+  void send_denbar_response(const resp_https_t &response, SimpleWeb::StatusCode code, const std::string &json, bool download = false) {
+    SimpleWeb::CaseInsensitiveMultimap headers {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}, {"X-Frame-Options", "DENY"}, {"Content-Security-Policy", "frame-ancestors 'none';"}};
+    if (download) {
+      headers.emplace("Content-Disposition", "attachment; filename=host-profile.json");
+    }
+    response->write(code, json, headers);
+  }
+
+  /**
+   * @brief Return profile, busy state and actual observations using existing administrator authentication.
+   * @param response Response stream.
+   * @param request Authenticated request.
+   * @api_examples{/api/denbar/profiles|:| GET|:| null}
+   */
+  void getDenbarProfiles(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto host = denbar::get_host_runtime();
+    if (!host) {
+      send_denbar_response(response, SimpleWeb::StatusCode::server_error_service_unavailable, R"({"error":"profile store unavailable"})");
+      return;
+    }
+    send_denbar_response(response, SimpleWeb::StatusCode::success_ok, host->management_json());
+  }
+
+  /**
+   * @brief Stage a complete profile after authentication, CSRF, revision and shared admission checks.
+   * @param response Response stream; acceptance precedes requesting a controlled restart.
+   * @param request JSON object containing expectedRevision and profile.
+   * @api_examples{/api/denbar/profiles/apply|:| POST|:| {"expectedRevision":"revision","profile":{}}}
+   */
+  void applyDenbarProfile(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request) || !check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!validate_csrf_token(response, request, get_client_id(request))) {
+      return;
+    }
+    const auto host = denbar::get_host_runtime();
+    if (!host) {
+      send_denbar_response(response, SimpleWeb::StatusCode::server_error_service_unavailable, R"({"error":"profile store unavailable"})");
+      return;
+    }
+    if (request->content.size() > 1024 * 1024) {
+      bad_request(response, "profile request too large");
+      return;
+    }
+    try {
+      std::vector<std::set<std::string>> object_keys;
+      const auto input = nlohmann::json::parse(request->content.string(), [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value) {
+        if (depth > 16) {
+          throw std::invalid_argument("profile request nesting too deep");
+        }
+        if (event == nlohmann::json::parse_event_t::object_start) {
+          object_keys.emplace_back();
+        }
+        if (event == nlohmann::json::parse_event_t::key && !object_keys.back().insert(value.get<std::string>()).second) {
+          throw std::invalid_argument("duplicate profile request field");
+        }
+        if (event == nlohmann::json::parse_event_t::object_end) {
+          object_keys.pop_back();
+        }
+        return true;
+      });
+      if (!input.is_object() || input.size() != 2 || !input.contains("expectedRevision") || !input["expectedRevision"].is_string() || input["expectedRevision"].get_ref<const std::string &>().size() > 256 || !input.contains("profile") || !input["profile"].is_object()) {
+        bad_request(response, "expected expectedRevision and profile");
+        return;
+      }
+      const auto result = host->apply(input["profile"].dump(), input["expectedRevision"].get<std::string>());
+      if (!result) {
+        const auto &error = result.error();
+        auto status = SimpleWeb::StatusCode::client_error_bad_request;
+        if (error == "revision_conflict" || error == "host busy" || error == "configuration startup or restart pending" || error == "profile changed outside transaction") {
+          status = SimpleWeb::StatusCode::client_error_conflict;
+        } else if (error.starts_with("cannot ")) {
+          status = SimpleWeb::StatusCode::server_error_internal_server_error;
+        } else if (error == "profile store unavailable" || error == "platform restart is unavailable") {
+          status = SimpleWeb::StatusCode::server_error_service_unavailable;
+        }
+        send_denbar_response(response, status, nlohmann::json {{"error", error}}.dump());
+        return;
+      }
+      send_denbar_response(response, SimpleWeb::StatusCode::success_accepted, nlohmann::json {{"profileRevision", *result}, {"restartPending", true}}.dump());
+      // A disconnected HTTP client must not leave an accepted durable change
+      // stranded. The platform restart is requested after either send outcome.
+      response->send([host](const SimpleWeb::error_code &) {
+        host->request_restart();
+      });
+    } catch (const nlohmann::json::exception &) {
+      bad_request(response, "invalid profile request JSON");
+    } catch (const std::invalid_argument &error) {
+      bad_request(response, error.what());
+    }
+  }
+
+  /**
+   * @brief Download only enabled capabilities; pairing keys and administration credentials are never included.
+   * @param response Response stream.
+   * @param request Authenticated request.
+   * @api_examples{/api/denbar/host-profile|:| GET|:| null}
+   */
+  void exportDenbarHostProfile(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto profile = denbar::active_profile();
+    if (!profile) {
+      send_denbar_response(response, SimpleWeb::StatusCode::client_error_conflict, R"({"error":"no active Denbar profile"})");
+      return;
+    }
+    send_denbar_response(response, SimpleWeb::StatusCode::success_ok, denbar::export_host_profile(*profile, http::unique_id), true);
+  }
+
+  /**
+   * @brief Return the typed server run snapshot without inferring physical presentation performance.
+   * @param response Response stream.
+   * @param request Authenticated request.
+   * @api_examples{/api/denbar/diagnostics|:| GET|:| null}
+   */
+  void getDenbarDiagnostics(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto host = denbar::get_host_runtime();
+    if (!host) {
+      send_denbar_response(response, SimpleWeb::StatusCode::server_error_service_unavailable, R"({"error":"profile store unavailable"})");
+      return;
+    }
+    send_denbar_response(response, SimpleWeb::StatusCode::success_ok, host->diagnostics_json());
   }
 
   /**
@@ -1539,6 +1716,15 @@ namespace confighttp {
       return;
     }
 
+    const auto token = denbar::session_gate().begin_config_update();
+    if (!token) {
+      send_denbar_response(response, SimpleWeb::StatusCode::client_error_conflict, R"({"error":"host busy"})");
+      return;
+    }
+    auto release = util::fail_guard([&]() {
+      denbar::session_gate().end_config_update(*token);
+    });
+
     print_req(request);
 
     std::stringstream ss;
@@ -1548,7 +1734,21 @@ namespace confighttp {
       std::stringstream config_stream;
       nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
+      if (!input_tree.is_object()) {
+        bad_request(response, "expected configuration object");
+        return;
+      }
+      const auto profile = denbar::active_profile();
+      const auto authoritative = profile ? denbar_config_values(*profile) : nlohmann::json::object();
       for (const auto &[k, v] : input_tree.items()) {
+        if (profile && denbar::profile_manages_key(k)) {
+          const auto requested = v.is_string() ? v.get<std::string>() : v.dump();
+          if (!v.is_null() && requested != authoritative.at(k).get<std::string>()) {
+            send_denbar_response(response, SimpleWeb::StatusCode::client_error_conflict, R"({"error":"profile owns these video settings; apply a Denbar profile"})");
+            return;
+          }
+          continue;
+        }
         if (v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
           continue;
         }
@@ -1557,7 +1757,20 @@ namespace confighttp {
         // we should migrate the config file to straight JSON and get rid of all this nonsense
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+      if (profile) {
+        // Preserve the user's underlying video settings for disabling or rolling
+        // back the profile. Only the effective management view is overlaid.
+        const auto original = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+        for (const auto &[name, value] : original) {
+          if (denbar::profile_manages_key(name)) {
+            config_stream << name << " = " << value << '\n';
+          }
+        }
+      }
+      if (!denbar::write_profile_file(config::sunshine.config_file, config_stream.str())) {
+        send_denbar_response(response, SimpleWeb::StatusCode::server_error_internal_server_error, R"({"error":"configuration write failed"})");
+        return;
+      }
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {
@@ -2007,8 +2220,19 @@ namespace confighttp {
 
     print_req(request);
 
-    // We may not return from this call
-    platf::restart();
+    const auto host = denbar::get_host_runtime();
+    if (!host) {
+      send_denbar_response(response, SimpleWeb::StatusCode::server_error_service_unavailable, nlohmann::json {{"error", "Denbar runtime unavailable"}}.dump());
+      return;
+    }
+    if (const auto prepared = host->prepare_restart(); !prepared) {
+      send_denbar_response(response, SimpleWeb::StatusCode::client_error_conflict, nlohmann::json {{"error", prepared.error()}}.dump());
+      return;
+    }
+    send_denbar_response(response, SimpleWeb::StatusCode::success_accepted, nlohmann::json {{"restartPending", true}}.dump());
+    response->send([host](const boost::system::error_code &) {
+      host->request_restart();
+    });
   }
 
   /**
@@ -2493,6 +2717,10 @@ namespace confighttp {
     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
     server.resource["^/api/clients/update$"]["POST"] = updateClient;
     server.resource["^/api/config$"]["GET"] = getConfig;
+    server.resource["^/api/denbar/profiles$"]["GET"] = getDenbarProfiles;
+    server.resource["^/api/denbar/profiles/apply$"]["POST"] = applyDenbarProfile;
+    server.resource["^/api/denbar/host-profile$"]["GET"] = exportDenbarHostProfile;
+    server.resource["^/api/denbar/diagnostics$"]["GET"] = getDenbarDiagnostics;
     server.resource["^/api/config$"]["POST"] = saveConfig;
     server.resource["^/api/configLocale$"]["GET"] = getLocale;
     server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
@@ -2524,21 +2752,28 @@ namespace confighttp {
     const auto display_addr = net::get_bind_address_url_host();
 
     auto accept_and_run = [&](auto *https_server) {
-      try {
+      denbar::guard_listener([&] {
         platf::set_thread_name("confighttp::tcp");
-        https_server->start([&display_addr](const unsigned short port) {
+        https_server->start([&display_addr, shutdown_event](const unsigned short port) {
           BOOST_LOG(info) << "Configuration UI available at [https://"sv << display_addr << ":" << port << "]";
+          if (!shutdown_event->peek()) {
+            if (const auto host = denbar::get_host_runtime()) {
+              host->ready(denbar::ready_component_e::management);
+            }
+          }
         });
-      } catch (boost::system::system_error &err) {
-        // It's possible the exception gets thrown after calling server->stop() from a different thread
-        if (shutdown_event->peek()) {
-          return;
-        }
-
-        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
-        shutdown_event->raise(true);
-        return;
-      }
+      },
+                             [&] {
+                               return shutdown_event->peek();
+                             },
+                             [&] {
+                               if (const auto host = denbar::get_host_runtime()) {
+                                 host->startup_failed("management HTTPS listener failed");
+                               }
+                             },
+                             [&] {
+                               shutdown_event->raise(true);
+                             });
     };
     std::jthread tcp {accept_and_run, &server};
 

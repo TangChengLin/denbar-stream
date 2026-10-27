@@ -15,6 +15,47 @@
 
 static_assert(!std::is_convertible_v<std::uint32_t, safe::queue_t<int>>);
 
+namespace {
+  /** @brief Align-sensitive resource whose ownership can be observed without shared globals. */
+  struct alignas(64) shared_resource_t {
+    std::shared_ptr<int> resource;  ///< Counts how many initialized contexts remain alive.
+  };
+}  // namespace
+
+TEST(ThreadSafeShared, InitializationFailureAndExceptionReleaseResourcesBeforeRetry) {
+  auto resource = std::make_shared<int>(42);
+  int attempt = 0;
+  int shutdowns = 0;
+  auto shared = safe::make_shared<shared_resource_t>([&](auto &context) {
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&context) % alignof(shared_resource_t), 0u);
+    context.resource = resource;
+    if (++attempt == 1) {
+      return -1;
+    }
+    if (attempt == 2) {
+      throw std::runtime_error("initialization failure");
+    }
+    return 0;
+  },
+                                                     [&](auto &) {
+                                                       ++shutdowns;
+                                                     });
+  EXPECT_FALSE(shared.ref());
+  EXPECT_EQ(resource.use_count(), 1);
+  EXPECT_THROW(static_cast<void>(shared.ref()), std::runtime_error);
+  EXPECT_EQ(resource.use_count(), 1);
+  {
+    auto first = shared.ref();
+    auto second = shared.ref();
+    EXPECT_TRUE(first);
+    EXPECT_TRUE(second);
+    EXPECT_EQ(resource.use_count(), 2);
+    EXPECT_EQ(attempt, 3);
+  }
+  EXPECT_EQ(shutdowns, 1);
+  EXPECT_EQ(resource.use_count(), 1);
+}
+
 /**
  * @brief Const event inspection observes state transitions without consuming the pending value.
  */

@@ -23,6 +23,7 @@
   #include "src/boost_process_compat.h"
 #endif
 #include "src/config.h"
+#include "src/denbar/hardware.h"
 #include "src/logging.h"
 #include "src/thread_safe.h"
 #include "src/utility.h"
@@ -577,6 +578,7 @@ namespace platf {
    * @brief Base interface for hardware or software frame conversion.
    */
   struct encode_device_t {
+    denbar::device_identity_t device_identity;  ///< Actual encode device identity, empty until queried.
     virtual ~encode_device_t() = default;
 
     /**
@@ -700,6 +702,10 @@ namespace platf {
    */
   class display_t {
   public:
+    denbar::device_identity_t device_identity;  ///< Actual capture device identity, independent of configuration.
+    std::string capture_backend;  ///< Instantiated capture implementation.
+    std::string output_id;  ///< Output name queried from the capture output.
+    bool adapter_name_ambiguous {};  ///< Multiple enumerated adapters share this device description.
     /**
      * @brief Callback for when a new image is ready.
      * When display has a new image ready or a timeout occurs, this callback will be called with the image.

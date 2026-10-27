@@ -773,6 +773,25 @@
     "title": "Browse",
     "up": "Up"
   },
+  "denbar": {
+    "title": "Denbar host profiles",
+    "not_measured": "Allowed modes are requests. Experimental modes have not passed hardware qualification; neither a request nor a successful restart proves performance.",
+    "requested_encoder": "Requested encoder",
+    "actual_encoder": "Observed encoder",
+    "revision": "Active revision",
+    "mode": "Media combination",
+    "bitrate": "Maximum bitrate",
+    "qualification": "Qualification and evidence",
+    "busy": "A connection or configuration transaction occupies the host. Applying a profile is unavailable.",
+    "editor": "Profile JSON (schema version 1)",
+    "apply": "Apply and restart",
+    "refresh": "Reload current profile",
+    "export": "Download host-profile.json",
+    "invalid_json": "The editor does not contain valid JSON.",
+    "stale": "The host profile changed. Reload it before applying, then export updated capabilities to the client.",
+    "restart_failed": "The new revision was not confirmed after restart. Inspect the service log and rollback status before retrying.",
+    "applied": "The new profile is loaded. Download the updated host-profile.json for the client. Media performance still requires qualification."
+  },
   "welcome": {
     "confirm_password": "Confirm password",
     "create_creds": "Before Getting Started, we need you to make a new username and password for accessing the Web UI.",

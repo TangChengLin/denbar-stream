@@ -47,6 +47,9 @@
                 {{ $t('navbar.troubleshoot') }}
               </RouterLink>
             </li>
+            <li class="nav-item">
+              <RouterLink class="nav-link" to="/denbar">{{ $t('denbar.title') }}</RouterLink>
+            </li>
           </ul>
           <ul class="navbar-nav ms-auto mb-2 mb-lg-0">
             <li class="nav-item">

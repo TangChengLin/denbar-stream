@@ -12,6 +12,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -29,6 +30,7 @@
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/crypto.h>
+#include <src/denbar/host.h>
 #include <src/httpcommon.h>
 #include <src/network.h>
 #include <src/nvhttp.h>
@@ -342,6 +344,12 @@ protected:
     server->resource["^/pairing-test$"]["GET"] = confighttp::getPendingPairings;
     server->resource["^/pairing-test$"]["POST"] = confighttp::savePin;
     server->resource["^/portal-token-reset-test$"]["POST"] = confighttp::resetPortalToken;
+    server->resource["^/api/denbar/profiles$"]["GET"] = confighttp::getDenbarProfiles;
+    server->resource["^/api/denbar/profiles/apply$"]["POST"] = confighttp::applyDenbarProfile;
+    server->resource["^/api/denbar/host-profile$"]["GET"] = confighttp::exportDenbarHostProfile;
+    server->resource["^/api/denbar/diagnostics$"]["GET"] = confighttp::getDenbarDiagnostics;
+    server->resource["^/api/config$"]["POST"] = confighttp::saveConfig;
+    server->resource["^/api/config$"]["GET"] = confighttp::getConfig;
     server->default_resource["GET"] = confighttp::getFallbackPage;
 
     // Start server
@@ -2063,3 +2071,216 @@ TEST_F(BrowseDirectoryTest, GetWindowsDrives_EntriesHaveCorrectFormat) {
   }
 }
 #endif
+/**
+ * @brief Real HTTPS management requests against an isolated Denbar runtime and profile directory.
+ */
+class DenbarConfigHttpTest: public ConfigHttpTest {
+protected:
+  std::shared_ptr<denbar::host_runtime> previous_host;  ///< Restore process-global test state.
+  std::shared_ptr<denbar::host_runtime> host;  ///< Runtime receiving real HTTP requests.
+  std::string saved_config_file;  ///< Preserve the previously selected Sunshine configuration path.
+  std::filesystem::path profile_path;  ///< Test-owned Denbar policy.
+  nlohmann::json profile;  ///< Valid editable profile.
+  std::atomic<int> restarts {};  ///< Observable platform restart boundary.
+  denbar::lease_token_t transport {};  ///< Test transport released during teardown even after assertions fail.
+
+  /**
+   * @brief Start the existing HTTPS fixture and install an independent policy runtime.
+   */
+  void SetUp() override {
+    ConfigHttpTest::SetUp();
+    previous_host = denbar::get_host_runtime();
+    saved_config_file = config::sunshine.config_file;
+    config::sunshine.config_file = (test_web_dir / "sunshine.conf").string();
+    std::ofstream(config::sunshine.config_file) << "# retained configuration\nencoder = software\n";
+    std::ofstream(test_web_dir / "pairing-sentinel", std::ios::binary) << "private pairing bytes\n";
+    profile_path = test_web_dir / "denbar-profiles.json";
+    profile = nlohmann::json::parse(R"({"schemaVersion":1,"id":"lab","revision":"old","capture":"ddx","encoder":"quicksync","adapterName":"","outputId":"","requireHardware":true,"allowExperimental":true,"allowedModes":[{"codec":"hevc","width":1920,"height":1080,"fps":60,"maxBitrateKbps":40000,"qualification":"Experimental","qualificationId":""}]})");
+    std::ofstream(profile_path) << nlohmann::json {{"schemaVersion", 1}, {"activeProfileId", "lab"}, {"profiles", {profile}}}.dump();
+    host = std::make_shared<denbar::host_runtime>(profile_path, denbar::session_gate(), [this]() {
+      ++restarts;
+    });
+    ASSERT_NE(host->initialize().active, nullptr);
+    for (const auto component : {denbar::ready_component_e::video, denbar::ready_component_e::http, denbar::ready_component_e::https, denbar::ready_component_e::rtsp, denbar::ready_component_e::management}) {
+      host->ready(component);
+    }
+    denbar::set_host_runtime(host);
+    server->resource["^/api/restart$"]["POST"] = confighttp::restart;
+  }
+
+  /**
+   * @brief Stop HTTP first, then release all policy handles and verify private bytes before cleanup.
+   */
+  void TearDown() override {
+    server->stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+    denbar::session_gate().release(transport);
+    EXPECT_EQ(read_test_file(test_web_dir / "pairing-sentinel"), "private pairing bytes\n");
+    denbar::set_host_runtime(previous_host);
+    host.reset();
+    config::sunshine.config_file = saved_config_file;
+    ConfigHttpTest::TearDown();
+  }
+
+  /**
+   * @brief Read independent filesystem evidence.
+   *
+   * @param path Test file.
+   * @return Exact bytes.
+   */
+  static std::string read_test_file(const std::filesystem::path &path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), {}};
+  }
+
+  /**
+   * @brief Use existing HTTP authentication and an allowed Origin.
+   *
+   * @return Headers for JSON mutation.
+   */
+  SimpleWeb::CaseInsensitiveMultimap headers() {
+    return {{"Authorization", create_auth_header("testuser", "testpass")}, {"Content-Type", "application/json"}, {"Origin", std::format("https://localhost:{}", port)}};
+  }
+
+  /**
+   * @brief Construct the optimistic concurrency request.
+   *
+   * @param revision Observed active revision.
+   * @return Request bytes.
+   */
+  std::string body(std::string revision = "old") {
+    return nlohmann::json {{"expectedRevision", revision}, {"profile", profile}}.dump();
+  }
+};
+
+TEST_F(DenbarConfigHttpTest, AuthenticationAndCsrfFailuresNeverWriteOrRestart) {
+  const auto before = read_test_file(profile_path);
+  for (const auto *route : {"/api/denbar/profiles", "/api/denbar/host-profile", "/api/denbar/diagnostics"}) {
+    EXPECT_EQ(client->request("GET", route)->status_code, "401 Unauthorized");
+  }
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", body(), {{"Content-Type", "application/json"}})->status_code, "401 Unauthorized");
+  auto foreign = headers();
+  foreign.erase("Origin");
+  foreign.emplace("Origin", "https://example.invalid");
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", body(), foreign)->status_code, "400 Bad Request");
+  EXPECT_EQ(read_test_file(profile_path), before);
+  EXPECT_EQ(restarts, 0);
+  EXPECT_FALSE(std::filesystem::exists(profile_path.string() + ".journal"));
+}
+
+TEST_F(DenbarConfigHttpTest, OrdinaryRestartCannotInterruptOrRaceAStream) {
+  transport = *denbar::session_gate().reserve("active-client");
+  ASSERT_TRUE(denbar::session_gate().activate(transport));
+  EXPECT_EQ(client->request("POST", "/api/restart", "{}", headers())->status_code, "409 Conflict");
+  EXPECT_EQ(restarts, 0);
+  denbar::session_gate().release(transport);
+  EXPECT_EQ(client->request("POST", "/api/restart", "{}", headers())->status_code, "202 Accepted");
+  for (int attempt = 0; attempt < 100 && restarts.load() == 0; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(restarts, 1);
+  EXPECT_FALSE(denbar::session_gate().reserve("late-client"));
+}
+
+TEST_F(DenbarConfigHttpTest, RejectsStaleMalformedAndBusyMutationsWithoutSideEffects) {
+  const auto before = read_test_file(profile_path);
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", "broken", headers())->status_code, "400 Bad Request");
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", R"({"expectedRevision":1,"profile":{}})", headers())->status_code, "400 Bad Request");
+  const auto stale = client->request("POST", "/api/denbar/profiles/apply", body("stale"), headers());
+  EXPECT_EQ(stale->status_code, "409 Conflict");
+  EXPECT_TRUE(stale->content.string().contains("revision_conflict"));
+  const auto lease = denbar::session_gate().reserve("paired-client");
+  ASSERT_TRUE(lease);
+  transport = *lease;
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", body(), headers())->status_code, "409 Conflict");
+  ASSERT_TRUE(denbar::session_gate().activate(transport));
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", body(), headers())->status_code, "409 Conflict");
+  EXPECT_EQ(read_test_file(profile_path), before);
+  EXPECT_EQ(restarts, 0);
+}
+
+TEST_F(DenbarConfigHttpTest, SuccessfulApplyIsPendingAndPreservesUserConfigAndPairing) {
+  const auto config_before = read_test_file(config::sunshine.config_file);
+  const auto response = client->request("POST", "/api/denbar/profiles/apply", body(), headers());
+  EXPECT_EQ(response->status_code, "202 Accepted");
+  auto json = nlohmann::json::parse(response->content.string());
+  EXPECT_EQ(json["restartPending"], true);
+  EXPECT_NE(json["profileRevision"], "old");
+  EXPECT_EQ(read_test_file(config::sunshine.config_file), config_before);
+  for (int attempt = 0; attempt < 100 && restarts.load() == 0; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(restarts, 1);
+  EXPECT_FALSE(denbar::session_gate().reserve("client"));
+  json = nlohmann::json::parse(client->request("GET", "/api/denbar/profiles", "", headers())->content.string());
+  EXPECT_EQ(json["activeProfile"]["revision"], "old");
+  EXPECT_EQ(json["restartPending"], true);
+}
+
+TEST_F(DenbarConfigHttpTest, ExportContainsOnlyEnabledCapabilitiesAndDiagnosticsRemainCredentialFree) {
+  const auto response = client->request("GET", "/api/denbar/host-profile", "", headers());
+  EXPECT_EQ(response->status_code, "200 OK");
+  auto json = nlohmann::json::parse(response->content.string());
+  EXPECT_EQ(json.size(), 4);
+  EXPECT_EQ(json["profileRevision"], "old");
+  ASSERT_EQ(json["allowedModes"].size(), 1);
+  EXPECT_EQ(json["allowedModes"][0]["qualification"], "Experimental");
+  EXPECT_EQ(response->header.find("Content-Disposition")->second, "attachment; filename=host-profile.json");
+  const auto diagnostics = client->request("GET", "/api/denbar/diagnostics", "", headers())->content.string();
+  json = nlohmann::json::parse(diagnostics);
+  EXPECT_EQ(json["schemaVersion"], 1);
+  EXPECT_TRUE(json["encoderConfiguration"].is_null());
+  EXPECT_FALSE(diagnostics.contains("testpass"));
+  EXPECT_FALSE(diagnostics.contains("private pairing bytes"));
+}
+
+TEST_F(DenbarConfigHttpTest, AtomicReplacementFailureKeepsOldProfileAndOpensAdmissionForRetry) {
+  const auto before = read_test_file(profile_path);
+  std::filesystem::create_directory(profile_path.string() + ".tmp");
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", body(), headers())->status_code, "500 Internal Server Error");
+  EXPECT_EQ(read_test_file(profile_path), before);
+  EXPECT_EQ(restarts, 0);
+  const auto lease = denbar::session_gate().reserve("retry");
+  ASSERT_TRUE(lease);
+  transport = *lease;
+}
+
+TEST_F(DenbarConfigHttpTest, RejectsDuplicateFieldsBeforeObjectParsingCanDiscardThem) {
+  const auto before = read_test_file(profile_path);
+  auto ambiguous = body();
+  const std::string field = "\"encoder\":\"quicksync\"";
+  const auto position = ambiguous.find(field);
+  ASSERT_NE(position, std::string::npos);
+  ambiguous.replace(position, field.size(), "\"encoder\":\"software\",\"encoder\":\"quicksync\"");
+  EXPECT_EQ(client->request("POST", "/api/denbar/profiles/apply", ambiguous, headers())->status_code, "400 Bad Request");
+  EXPECT_EQ(read_test_file(profile_path), before);
+  EXPECT_EQ(restarts, 0);
+}
+
+TEST_F(DenbarConfigHttpTest, OrdinaryConfigShowsProfileAuthorityAndCannotOverwriteManagedValues) {
+  auto json = nlohmann::json::parse(client->request("GET", "/api/config", "", headers())->content.string());
+  EXPECT_EQ(json["encoder"], "quicksync");
+  EXPECT_EQ(json["capture"], "ddx");
+  const auto before = read_test_file(config::sunshine.config_file);
+  EXPECT_EQ(client->request("POST", "/api/config", R"({"encoder":"nvenc"})", headers())->status_code, "409 Conflict");
+  EXPECT_EQ(read_test_file(config::sunshine.config_file), before);
+  EXPECT_EQ(client->request("POST", "/api/config", R"({"encoder":"quicksync","locale":"en"})", headers())->status_code, "200 OK");
+  const auto saved = config::parse_config(read_test_file(config::sunshine.config_file));
+  EXPECT_EQ(saved.at("encoder"), "software");
+  EXPECT_EQ(saved.at("locale"), "en");
+}
+
+TEST_F(DenbarConfigHttpTest, OrdinaryConfigSaveUsesTheSameAdmissionGateAndAtomicReplacement) {
+  const auto before = read_test_file(config::sunshine.config_file);
+  const auto lease = denbar::session_gate().reserve("client");
+  ASSERT_TRUE(lease);
+  transport = *lease;
+  EXPECT_EQ(client->request("POST", "/api/config", R"({"locale":"en"})", headers())->status_code, "409 Conflict");
+  EXPECT_EQ(read_test_file(config::sunshine.config_file), before);
+  denbar::session_gate().release(transport);
+  std::filesystem::create_directory(config::sunshine.config_file + ".tmp");
+  EXPECT_EQ(client->request("POST", "/api/config", R"({"locale":"en"})", headers())->status_code, "500 Internal Server Error");
+  EXPECT_EQ(read_test_file(config::sunshine.config_file), before);
+}

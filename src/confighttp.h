@@ -33,11 +33,19 @@ namespace confighttp {
   using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
   using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
 
+  void restart(const resp_https_t &response, const req_https_t &request);
+
   // Main server start function
   void start();
 
   void print_req(const req_https_t &request);
   void send_response(const resp_https_t &response, const nlohmann::json &output_tree);
+  void getDenbarProfiles(const resp_https_t &response, const req_https_t &request);
+  void applyDenbarProfile(const resp_https_t &response, const req_https_t &request);
+  void exportDenbarHostProfile(const resp_https_t &response, const req_https_t &request);
+  void getDenbarDiagnostics(const resp_https_t &response, const req_https_t &request);
+  void getConfig(const resp_https_t &response, const req_https_t &request);
+  void saveConfig(const resp_https_t &response, const req_https_t &request);
   void send_unauthorized(const resp_https_t &response, const req_https_t &request);
   void send_redirect(const resp_https_t &response, const req_https_t &request, const char *path);
   bool authenticate(const resp_https_t &response, const req_https_t &request);

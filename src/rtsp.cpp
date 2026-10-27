@@ -23,6 +23,10 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "denbar/host.h"
+#include "denbar/listener.h"
+#include "denbar/protocol.h"
+#include "display_device.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
@@ -496,8 +500,21 @@ namespace rtsp_stream {
       if (ec) {
         BOOST_LOG(error) << "Couldn't accept incoming connections: "sv << ec.message();
 
-        // Stop server
-        clear();
+        const auto shutdown = mail::man->event<bool>(mail::shutdown);
+        denbar::guard_listener([] {
+        },
+                               [&] {
+                                 return shutdown->peek();
+                               },
+                               [&] {
+                                 if (const auto host = denbar::get_host_runtime()) {
+                                   host->startup_failed("RTSP accept failed");
+                                 }
+                               },
+                               [&] {
+                                 shutdown->raise(true);
+                               });
+
         return;
       }
 
@@ -541,26 +558,37 @@ namespace rtsp_stream {
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
      * @param launch_session Streaming session information.
+     * @return Whether this generation was queued.
      */
-    void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      std::lock_guard lock(pending_mutex);
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
-        return;
+        return false;
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
+      const auto id = launch_session->id;
+      const auto lease = launch_session->admission;
       launch_event.raise(std::move(launch_session));
 
       // Arm the timer to expire this launch session if the client times out
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
+      raised_timer.async_wait([this, id, lease](const boost::system::error_code &ec) {
         if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
+          std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+          std::lock_guard lock(pending_mutex);
+          const auto pending = launch_event.view(0s);
+          if (pending && pending->id == id && (!lease || lease->is_reserved())) {
+            display_device::revert_configuration();
+            launch_event.pop(0s);
+            if (lease) {
+              lease->expire_reserved();
+            }
           }
         }
       });
+      return true;
     }
 
     /**
@@ -568,6 +596,7 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::lock_guard lock(pending_mutex);
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -577,6 +606,9 @@ namespace rtsp_stream {
         } else {
           raised_timer.cancel();
           launch_event.pop();
+          if (launch_session->admission) {
+            launch_session->admission->expire_reserved();
+          }
         }
       }
     }
@@ -601,7 +633,17 @@ namespace rtsp_stream {
      */
     void clear(bool all = true) {
       auto lg = _session_slots.lock();
-
+      if (all) {
+        std::lock_guard lock(pending_mutex);
+        raised_timer.cancel();
+        if (const auto pending = launch_event.view(0s); pending && (!pending->admission || pending->admission->is_reserved())) {
+          display_device::revert_configuration();
+        }
+        const auto pending = launch_event.pop(0s);
+        if (pending && pending->admission) {
+          pending->admission->expire_reserved();
+        }
+      }
       for (auto i = _session_slots->begin(); i != _session_slots->end();) {
         auto &slot = *(*i);
         if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
@@ -622,6 +664,18 @@ namespace rtsp_stream {
      */
     void clear_by_cert(std::string_view cert) {
       auto lg = _session_slots.lock();
+      {
+        std::lock_guard lock(pending_mutex);
+        const auto pending = launch_event.view(0s);
+        if (pending && pending->client_cert == cert && (!pending->admission || pending->admission->is_reserved())) {
+          display_device::revert_configuration();
+          raised_timer.cancel();
+          launch_event.pop(0s);
+          if (pending->admission) {
+            pending->admission->expire_reserved();
+          }
+        }
+      }
       for (auto i = _session_slots->begin(); i != _session_slots->end();) {
         auto &slot = *(*i);
         if (stream::session::client_cert(slot) == cert) {
@@ -644,14 +698,35 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Inserts the provided session into the set of sessions.
+     * @brief Activate, register and start under the same lock used by shutdown cleanup.
      * @param session The session to insert.
+     * @param address Trusted remote socket address.
+     * @param admission Pending generation, absent only for upstream compatibility.
+     * @param activated Receives whether failure cleanup now owns the activated generation.
+     * @return Zero on success, 409 for stale admission, or 500 for startup failure.
      */
-    void insert(const std::shared_ptr<stream::session_t> &session) {
+    int insert_and_start(const std::shared_ptr<stream::session_t> &session, const std::string &address, const std::shared_ptr<denbar::admission_lease> &admission, bool &activated) {
       auto lg = _session_slots.lock();
+      if (admission && !admission->activate()) {
+        return 409;
+      }
+      activated = true;
       _session_slots->emplace(session);
+      if (stream::session::start(*session, address)) {
+        _session_slots->erase(session);
+        return 500;
+      }
       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+      return 0;
     }
+
+#ifdef SUNSHINE_TESTS
+    /** @brief Dispatch ready pending-timer callbacks without binding a network listener. */
+    void poll_pending_callbacks() {
+      io_context.restart();
+      io_context.poll();
+    }
+#endif
 
     /**
      * @brief Runs an iteration of the RTSP server loop
@@ -676,6 +751,7 @@ namespace rtsp_stream {
     }
 
   private:
+    std::mutex pending_mutex;  ///< Serializes pending generation changes and timer operations across HTTP/control threads.
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
@@ -692,13 +768,19 @@ namespace rtsp_stream {
   /**
    * @brief Queue a launch session until the RTSP client connects.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(std::move(launch_session));
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
     server.session_clear(launch_session_id);
   }
+
+#ifdef SUNSHINE_TESTS
+  void poll_pending_callbacks() {
+    server.poll_pending_callbacks();
+  }
+#endif
 
   int session_count() {
     // Ensure session_count is up-to-date
@@ -1021,6 +1103,16 @@ namespace rtsp_stream {
    * @param req Parsed RTSP request being handled.
    */
   void cmd_announce(rtsp_server_t *rtsp_server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+    auto pending_guard = util::fail_guard([&] {
+      if (session.admission && session.admission->is_reserved()) {
+        if (rtsp_server) {
+          display_device::revert_configuration();
+          rtsp_server->session_clear(session.id);
+        }
+        session.admission->expire_reserved();
+      }
+    });
     OPTION_ITEM option {};
 
     // I know these string literals will not be modified
@@ -1062,13 +1154,21 @@ namespace rtsp_stream {
       } else if (type == "a=") {
         auto pos = line.find(':');
 
+        if (pos == std::string_view::npos || pos <= 2 || pos + 1 == line.size()) {
+          respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+          return;
+        }
+
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
         if (val[val.size() - 1] == ' ') {
           val = val.substr(0, val.size() - 1);
         }
-        args.try_emplace(name, val);
+        if (!args.try_emplace(name, val).second && session.profile) {
+          respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+          return;
+        }
       }
     }
 
@@ -1090,27 +1190,42 @@ namespace rtsp_stream {
     args.try_emplace("x-nv-video[0].clientRefreshRateX100"sv, "0"sv);
 
     stream::config_t config;
+    config.monitor.run_id = session.run_id;
+
+    // These fields feed arithmetic and allocations below. Validate complete
+    // decimal text before the legacy integer parser can truncate or overflow it.
+    const auto read_integer = [&](std::string_view name) -> std::int64_t {
+      const auto value = args.at(name);
+      if (session.profile) {
+        const auto parsed = denbar::protocol_integer(value);
+        if (!parsed) {
+          throw std::invalid_argument(parsed.error());
+        }
+        return *parsed;
+      }
+      return util::from_view(value);
+    };
 
     std::int64_t configuredBitrateKbps;
     config.audio.flags[audio::config_t::HOST_AUDIO] = session.host_audio;
     try {
-      config.audio.channels = (int) util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
-      config.audio.mask = (int) util::from_view(args.at("x-nv-audio.surround.channelMask"sv));
-      config.audio.packetDuration = (int) util::from_view(args.at("x-nv-aqos.packetDuration"sv));
+      config.audio.channels = (int) read_integer("x-nv-audio.surround.numChannels"sv);
+      config.audio.mask = (int) read_integer("x-nv-audio.surround.channelMask"sv);
+      config.audio.packetDuration = (int) read_integer("x-nv-aqos.packetDuration"sv);
 
       config.audio.flags[audio::config_t::HIGH_QUALITY] =
-        util::from_view(args.at("x-nv-audio.surround.AudioQuality"sv));
+        read_integer("x-nv-audio.surround.AudioQuality"sv);
 
-      config.controlProtocolType = (int) util::from_view(args.at("x-nv-general.useReliableUdp"sv));
-      config.packetsize = (int) util::from_view(args.at("x-nv-video[0].packetSize"sv));
-      config.minRequiredFecPackets = (int) util::from_view(args.at("x-nv-vqos[0].fec.minRequiredFecPackets"sv));
-      config.mlFeatureFlags = (int) util::from_view(args.at("x-ml-general.featureFlags"sv));
-      config.audioQosType = (int) util::from_view(args.at("x-nv-aqos.qosTrafficType"sv));
-      config.videoQosType = (int) util::from_view(args.at("x-nv-vqos[0].qosTrafficType"sv));
-      config.encryptionFlagsEnabled = (uint32_t) util::from_view(args.at("x-ss-general.encryptionEnabled"sv));
+      config.controlProtocolType = (int) read_integer("x-nv-general.useReliableUdp"sv);
+      config.packetsize = (int) read_integer("x-nv-video[0].packetSize"sv);
+      config.minRequiredFecPackets = (int) read_integer("x-nv-vqos[0].fec.minRequiredFecPackets"sv);
+      config.mlFeatureFlags = (int) read_integer("x-ml-general.featureFlags"sv);
+      config.audioQosType = (int) read_integer("x-nv-aqos.qosTrafficType"sv);
+      config.videoQosType = (int) read_integer("x-nv-vqos[0].qosTrafficType"sv);
+      config.encryptionFlagsEnabled = (uint32_t) read_integer("x-ss-general.encryptionEnabled"sv);
 
       // Legacy clients use nvFeatureFlags to indicate support for audio encryption
-      if (util::from_view(args.at("x-nv-general.featureFlags"sv)) & 0x20) {
+      if (read_integer("x-nv-general.featureFlags"sv) & 0x20) {
         config.encryptionFlagsEnabled |= SS_ENC_AUDIO;
       }
 
@@ -1131,10 +1246,10 @@ namespace rtsp_stream {
         }
       }
 
-      config.monitor.height = (int) util::from_view(args.at("x-nv-video[0].clientViewportHt"sv));
-      config.monitor.width = (int) util::from_view(args.at("x-nv-video[0].clientViewportWd"sv));
-      config.monitor.framerate = (int) util::from_view(args.at("x-nv-video[0].maxFPS"sv));
-      config.monitor.framerateX100 = (int) util::from_view(args.at("x-nv-video[0].clientRefreshRateX100"sv));
+      config.monitor.height = (int) read_integer("x-nv-video[0].clientViewportHt"sv);
+      config.monitor.width = (int) read_integer("x-nv-video[0].clientViewportWd"sv);
+      config.monitor.framerate = (int) read_integer("x-nv-video[0].maxFPS"sv);
+      config.monitor.framerateX100 = (int) read_integer("x-nv-video[0].clientRefreshRateX100"sv);
       // Validate framerateX100 against framerate. Some clients (e.g. Moonlight Android) send the
       // client display's refresh rate as clientRefreshRateX100, which may differ from the requested
       // streaming framerate. Discard framerateX100 if the derived fps is not within 1% of framerate.
@@ -1145,19 +1260,50 @@ namespace rtsp_stream {
           config.monitor.framerateX100 = 0;
         }
       }
-      config.monitor.bitrate = (int) util::from_view(args.at("x-nv-vqos[0].bw.maximumBitrateKbps"sv));
-      config.monitor.slicesPerFrame = (int) util::from_view(args.at("x-nv-video[0].videoEncoderSlicesPerFrame"sv));
-      config.monitor.numRefFrames = (int) util::from_view(args.at("x-nv-video[0].maxNumReferenceFrames"sv));
-      config.monitor.encoderCscMode = (int) util::from_view(args.at("x-nv-video[0].encoderCscMode"sv));
-      config.monitor.videoFormat = (int) util::from_view(args.at("x-nv-vqos[0].bitStreamFormat"sv));
-      config.monitor.dynamicRange = (int) util::from_view(args.at("x-nv-video[0].dynamicRangeMode"sv));
-      config.monitor.chromaSamplingType = (int) util::from_view(args.at("x-ss-video[0].chromaSamplingType"sv));
-      config.monitor.enableIntraRefresh = (int) util::from_view(args.at("x-ss-video[0].intraRefresh"sv));
+      config.monitor.bitrate = (int) read_integer("x-nv-vqos[0].bw.maximumBitrateKbps"sv);
+      config.monitor.slicesPerFrame = (int) read_integer("x-nv-video[0].videoEncoderSlicesPerFrame"sv);
+      config.monitor.numRefFrames = (int) read_integer("x-nv-video[0].maxNumReferenceFrames"sv);
+      config.monitor.encoderCscMode = (int) read_integer("x-nv-video[0].encoderCscMode"sv);
+      config.monitor.videoFormat = (int) read_integer("x-nv-vqos[0].bitStreamFormat"sv);
+      config.monitor.dynamicRange = (int) read_integer("x-nv-video[0].dynamicRangeMode"sv);
+      config.monitor.chromaSamplingType = (int) read_integer("x-ss-video[0].chromaSamplingType"sv);
+      config.monitor.enableIntraRefresh = (int) read_integer("x-ss-video[0].intraRefresh"sv);
 
-      configuredBitrateKbps = util::from_view(args.at("x-ml-video.configuredBitrateKbps"sv));
-    } catch (std::out_of_range &) {
+      configuredBitrateKbps = read_integer("x-ml-video.configuredBitrateKbps"sv);
+    } catch (const std::exception &) {
       respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return;
+    }
+
+    if (session.profile) {
+      // These fields become packet arithmetic and Opus/codec allocation sizes.
+      // A valid media tuple must not authorize unbounded transport parameters.
+      const auto duration = config.audio.packetDuration;
+      if (config.packetsize < config::PACKETSIZE_MIN || config.packetsize > config::PACKETSIZE_MAX || (duration != 5 && duration != 10 && duration != 20 && duration != 40 && duration != 60) || config.monitor.slicesPerFrame < 1 || config.monitor.slicesPerFrame > 64 || config.monitor.numRefFrames > 16 || config.minRequiredFecPackets > 255) {
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      const denbar::mode_request_t request {config.monitor.videoFormat == 1 ? "hevc" : config.monitor.videoFormat == 0 ? "h264" :
+                                                                                                                         "av1",
+                                            config.monitor.width,
+                                            config.monitor.height,
+                                            config.monitor.framerate,
+                                            config.monitor.bitrate};
+      const auto valid = denbar::validate_announce(*session.profile, request, static_cast<int>(configuredBitrateKbps), config.monitor.dynamicRange, config.monitor.chromaSamplingType, config.audio.channels);
+      if (!valid || config.monitor.framerateX100 > config.monitor.framerate * 100) {
+        if (const auto host = denbar::get_host_runtime()) {
+          host->record_error("announce_rejected", valid ? "fractional frame rate exceeds profile rate" : valid.error(), session.run_id);
+        }
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (const auto host = denbar::get_host_runtime()) {
+        auto requested = request;
+        if (configuredBitrateKbps) {
+          requested.bitrate_kbps = static_cast<int>(configuredBitrateKbps);
+        }
+        host->record_request(requested, session.run_id);
+      }
     }
 
     // When using stereo audio, the audio quality is (strangely) indicated by whether the Host field
@@ -1232,6 +1378,11 @@ namespace rtsp_stream {
       return;
     }
 
+    if (session.profile && !denbar::validate_request(*session.profile, {config.monitor.videoFormat == 1 ? "hevc" : "h264", config.monitor.width, config.monitor.height, config.monitor.framerate, config.monitor.bitrate})) {
+      respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return;
+    }
+
     if (config.monitor.videoFormat == 2 && video::active_av1_mode == 1) {
       BOOST_LOG(warning) << "AV1 is disabled, yet the client requested AV1"sv;
 
@@ -1248,17 +1399,37 @@ namespace rtsp_stream {
       return;
     }
 
-    auto stream_session = stream::session::alloc(config, session);
-    rtsp_server->insert(stream_session);
-
-    if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
+    bool activated = false;
+    auto activation_guard = util::fail_guard([&] {
+      if (!activated) {
+        return;
+      }
+      display_device::revert_configuration();
+      if (rtsp_server) {
+        rtsp_server->session_clear(session.id);
+      }
+      if (session.admission) {
+        session.admission->release();
+      }
+    });
+    try {
+      auto stream_session = stream::session::alloc(config, session);
+      const auto status = rtsp_server->insert_and_start(stream_session, sock.remote_endpoint().address().to_string(), session.admission, activated);
+      if (status == 409) {
+        respond(sock, session, &option, 409, "Conflict", req->sequenceNumber, {});
+        return;
+      }
+      if (status) {
+        throw std::runtime_error("stream startup failed");
+      }
+    } catch (...) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
-
-      rtsp_server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
     }
 
+    activation_guard.disable();
+    pending_guard.disable();
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }
 
@@ -1295,27 +1466,48 @@ namespace rtsp_stream {
     boost::system::error_code ec;
     if (server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
       BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << net::map_port(rtsp_stream::RTSP_SETUP_PORT) << "], " << ec.message();
+      if (const auto host = denbar::get_host_runtime()) {
+        host->startup_failed("RTSP listener failed");
+      }
       shutdown_event->raise(true);
 
       return;
     }
 
     std::jthread rtsp_thread {[&shutdown_event] {
-      platf::set_thread_name("rtsp::handler");
-      auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
-
-      while (!shutdown_event->peek()) {
-        server.iterate();
-
-        if (broadcast_shutdown_event->peek()) {
-          server.clear();
-        } else {
-          // cleanup all stopped sessions
-          server.clear(false);
+      denbar::guard_listener([&] {
+        platf::set_thread_name("rtsp::handler");
+        auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+        if (!shutdown_event->peek()) {
+          if (const auto host = denbar::get_host_runtime()) {
+            host->ready(denbar::ready_component_e::rtsp);
+          }
         }
-      }
 
-      server.clear();
+        while (!shutdown_event->peek()) {
+          server.iterate();
+
+          if (broadcast_shutdown_event->peek()) {
+            server.clear();
+          } else {
+            // cleanup all stopped sessions
+            server.clear(false);
+          }
+        }
+
+        server.clear();
+      },
+                             [&] {
+                               return shutdown_event->peek();
+                             },
+                             [&] {
+                               if (const auto host = denbar::get_host_runtime()) {
+                                 host->startup_failed("RTSP handler failed");
+                               }
+                             },
+                             [&] {
+                               shutdown_event->raise(true);
+                             });
     }};
 
     // Wait for shutdown

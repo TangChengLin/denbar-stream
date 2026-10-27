@@ -25,6 +25,9 @@
 
 // local includes
 #include "config.h"
+#include "denbar/host.h"
+#include "denbar/listener.h"
+#include "denbar/protocol.h"
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
@@ -61,6 +64,22 @@ namespace nvhttp {
     static std::mutex mutex;
     return mutex;
   }
+
+  /** @brief Certificate identity bound to a particular TLS request, never a client-supplied header. */
+  struct request_identity_t {
+    std::string certificate;  ///< Canonical certificate proven by this TLS connection.
+    std::string name;  ///< Current paired-client display name.
+  };
+
+  using identity_request_t = SimpleWeb::ServerBase<SunshineHTTPS>::Request;  ///< HTTPS request ownership key.
+  std::mutex request_identity_mutex;  ///< Protects weak request associations, independently of client authorization.
+  std::map<std::weak_ptr<identity_request_t>, std::string, std::owner_less<std::weak_ptr<identity_request_t>>> request_certificates;  ///< Expired requests are pruned; no connection is kept alive.
+  /**
+   * @brief Revalidate the certificate associated with this request against current paired-client state.
+   * @param request Actual request registered at TLS handshake completion.
+   * @return Current trusted identity, or no value after revocation or absent association.
+   */
+  std::optional<request_identity_t> request_identity(const std::shared_ptr<identity_request_t> &request);
 
   /**
    * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
@@ -114,6 +133,14 @@ namespace nvhttp {
         if (verify && !verify(session->connection->socket->native_handle())) {
           this->write(session, on_verify_failed);
         } else {
+          crypto::x509_t certificate {SSL_get1_peer_certificate(session->connection->socket->native_handle())};
+          if (certificate) {
+            std::lock_guard lock(request_identity_mutex);
+            std::erase_if(request_certificates, [](const auto &entry) {
+              return entry.first.expired();
+            });
+            request_certificates[session->request] = crypto::pem(certificate);
+          }
           this->read(session);
         }
       } else if (this->on_error) {
@@ -210,8 +237,6 @@ namespace nvhttp {
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
 
   // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -482,9 +507,10 @@ namespace nvhttp {
    *
    * @param host_audio Host audio.
    * @param args Arguments forwarded to the callable or parser.
+   * @param identity Certificate identity bound to the authenticated TLS request.
    * @return Constructed launch session object.
    */
-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
+  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args, const request_identity_t &identity) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
@@ -528,8 +554,8 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    launch_session->client_cert = identity.certificate;
+    launch_session->client_name = identity.name;
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     std::array<unsigned char, 8> raw_payload;
@@ -1359,6 +1385,62 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Validate launch fields and reserve before audio, display or application changes.
+   * @param host_audio Proposed local audio setting.
+   * @param args Original query preserving presence and duplicates.
+   * @param identity Certificate and name revalidated under the lifecycle mutex.
+   * @return Prepared session or HTTP-style status and safe diagnostic.
+   */
+  std::expected<std::shared_ptr<rtsp_stream::launch_session_t>, std::pair<int, std::string>> admit_launch(bool host_audio, const args_t &args, const request_identity_t &identity) {
+    if (mail::man->event<bool>(mail::shutdown)->peek()) {
+      return std::unexpected(std::pair {503, std::string("Host is shutting down")});
+    }
+    const auto profile = denbar::active_profile();
+    if (profile) {
+      std::array<int, 3> mode {};
+      if (args.count("mode") > 1 || args.count("hdrMode") > 1) {
+        return std::unexpected(std::pair {400, std::string("Duplicate launch media parameter")});
+      }
+      if (const auto found = args.find("mode"); found != args.end()) {
+        const auto parsed = denbar::parse_launch_mode(found->second);
+        if (!parsed) {
+          return std::unexpected(std::pair {400, parsed.error()});
+        }
+        mode = *parsed;
+      }
+      const auto hdr = denbar::protocol_integer(get_arg(args, "hdrMode", "0"));
+      if (!hdr) {
+        return std::unexpected(std::pair {400, hdr.error()});
+      }
+      const auto valid = denbar::validate_launch(*profile, mode[0], mode[1], mode[2], *hdr != 0);
+      if (!valid) {
+        return std::unexpected(std::pair {400, valid.error()});
+      }
+    }
+    const auto reserved = denbar::session_gate().reserve(get_arg(args, "uniqueid", "paired-client"));
+    if (!reserved) {
+      return std::unexpected(std::pair {409, reserved.error()});
+    }
+    auto reservation_guard = util::fail_guard([&] {
+      denbar::session_gate().release(*reserved);
+    });
+    auto lease = std::make_shared<denbar::admission_lease>(denbar::session_gate(), *reserved);
+    reservation_guard.disable();
+    try {
+      auto session = make_launch_session(host_audio, args, identity);
+      session->admission = std::move(lease);
+      session->profile = profile;
+      if (const auto host = denbar::get_host_runtime()) {
+        session->run_id = host->begin_run();
+        BOOST_LOG(info) << "Denbar runId=" << session->run_id;
+      }
+      return session;
+    } catch (const std::exception &) {
+      return std::unexpected(std::pair {400, std::string("Invalid launch parameters")});
+    }
+  }
+
+  /**
    * @brief Launch the requested application for a GameStream session.
    *
    * @param host_audio Host audio.
@@ -1366,6 +1448,7 @@ namespace nvhttp {
    * @param request HTTP request data from the client.
    */
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1411,8 +1494,31 @@ namespace nvhttp {
       return;
     }
 
-    host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    const bool previous_audio = host_audio;
+    const bool requested_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+    const auto identity = request_identity(request);
+    if (!identity) {
+      tree.put("root.<xmlattr>.status_code", 401);
+      tree.put("root.gamesession", 0);
+      return;
+    }
+    const auto admitted = admit_launch(requested_audio, args, *identity);
+    if (!admitted) {
+      tree.put("root.<xmlattr>.status_code", admitted.error().first);
+      tree.put("root.<xmlattr>.status_message", admitted.error().second);
+      tree.put("root.gamesession", 0);
+      return;
+    }
+    auto launch_session = *admitted;
+    auto release_failed = util::fail_guard([&] {
+      if (revert_display_configuration) {
+        display_device::revert_configuration();
+        revert_display_configuration = false;
+      }
+      host_audio = previous_audio;
+      launch_session->admission->release();
+    });
+    host_audio = requested_audio;
 
     if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
@@ -1470,7 +1576,13 @@ namespace nvhttp {
     );
     tree.put("root.gamesession", 1);
 
-    rtsp_stream::launch_session_raise(launch_session);
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "Another handshake is pending");
+      tree.put("root.gamesession", 0);
+      return;
+    }
+    release_failed.disable();
 
     // Stream was started successfully, we will revert the config when the app or session terminates
     revert_display_configuration = false;
@@ -1484,9 +1596,11 @@ namespace nvhttp {
    * @param request HTTP request data from the client.
    */
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
+    bool revert_display_configuration = false;
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
 
@@ -1497,6 +1611,9 @@ namespace nvhttp {
       pt::write_xml(data, tree);
       response->write(data.str());
       response->close_connection_after_response = true;
+      if (revert_display_configuration) {
+        display_device::revert_configuration();
+      }
     });
 
     auto current_appid = proc::proc.running();
@@ -1524,12 +1641,37 @@ namespace nvhttp {
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
     const bool no_active_sessions {rtsp_stream::session_count() == 0};
+    const bool previous_audio = host_audio;
+    bool requested_audio = host_audio;
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+      requested_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto identity = request_identity(request);
+    if (!identity) {
+      tree.put("root.<xmlattr>.status_code", 401);
+      tree.put("root.resume", 0);
+      return;
+    }
+    const auto admitted = admit_launch(requested_audio, args, *identity);
+    if (!admitted) {
+      tree.put("root.<xmlattr>.status_code", admitted.error().first);
+      tree.put("root.<xmlattr>.status_message", admitted.error().second);
+      tree.put("root.resume", 0);
+      return;
+    }
+    const auto launch_session = *admitted;
+    auto release_failed = util::fail_guard([&] {
+      if (revert_display_configuration) {
+        display_device::revert_configuration();
+        revert_display_configuration = false;
+      }
+      host_audio = previous_audio;
+      launch_session->admission->release();
+    });
+    host_audio = requested_audio;
 
     if (no_active_sessions) {
+      revert_display_configuration = true;
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
@@ -1571,7 +1713,14 @@ namespace nvhttp {
     );
     tree.put("root.resume", 1);
 
-    rtsp_stream::launch_session_raise(launch_session);
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "Another handshake is pending");
+      tree.put("root.resume", 0);
+      return;
+    }
+    release_failed.disable();
+    revert_display_configuration = false;
   }
 
   /**
@@ -1581,6 +1730,7 @@ namespace nvhttp {
    * @param request HTTP request data from the client.
    */
   void cancel(resp_https_t response, req_https_t request) {
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1592,6 +1742,20 @@ namespace nvhttp {
       response->close_connection_after_response = true;
     });
 
+    if (!request_identity(request)) {
+      tree.put("root.cancel", 0);
+      tree.put("root.<xmlattr>.status_code", 401);
+      return;
+    }
+    const auto cleanup = denbar::session_gate().begin_cancel();
+    if (!cleanup) {
+      tree.put("root.cancel", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      return;
+    }
+    auto release_cleanup = util::fail_guard([&] {
+      denbar::session_gate().end_config_update(*cleanup);
+    });
     tree.put("root.cancel", 1);
     tree.put("root.<xmlattr>.status_code", 200);
 
@@ -1703,8 +1867,6 @@ namespace nvhttp {
         return verified;
       }
 
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
       verified = 1;
 
       return verified;
@@ -1740,6 +1902,28 @@ namespace nvhttp {
     };
     https_server.resource["^/cancel$"]["GET"] = cancel;
 
+    // Every protected endpoint uses the certificate of its own TLS request and
+    // checks revocation again after the handshake. One request per connection
+    // ensures the next request cannot bypass the handshake association.
+    const auto protect = [&](auto &handler) {
+      handler = [callback = std::move(handler), denied = https_server.on_verify_failed](auto response, auto request) {
+        response->close_connection_after_response = true;
+        if (!request_identity(request)) {
+          denied(response, request);
+          return;
+        }
+        callback(response, request);
+      };
+    };
+    for (auto &[path, methods] : https_server.resource) {
+      for (auto &[method, handler] : methods) {
+        protect(handler);
+      }
+    }
+    for (auto &[method, handler] : https_server.default_resource) {
+      protect(handler);
+    }
+
     https_server.config.reuse_address = true;
     https_server.config.address = net::get_bind_address(address_family);
     https_server.config.port = port_https;
@@ -1754,24 +1938,39 @@ namespace nvhttp {
     http_server.config.address = net::get_bind_address(address_family);
     http_server.config.port = port_http;
 
-    auto accept_and_run = [&](auto *web_server) {
-      try {
+    auto accept_and_run = [&](auto *web_server, denbar::ready_component_e component) {
+      denbar::guard_listener([&] {
         std::string name = "nvhttp::" + std::to_string(web_server->config.port);
         platf::set_thread_name(name);
-        web_server->start();
-      } catch (boost::system::system_error &err) {
-        // It's possible the exception gets thrown after calling http_server->stop() from a different thread
-        if (shutdown_event->peek()) {
-          return;
-        }
-
-        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
-        shutdown_event->raise(true);
-        return;
-      }
+        web_server->start([component, shutdown_event](unsigned short) {
+          if (!shutdown_event->peek()) {
+            if (const auto host = denbar::get_host_runtime()) {
+              host->ready(component);
+            }
+          }
+        });
+      },
+                             [&] {
+                               return shutdown_event->peek();
+                             },
+                             [&] {
+                               if (const auto host = denbar::get_host_runtime()) {
+                                 host->startup_failed("GameStream HTTP or HTTPS listener failed");
+                               }
+                             },
+                             [&] {
+                               shutdown_event->raise(true);
+                             });
     };
-    std::jthread ssl {accept_and_run, &https_server};
-    std::jthread tcp {accept_and_run, &http_server};
+    std::jthread ssl;
+    std::jthread tcp;
+    auto stop_before_join = util::fail_guard([&] {
+      shutdown_event->raise(true);
+      https_server.stop();
+      http_server.stop();
+    });
+    ssl = std::jthread {accept_and_run, &https_server, denbar::ready_component_e::https};
+    tcp = std::jthread {accept_and_run, &http_server, denbar::ready_component_e::http};
 
     // Wait for any event
     shutdown_event->view();
@@ -1843,7 +2042,32 @@ namespace nvhttp {
         return {named_cert.enabled, named_cert.name};
       }
     }
-    return {true, {}};
+    return {false, {}};
+  }
+
+  std::optional<request_identity_t> request_identity(const std::shared_ptr<identity_request_t> &request) {
+    std::string pem;
+    {
+      std::lock_guard lock(request_identity_mutex);
+      const auto found = request_certificates.find(request);
+      if (found == request_certificates.end()) {
+        return std::nullopt;
+      }
+      pem = found->second;
+    }
+    auto certificate = crypto::x509(pem);
+    if (!certificate) {
+      return std::nullopt;
+    }
+    std::lock_guard lock(client_auth_mutex());
+    if (verify_client_certificate(certificate.get())) {
+      return std::nullopt;
+    }
+    auto [enabled, name] = get_client_status(pem);
+    if (!enabled) {
+      return std::nullopt;
+    }
+    return request_identity_t {std::move(pem), std::move(name)};
   }
 
 #ifdef SUNSHINE_TESTS
@@ -1851,7 +2075,8 @@ namespace nvhttp {
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      bool client_authentication
     ) {
       /**
        * @brief Expose the production HTTPS handler scope to lifetime regression tests.
@@ -1864,6 +2089,38 @@ namespace nvhttp {
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
       handler_scope = server->handler_runner;
+      if (client_authentication) {
+        server->verify = [](SSL *ssl) {
+          crypto::x509_t certificate {SSL_get1_peer_certificate(ssl)};
+          if (!certificate) {
+            return 0;
+          }
+          std::lock_guard lock(client_auth_mutex());
+          return verify_client_certificate(certificate.get()) == nullptr ? 1 : 0;
+        };
+        server->on_verify_failed = [](auto response, auto) {
+          response->close_connection_after_response = true;
+          response->write(SimpleWeb::StatusCode::client_error_unauthorized, "Unauthorized");
+        };
+        server->resource["^/identity$"]["GET"] = [](auto response, auto request) {
+          response->close_connection_after_response = true;
+          std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+          const auto identity = request_identity(request);
+          if (!identity) {
+            response->write(SimpleWeb::StatusCode::client_error_unauthorized, "Unauthorized");
+          } else {
+            response->write(identity->name);
+          }
+        };
+        const auto host_audio = std::make_shared<bool>(false);
+        server->resource["^/launch$"]["GET"] = [host_audio](auto response, auto request) {
+          launch(*host_audio, response, request);
+        };
+        server->resource["^/resume$"]["GET"] = [host_audio](auto response, auto request) {
+          resume(*host_audio, response, request);
+        };
+        server->resource["^/cancel$"]["GET"] = cancel;
+      }
       return server;
     }
 

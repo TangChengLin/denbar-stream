@@ -42,6 +42,13 @@ namespace stream {
   };
 
   namespace session {
+#ifdef SUNSHINE_TESTS
+    /**
+     * @brief Inject an exception at a real startup stage for resource cleanup regressions.
+     * @param hook Receives stage 1 before resources, 2 after control registration, 3 after the audio worker.
+     */
+    void set_start_failure_hook(std::function<void(unsigned)> hook);
+#endif
     /**
      * @brief Enumerates supported state options.
      */

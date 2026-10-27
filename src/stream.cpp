@@ -501,6 +501,7 @@ namespace stream {
    * @brief Runtime state for one audio/video streaming session.
    */
   struct session_t {
+    std::shared_ptr<denbar::admission_lease> admission;  ///< Released after workers and input cleanup, including failed startup.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
 
     safe::mail_t mail;  ///< Mailbox used to distribute packets and lifecycle events.
@@ -1969,6 +1970,9 @@ namespace stream {
    * @brief Bind the GameStream UDP and control sockets used for a streaming session.
    */
   int start_broadcast(broadcast_ctx_t &ctx) {
+    auto failed = util::fail_guard([&] {
+      end_broadcast(ctx);
+    });
     auto address_family = net::get_effective_address_family(net::af_from_enum_string(config::sunshine.address_family));
     auto protocol = address_family == net::IPV4 ? udp::v4() : udp::v6();
     auto control_port = net::map_port(CONTROL_PORT);
@@ -2032,6 +2036,7 @@ namespace stream {
 
     ctx.recv_thread = std::jthread {recvThread, std::ref(ctx)};
 
+    failed.disable();
     return 0;
   }
 
@@ -2050,23 +2055,34 @@ namespace stream {
     video_packets->stop();
     audio_packets->stop();
 
-    ctx.message_queue_queue->stop();
+    if (ctx.message_queue_queue) {
+      ctx.message_queue_queue->stop();
+    }
     ctx.io_context.stop();
 
-    ctx.video_sock.close();
-    ctx.audio_sock.close();
+    boost::system::error_code close_error;
+    ctx.video_sock.close(close_error);
+    ctx.audio_sock.close(close_error);
 
     video_packets.reset();
     audio_packets.reset();
 
     BOOST_LOG(debug) << "Waiting for main listening thread to end..."sv;
-    ctx.recv_thread.join();
+    if (ctx.recv_thread.joinable()) {
+      ctx.recv_thread.join();
+    }
     BOOST_LOG(debug) << "Waiting for main video thread to end..."sv;
-    ctx.video_thread.join();
+    if (ctx.video_thread.joinable()) {
+      ctx.video_thread.join();
+    }
     BOOST_LOG(debug) << "Waiting for main audio thread to end..."sv;
-    ctx.audio_thread.join();
+    if (ctx.audio_thread.joinable()) {
+      ctx.audio_thread.join();
+    }
     BOOST_LOG(debug) << "Waiting for main control thread to end..."sv;
-    ctx.control_thread.join();
+    if (ctx.control_thread.joinable()) {
+      ctx.control_thread.join();
+    }
     BOOST_LOG(debug) << "All broadcasting threads ended"sv;
 
     broadcast_shutdown_event->reset();
@@ -2106,12 +2122,13 @@ namespace stream {
     auto start_time = std::chrono::steady_clock::now();
     auto current_time = start_time;
 
-    while (current_time - start_time < config::stream.ping_timeout) {
+    while (current_time - start_time < config::stream.ping_timeout && !session->shutdown_event->peek()) {
       auto delta_time = current_time - start_time;
 
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
+      auto msg_opt = messages->pop(std::min(config::stream.ping_timeout - delta_time, std::chrono::steady_clock::duration(100ms)));
       if (!msg_opt) {
-        break;
+        current_time = std::chrono::steady_clock::now();
+        continue;
       }
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
@@ -2148,6 +2165,9 @@ namespace stream {
     });
 
     while_starting_do_nothing(session->state);
+    if (session->state.load(std::memory_order_acquire) != session::state_e::RUNNING) {
+      return;
+    }
 
     auto ref = broadcast.ref();
     auto error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
@@ -2175,6 +2195,9 @@ namespace stream {
     });
 
     while_starting_do_nothing(session->state);
+    if (session->state.load(std::memory_order_acquire) != session::state_e::RUNNING) {
+      return;
+    }
 
     auto ref = broadcast.ref();
     auto error = recv_ping(session, ref, socket_e::audio, session->audio.ping_payload, session->audio.peer, config::stream.ping_timeout);
@@ -2191,6 +2214,13 @@ namespace stream {
   }
 
   namespace session {
+#ifdef SUNSHINE_TESTS
+    static thread_local std::function<void(unsigned)> start_failure_hook;  ///< Thread-local failure injection for actual startup paths.
+
+    void set_start_failure_hook(std::function<void(unsigned)> hook) {
+      start_failure_hook = std::move(hook);
+    }
+#endif
     std::atomic_uint running_sessions;  ///< Running sessions.
 
     /**
@@ -2270,51 +2300,109 @@ namespace stream {
       }
 
       BOOST_LOG(debug) << "Session ended"sv;
+      rtsp_stream::launch_session_clear(session.launch_session_id);
+      if (session.admission) {
+        session.admission->release();
+      }
     }
 
     /**
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail, session.input_session_id);
+      bool registered = false;
+      bool counted = false;
+      session.state.store(state_e::STARTING, std::memory_order_release);
+      auto rollback = util::fail_guard([&] {
+        session.state.store(state_e::STOPPING, std::memory_order_release);
+        session.shutdown_event->raise(true);
+        if (session.videoThread.joinable()) {
+          session.videoThread.join();
+        }
+        if (session.audioThread.joinable()) {
+          session.audioThread.join();
+        }
+        if (registered) {
+          session.controlEnd.view();
+        }
+        if (session.input) {
+          input::reset(session.input);
+        }
+        session.input.reset();
+        session.broadcast_ref = {};
+        if (counted && --running_sessions == 0) {
+          platf::streaming_will_stop();
+        }
+        session.state.store(state_e::STOPPED, std::memory_order_release);
+      });
+      try {
+#ifdef SUNSHINE_TESTS
+        if (start_failure_hook) {
+          start_failure_hook(1);
+        }
+#endif
+        session.input = input::alloc(session.mail, session.input_session_id);
 
-      session.broadcast_ref = broadcast.ref();
-      if (!session.broadcast_ref) {
+        session.broadcast_ref = broadcast.ref();
+        if (!session.broadcast_ref) {
+          return -1;
+        }
+
+        session.control.expected_peer_address = addr_string;
+        BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
+
+        auto addr = boost::asio::ip::make_address(addr_string);
+        session.video.peer.address(addr);
+        session.video.peer.port(0);
+
+        session.audio.peer.address(addr);
+        session.audio.peer.port(0);
+
+        session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+
+        // Fully initialize fields before the control thread can observe this session.
+        {
+          auto lg = session.broadcast_ref->control_server._sessions.lock();
+          if (mail::man->event<bool>(mail::shutdown)->peek() || mail::man->event<bool>(mail::broadcast_shutdown)->peek()) {
+            return -1;
+          }
+          session.broadcast_ref->control_server._sessions->push_back(&session);
+          registered = true;
+        }
+
+        session.audioThread = std::jthread {audioThread, &session};
+#ifdef SUNSHINE_TESTS
+        if (start_failure_hook) {
+          start_failure_hook(2);
+        }
+#endif
+        session.videoThread = std::jthread {videoThread, &session};
+#ifdef SUNSHINE_TESTS
+        if (start_failure_hook) {
+          start_failure_hook(3);
+        }
+#endif
+
+        // If this is the first session, invoke the platform callbacks
+        const auto first_session = ++running_sessions == 1;
+        counted = true;
+        if (first_session) {
+          platf::streaming_will_start();
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+          system_tray::update_tray_playing(proc::proc.get_last_run_app_name());
+#endif
+        }
+
+        session.state.store(state_e::RUNNING, std::memory_order_release);
+        rollback.disable();
+        return 0;
+      } catch (const std::exception &exception) {
+        BOOST_LOG(error) << "Streaming startup failed: " << exception.what();
+        return -1;
+      } catch (...) {
+        BOOST_LOG(error) << "Streaming startup failed with an unknown exception";
         return -1;
       }
-
-      session.control.expected_peer_address = addr_string;
-      BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
-
-      // Insert this session into the session list
-      {
-        auto lg = session.broadcast_ref->control_server._sessions.lock();
-        session.broadcast_ref->control_server._sessions->push_back(&session);
-      }
-
-      auto addr = boost::asio::ip::make_address(addr_string);
-      session.video.peer.address(addr);
-      session.video.peer.port(0);
-
-      session.audio.peer.address(addr);
-      session.audio.peer.port(0);
-
-      session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
-
-      session.audioThread = std::jthread {audioThread, &session};
-      session.videoThread = std::jthread {videoThread, &session};
-
-      session.state.store(state_e::RUNNING, std::memory_order_relaxed);
-
-      // If this is the first session, invoke the platform callbacks
-      if (++running_sessions == 1) {
-        platf::streaming_will_start();
-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-        system_tray::update_tray_playing(proc::proc.get_last_run_app_name());
-#endif
-      }
-
-      return 0;
     }
 
     /**
@@ -2322,6 +2410,7 @@ namespace stream {
      */
     std::shared_ptr<session_t> alloc(config_t &config, rtsp_stream::launch_session_t &launch_session) {
       auto session = std::make_shared<session_t>();
+      session->admission = launch_session.admission;
 
       auto mail = std::make_shared<safe::mail_raw_t>();
 

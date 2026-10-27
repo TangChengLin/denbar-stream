@@ -130,7 +130,31 @@ endif()
 
 list(APPEND PLATFORM_TARGET_FILES ${NVENC_SOURCES})
 
+# Embed build provenance in one translation unit rather than inferring it from
+# the report collector's checkout. Unknown source metadata remains explicit.
+set(DENBAR_SOURCE_JSON "null")
+set(DENBAR_DIRTY_JSON "null")
+if(GIT_EXECUTABLE)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_SOURCE_DIR}" rev-parse HEAD
+            OUTPUT_VARIABLE DENBAR_SOURCE_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE DENBAR_GIT_RESULT)
+    if(DENBAR_GIT_RESULT EQUAL 0 AND DENBAR_SOURCE_COMMIT MATCHES "^[0-9a-f]+$")
+        set(DENBAR_SOURCE_JSON "\"${DENBAR_SOURCE_COMMIT}\"")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_SOURCE_DIR}" status --porcelain --untracked-files=normal --ignore-submodules=all
+                OUTPUT_VARIABLE DENBAR_SOURCE_CHANGES RESULT_VARIABLE DENBAR_STATUS_RESULT)
+        if(DENBAR_STATUS_RESULT EQUAL 0)
+            if(DENBAR_SOURCE_CHANGES STREQUAL "")
+                set(DENBAR_DIRTY_JSON "false")
+            else()
+                set(DENBAR_DIRTY_JSON "true")
+            endif()
+        endif()
+    endif()
+endif()
+file(SHA256 "${CMAKE_SOURCE_DIR}/docs/denbar/dependencies.lock.json" DENBAR_LOCK_HASH)
+configure_file("${CMAKE_SOURCE_DIR}/cmake/denbar-build-info.cpp.in" "${CMAKE_BINARY_DIR}/denbar-build-info.cpp" @ONLY)
+
 set(SUNSHINE_TARGET_FILES
+        "${CMAKE_BINARY_DIR}/denbar-build-info.cpp"
         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Input.h"
         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/Rtsp.h"
         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/RtspParser.c"
@@ -145,6 +169,20 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/uuid.h"
         "${CMAKE_SOURCE_DIR}/src/config.h"
         "${CMAKE_SOURCE_DIR}/src/config.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/profile.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/profile.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/profile_store.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/profile_store.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/diagnostics.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/diagnostics.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/hardware.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/hardware.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/protocol.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/protocol.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/host.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/host.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/session_policy.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/session_policy.cpp"
         "${CMAKE_SOURCE_DIR}/src/display_device.h"
         "${CMAKE_SOURCE_DIR}/src/display_device.cpp"
         "${CMAKE_SOURCE_DIR}/src/entry_handler.cpp"

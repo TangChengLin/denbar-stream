@@ -12,6 +12,8 @@
 
 // local includes
 #include "crypto.h"
+#include "denbar/profile.h"
+#include "denbar/session_policy.h"
 #include "thread_safe.h"
 
 namespace rtsp_stream {
@@ -73,6 +75,9 @@ namespace rtsp_stream {
    * @brief RTSP launch session state shared with stream setup.
    */
   struct launch_session_t {
+    std::shared_ptr<denbar::admission_lease> admission;  ///< Shared owner of the single host transport lease.
+    std::shared_ptr<const denbar::profile_t> profile;  ///< Immutable authority from admission through encoder startup.
+    std::string run_id;  ///< Public server/client correlation ID; never a wire-protocol extension.
     uint32_t id;  ///< RTSP launch-session identifier assigned before stream startup.
 
     crypto::aes_t gcm_key;  ///< AES-GCM key negotiated for encrypted RTSP messages.
@@ -105,14 +110,19 @@ namespace rtsp_stream {
    * @brief Queue a launch session until the RTSP client connects.
    *
    * @param launch_session Session state prepared by the GameStream launch handler.
+   * @return Whether the handshake was queued without replacing another generation.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   /**
    * @brief Clear state for the specified launch session.
    * @param launch_session_id The ID of the session to clear.
    */
   void launch_session_clear(uint32_t launch_session_id);
+#ifdef SUNSHINE_TESTS
+  /** @brief Dispatch actual timer callbacks without opening the production RTSP listener. */
+  void poll_pending_callbacks();
+#endif
 
   /**
    * @brief Get the number of active sessions.

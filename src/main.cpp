@@ -33,6 +33,8 @@
 
 // local includes
 #include "confighttp.h"
+#include "denbar/host.h"
+#include "denbar/listener.h"
 #include "display_device.h"
 #include "entry_handler.h"
 #include "globals.h"
@@ -284,6 +286,27 @@ int main(int argc, char *argv[]) {
     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
   }
 
+  const auto profile_path = std::filesystem::absolute(config::sunshine.config_file).parent_path() / "denbar-profiles.json";
+  auto denbar_host = std::make_shared<denbar::host_runtime>(profile_path, denbar::session_gate(), []() {
+    platf::restart();
+  });
+  denbar::set_host_runtime(denbar_host);
+  // Clear the registry before main returns so the exclusive file lock is closed
+  // before Windows' existing atexit restart callback starts a replacement process.
+  auto denbar_deinit = util::fail_guard([]() {
+    denbar::set_host_runtime(nullptr);
+  });
+  const auto profile_state = denbar_host->initialize();
+  if (profile_state.blocked) {
+    BOOST_LOG(error) << "Denbar profile startup blocked: " << profile_state.error;
+    if (profile_state.error == "profile directory is locked or inaccessible") {
+      return -1;
+    }
+  } else if (profile_state.active) {
+    denbar::overlay_profile(config::video, *profile_state.active);
+    BOOST_LOG(info) << "Denbar profile revision [" << profile_state.active->revision << "] loaded; hardware validation pending";
+  }
+
 #ifdef _WIN32
   config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
 #endif
@@ -464,14 +487,22 @@ int main(int argc, char *argv[]) {
 
   if (video::probe_encoders()) {
     BOOST_LOG(error) << "Video failed to find working encoder"sv;
+    if (profile_state.active) {
+      denbar_host->startup_failed("requested hardware encoder or capture device is unavailable");
+    } else {
+      denbar_host->ready(denbar::ready_component_e::video);
+    }
+  } else {
+    denbar_host->ready(denbar::ready_component_e::video);
   }
 
   if (http::init()) {
     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
+    denbar_host->startup_failed("HTTP credentials or network initialization failed");
 
 #ifdef _WIN32
     BOOST_LOG(fatal) << "To relaunch Sunshine successfully, use the shortcut in the Start Menu. Do not run Sunshine.exe manually."sv;
-    std::this_thread::sleep_for(10s);
+    shutdown_event->view(10s);
 #endif
 
     return -1;
@@ -492,9 +523,37 @@ int main(int argc, char *argv[]) {
     return lifetime::desired_exit_code;
   }
 
-  std::jthread httpThread {nvhttp::start};
-  std::jthread configThread {confighttp::start};
-  std::jthread rtspThread {rtsp_stream::start};
+  // Catch constructor and bind exceptions as well as failures reported by the
+  // individual listeners; a thread merely existing is never a readiness signal.
+  auto run_listener = [&](auto entry, std::string_view name) {
+    denbar::guard_listener([&] {
+      entry();
+    },
+                           [&] {
+                             return shutdown_event->peek();
+                           },
+                           [&] {
+                             denbar_host->startup_failed(std::string(name) + " initialization failed");
+                           },
+                           [&] {
+                             shutdown_event->raise(true);
+                           });
+  };
+  std::jthread httpThread;
+  std::jthread configThread;
+  std::jthread rtspThread;
+  auto stop_listeners_before_join = util::fail_guard([&] {
+    shutdown_event->raise(true);
+  });
+  httpThread = std::jthread {[&]() {
+    run_listener(nvhttp::start, "GameStream HTTP/HTTPS");
+  }};
+  configThread = std::jthread {[&]() {
+    run_listener(confighttp::start, "Management HTTPS");
+  }};
+  rtspThread = std::jthread {[&]() {
+    run_listener(rtsp_stream::start, "RTSP");
+  }};
 
 #ifdef _WIN32
   // If we're using the default port and GameStream is enabled, warn the user

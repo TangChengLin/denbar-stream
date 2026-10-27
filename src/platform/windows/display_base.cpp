@@ -612,6 +612,24 @@ namespace platf::dxgi {
     DXGI_ADAPTER_DESC adapter_desc;
     adapter->GetDesc(&adapter_desc);
 
+    device_identity = denbar::query_device_identity(device.get());
+    DXGI_OUTPUT_DESC actual_output {};
+    if (SUCCEEDED(output->GetDesc(&actual_output))) {
+      output_id = utf_utils::to_utf8(actual_output.DeviceName);
+    }
+    unsigned matching_adapters = 0;
+    for (unsigned index = 0;; ++index) {
+      adapter_t candidate;
+      if (factory->EnumAdapters1(index, &candidate) != S_OK) {
+        break;
+      }
+      DXGI_ADAPTER_DESC1 description {};
+      if (SUCCEEDED(candidate->GetDesc1(&description)) && utf_utils::to_utf8(description.Description) == device_identity.adapter) {
+        ++matching_adapters;
+      }
+    }
+    adapter_name_ambiguous = matching_adapters > 1;
+
     auto description = utf_utils::to_utf8(adapter_desc.Description);
     BOOST_LOG(info)
       << std::endl
@@ -1032,12 +1050,14 @@ namespace platf {
         auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
 
         if (!disp->init(config, display_name)) {
+          disp->capture_backend = "ddx";
           return disp;
         }
       } else if (hwdevice_type == mem_type_e::system) {
         auto disp = std::make_shared<dxgi::display_ddup_ram_t>();
 
         if (!disp->init(config, display_name)) {
+          disp->capture_backend = "ddx";
           return disp;
         }
       }
@@ -1048,12 +1068,14 @@ namespace platf {
         auto disp = std::make_shared<dxgi::display_wgc_vram_t>();
 
         if (!disp->init(config, display_name)) {
+          disp->capture_backend = "wgc";
           return disp;
         }
       } else if (hwdevice_type == mem_type_e::system) {
         auto disp = std::make_shared<dxgi::display_wgc_ram_t>();
 
         if (!disp->init(config, display_name)) {
+          disp->capture_backend = "wgc";
           return disp;
         }
       }

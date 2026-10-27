@@ -705,10 +705,16 @@ namespace safe {
       std::lock_guard lg {_lock};
 
       if (!_count) {
-        new (_object_buf.data()) element_type;
-        if (_construct(*reinterpret_cast<element_type *>(_object_buf.data())) != 0) {
+        auto *object = new (_object_buf.data()) element_type;
+        // A failed initialization never transfers ownership to ptr_t. Destroy
+        // the object's RAII members after the initializer unwinds its workers.
+        auto failed = util::fail_guard([&] {
+          object->~element_type();
+        });
+        if (_construct(*object) != 0) {
           return ptr_t {nullptr};
         }
+        failed.disable();
       }
 
       ++_count;
@@ -720,9 +726,9 @@ namespace safe {
     construct_f _construct;
     destruct_f _destruct;
 
-    std::array<std::uint8_t, sizeof(element_type)> _object_buf;
+    alignas(element_type) std::array<std::uint8_t, sizeof(element_type)> _object_buf;
 
-    std::uint32_t _count;
+    std::uint32_t _count {};
     std::mutex _lock;
   };
 

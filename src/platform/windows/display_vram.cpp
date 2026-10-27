@@ -1124,6 +1124,7 @@ namespace platf::dxgi {
       int result = base.init(display, adapter_p, pix_fmt);
       d3d11_device = base.device.get();
       hardware = d3d11_device != nullptr;
+      device_identity = denbar::query_device_identity(d3d11_device);
       return result;
     }
 
@@ -1253,6 +1254,8 @@ namespace platf::dxgi {
       if (base.init(display, adapter_p, pix_fmt)) {
         return false;
       }
+
+      device_identity = denbar::query_device_identity(base.device.get());
 
       auto factory = nvenc::nvenc_dynamic_factory::get();
       if (!factory) {

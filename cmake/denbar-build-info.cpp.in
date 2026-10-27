@@ -1,0 +1,15 @@
+/**
+ * @file denbar-build-info.cpp
+ * @brief Build-time source and dependency fingerprint, never inferred from a report collector checkout.
+ */
+#include <string>
+
+namespace denbar {
+  /**
+   * @brief Read immutable build provenance embedded at CMake configuration time.
+   * @return JSON object with source revision, tracked/untracked dirty state and dependency-lock digest.
+   */
+  std::string build_info_json() {
+    return R"denbar({"sourceCommit":@DENBAR_SOURCE_JSON@,"sourceDirty":@DENBAR_DIRTY_JSON@,"dependenciesSha256":"@DENBAR_LOCK_HASH@"})denbar";
+  }
+}

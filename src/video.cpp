@@ -27,6 +27,7 @@ extern "C" {
 // local includes
 #include "cbs.h"
 #include "config.h"
+#include "denbar/host.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -1469,6 +1470,9 @@ namespace video {
   };
 
   static encoder_t *chosen_encoder;
+  static thread_local bool probing_encoder = false;  ///< Probe sessions never become live media diagnostics.
+  static thread_local std::optional<denbar::selection_result_t> created_probe_selection;  ///< Identity from the latest created probe session.
+  static thread_local std::optional<denbar::selection_result_t> verified_probe_selection;  ///< SDR 4:2:0 probe that actually produced an IDR.
   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
@@ -2377,15 +2381,73 @@ namespace video {
    * @return Constructed encode session object.
    */
   std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
+    const auto profile = denbar::active_profile();
+    const auto host = denbar::get_host_runtime();
+    denbar::selection_result_t selection;
+    selection.requested_encoder = profile ? profile->encoder : config::video.encoder;
+    selection.actual_encoder = encoder.name;
+    if (disp) {
+      selection.capture_backend = disp->capture_backend;
+      selection.capture_adapter = disp->device_identity.adapter;
+      selection.capture_adapter_id = disp->device_identity.adapter_id;
+      selection.output_id = disp->output_id;
+      selection.adapter_name_ambiguous = disp->adapter_name_ambiguous;
+    }
+    if (encode_device) {
+      selection.encode_adapter = encode_device->device_identity.adapter;
+      selection.encode_adapter_id = encode_device->device_identity.adapter_id;
+    }
+    const bool hardware_device = encode_device && encode_device->device_identity.hardware;
+    std::unique_ptr<encode_session_t> result;
+    std::string codec;
+    denbar::mode_request_t media {config.videoFormat == 1 ? "hevc" : config.videoFormat == 0 ? "h264" :
+                                                                                               "av1",
+                                  config.width,
+                                  config.height,
+                                  config.framerate,
+                                  config.bitrate};
     if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
-      return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device));
+      auto session = make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device));
+      if (session) {
+        const auto *context = session->avcodec_ctx.get();
+        codec = context->codec->name;
+        media.width = context->width;
+        media.height = context->height;
+        media.bitrate_kbps = static_cast<int>(context->bit_rate / 1000);
+#ifdef _WIN32
+        selection.hardware = encoder.name == "quicksync" && hardware_device && denbar::query_qsv_hardware(context);
+#endif
+      }
+      result = std::move(session);
     } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
-      return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
+      result = make_nvenc_encode_session(config, std::move(nvenc_encode_device));
+      selection.hardware = result && hardware_device && encoder.name == "nvenc";
+      codec = media.codec + "_nvenc";
     }
 
-    return nullptr;
+    if (!result) {
+      selection.error = "encoder session creation failed";
+    }
+    if (profile && result) {
+      const auto output = display_device::map_output_name(profile->output_id);
+      if (const auto valid = denbar::validate_selection(*profile, selection, output); !valid) {
+        selection.error = valid.error();
+        result.reset();
+      }
+    }
+    if (probing_encoder) {
+      created_probe_selection = result ? std::optional {selection} : std::nullopt;
+    } else if (host) {
+      host->record_selection(selection, config.run_id);
+      if (!selection.error.empty()) {
+        host->record_error("encoder_failed", selection.error, config.run_id);
+      } else if (!probing_encoder) {
+        host->record_encoder(media, codec, config.run_id);
+      }
+    }
+    return result;
   }
 
   /**
@@ -2423,8 +2485,8 @@ namespace video {
     // to restart encoding as soon as possible. For cases where the NVENC driver
     // hang occurs, this thread may probably never exit, but it will allow
     // streaming to continue without requiring a full restart of Sunshine.
-    auto fail_guard = util::fail_guard([&encoder, &session] {
-      if (encoder.flags & ASYNC_TEARDOWN) {
+    auto fail_guard = util::fail_guard([&encoder, &session, &config] {
+      if ((encoder.flags & ASYNC_TEARDOWN) && config.run_id.empty()) {
         std::jthread encoder_teardown_thread {[session = std::move(session)]() mutable {
           BOOST_LOG(info) << "Starting async encoder teardown";
           session.reset();
@@ -3045,6 +3107,10 @@ namespace video {
       return -1;
     }
 
+    if (probing_encoder && config.dynamicRange == 0 && config.chromaSamplingType == 0 && created_probe_selection) {
+      verified_probe_selection = created_probe_selection;
+    }
+
     int flag = 0;
 
     // This check only applies for H.264 and HEVC
@@ -3067,6 +3133,9 @@ namespace video {
    */
   bool validate_encoder(encoder_t &encoder, bool expect_failure) {
     const auto output_name {display_device::map_output_name(config::video.output_name)};
+    if (denbar::active_profile() && !config::video.output_name.empty() && output_name.empty()) {
+      return false;
+    }
     std::shared_ptr<platf::display_t> disp;
 
     BOOST_LOG(info) << "Trying encoder ["sv << encoder.name << ']';
@@ -3293,6 +3362,14 @@ namespace video {
   }
 
   int probe_encoders() {
+    const auto profile = denbar::active_profile();
+    const auto previous_probing = probing_encoder;
+    probing_encoder = true;
+    created_probe_selection.reset();
+    verified_probe_selection.reset();
+    auto probing_guard = util::fail_guard([previous_probing] {
+      probing_encoder = previous_probing;
+    });
     if (!allow_encoder_probing()) {
       // Error already logged
       return -1;
@@ -3301,7 +3378,7 @@ namespace video {
     auto encoder_list = encoders;
 
     // If we already have a good encoder, check to see if another probe is required
-    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
+    if (!profile && chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
       return 0;
     }
 
@@ -3371,6 +3448,27 @@ namespace video {
 
       if (chosen_encoder == nullptr) {
         BOOST_LOG(error) << "Couldn't find any working encoder matching ["sv << config::video.encoder << ']';
+      }
+    }
+
+    if (profile) {
+      const bool codecs_available = chosen_encoder && std::ranges::all_of(profile->allowed_modes, [&](const auto &mode) -> bool {
+                                      if (!denbar::mode_enabled(*profile, mode)) {
+                                        return true;
+                                      }
+                                      return mode.codec == "hevc" ? chosen_encoder->hevc[encoder_t::PASSED] : chosen_encoder->h264[encoder_t::PASSED];
+                                    });
+      if (!chosen_encoder || chosen_encoder->name != profile->encoder || !codecs_available || !verified_probe_selection) {
+        chosen_encoder = nullptr;
+        if (const auto host = denbar::get_host_runtime()) {
+          denbar::selection_result_t failed;
+          failed.requested_encoder = profile->encoder;
+          failed.error = "profile encoder, output or codec unavailable";
+          host->record_selection(failed);
+          host->record_error("probe_failed", "profile encoder or codec unavailable; automatic fallback refused");
+        }
+        BOOST_LOG(error) << "Denbar profile encoder or codec unavailable; automatic fallback refused";
+        return -1;
       }
     }
 
@@ -3459,6 +3557,12 @@ namespace video {
     BOOST_LOG(info);
 
     auto &encoder = *chosen_encoder;
+
+    if (verified_probe_selection) {
+      if (const auto host = denbar::get_host_runtime()) {
+        host->record_selection(*verified_probe_selection);
+      }
+    }
 
     record_encoder_probe_results(encoder);
 

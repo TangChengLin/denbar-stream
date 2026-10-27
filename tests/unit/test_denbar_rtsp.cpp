@@ -6,7 +6,9 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <chrono>
 #include <string>
+#include <thread>
 
 // lib includes
 #include <boost/asio.hpp>
@@ -61,7 +63,9 @@ protected:
     profile->allow_experimental = true;
     profile->allowed_modes.push_back({"hevc", 1920, 1080, 60, 20000, "Experimental", ""});
     session.profile = profile;
-    session.admission = std::make_shared<denbar::admission_lease>(gate, *gate.reserve("paired-client"));
+    const auto token = gate.reserve("paired-client");
+    ASSERT_TRUE(token);
+    session.admission = std::make_shared<denbar::admission_lease>(gate, *token);
     session.id = static_cast<uint32_t>(session.admission->token());
     session.iv.resize(16);
     session.gcm_key.resize(16);
@@ -71,7 +75,9 @@ protected:
   void TearDown() override {
     stream::session::set_start_failure_hook({});
     rtsp_stream::terminate_sessions();
-    session.admission->release();
+    if (session.admission) {
+      session.admission->release();
+    }
     session.admission.reset();
     config::stream.lan_encryption_mode = previous_encryption;
     video::active_hevc_mode = previous_hevc;
@@ -176,14 +182,23 @@ TEST_F(DenbarRtsp, ActualTimerExpiryAllowsRetryAndCanceledCallbacksCannotExpireT
   });
   config::stream.ping_timeout = std::chrono::seconds(0);
   ASSERT_TRUE(rtsp_stream::launch_session_raise(launch));
-  rtsp_stream::poll_pending_callbacks();
-  EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
+  // Windows may enqueue the timer completion after the first nonblocking poll.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  do {
+    rtsp_stream::poll_pending_callbacks();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  } while (gate.state() != denbar::admission_state_e::idle && std::chrono::steady_clock::now() < deadline);
+  ASSERT_EQ(gate.state(), denbar::admission_state_e::idle);
 
-  session.admission = std::make_shared<denbar::admission_lease>(gate, *gate.reserve("expired-retry"));
+  const auto retry = gate.reserve("expired-retry");
+  ASSERT_TRUE(retry);
+  session.admission = std::make_shared<denbar::admission_lease>(gate, *retry);
   ++session.id;
   ASSERT_TRUE(rtsp_stream::launch_session_raise(launch));
   rtsp_stream::launch_session_clear(session.id);
-  session.admission = std::make_shared<denbar::admission_lease>(gate, *gate.reserve("new-owner"));
+  const auto next = gate.reserve("new-owner");
+  ASSERT_TRUE(next);
+  session.admission = std::make_shared<denbar::admission_lease>(gate, *next);
   ++session.id;
   config::stream.ping_timeout = std::chrono::seconds(60);
   ASSERT_TRUE(rtsp_stream::launch_session_raise(launch));

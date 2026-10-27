@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "role": "offline-reference-source",
+  "sha256": "2f4908b7e261b0cdfc86d038bd51992b831c4c4909b225ff3d5dcf217af23749",
+  "bytes": 25769237,
+  "codec": "hevc",
+  "profile": "Main",
+  "level": 123,
+  "pixelFormat": "yuv420p",
+  "width": 1920,
+  "height": 1080,
+  "rate": "60/1",
+  "bitrateBps": 20475041,
+  "audio": {
+    "codec": "aac",
+    "sampleRate": 48000,
+    "channels": 2
+  },
+  "frameIds": {
+    "encoding": "top 64 rows, 32 bands of 60 pixels, least significant bit at left; black=0 white=1",
+    "first": 0,
+    "last": 599,
+    "decoded": 600,
+    "distinct": 600,
+    "duplicates": 0
+  },
+  "qualification": "source-integrity-only; no live encoder, network, presentation or latency measurement"
+}

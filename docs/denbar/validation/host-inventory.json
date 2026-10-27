@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "observedAt": "2026-10-27T18:40:36+08:00",
+  "os": {"caption": "Windows 11 Pro", "version": "10.0.26300", "build": "26300", "architecture": "x64"},
+  "cpu": {"name": "12th Gen Intel(R) Core(TM) i5-12400", "cores": 6, "logicalProcessors": 12},
+  "ramBytes": 16936325120,
+  "gpus": [{"name": "Intel(R) UHD Graphics 730", "driverVersion": "32.0.101.6129", "driverDate": "2024-10-18", "status": "OK", "actualEncoder": "unknown"}],
+  "displays": [{"source": "\\\\.\\DISPLAY2", "monitor": "Mi Monitor", "targetId": 20531, "width": 2560, "height": 1440, "refreshNumerator": 24170000, "refreshDenominator": 402832, "active": true, "evidence": "QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS), status=0"}],
+  "softwareAtStart": {"sunshineRegisteredInstallationFound": false, "moonlightRegisteredInstallationFound": false, "sunshineOrMoonlightProcessFound": false, "sunshineServiceFound": false, "virtualHidBrokerServiceFound": false, "vigemDriverFound": false, "hidHideDriverFound": false},
+  "defaultPortsAtStart": {"checked": [47984,47989,47990,48010,47998,47999,48000,48002,48004,48006,48008], "tcpListeners": [], "udpListeners": []},
+  "evidenceMethods": ["Win32_OperatingSystem/Processor/ComputerSystem/VideoController", "QueryDisplayConfig and DisplayConfigGetDeviceInfo", "Win32_Service/SystemDriver/PnPSignedDriver; Get-PnpDevice", "HKLM/HKCU uninstall records and Program Files directories", "Get-NetTCPConnection and Get-NetUDPEndpoint"],
+  "limitations": ["WMI reports rounded 59Hz; use CCD rational refresh", "Portable applications outside standard folders may exist", "No encoding, capture, audio, input, pairing, network reachability or performance qualification implied", "No RTX30, RTX50 or RK3576 connected"]
+}

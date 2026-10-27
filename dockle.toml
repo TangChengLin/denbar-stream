@@ -37,6 +37,7 @@ inputs = [
   "docs/troubleshooting.md",
   "docs/building.md",
   "docs/denbar/build-baseline.md",
+  "docs/denbar/phase1-progress.md",
   "docs/denbar/profiles.md",
   "docs/denbar/deployment.md",
   "docs/denbar/validation/lan-matrix.md",

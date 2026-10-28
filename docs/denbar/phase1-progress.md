@@ -1,133 +1,110 @@
-# Phase-one implementation progress
+# 一期实施记录与待测清单
 
-The approved plan was executed inline by the primary agent on
-`codex/denbar-stream-integration`, starting from `72e4488e`. Read-only assistants
-reviewed lifecycle, hardware selection, recovery, deployment and reporting.
-No upstream refresh, gitlink update, push, master merge or installed-service
-replacement was performed. All 47 recursive gitlinks still match the lock.
+主代理从 `72e4488e` 开始，在 `codex/denbar-stream-integration` 分支逐项执行已批准的实施计划。
+辅助代理仅进行只读审查，覆盖会话生命周期、硬件选择、恢复、部署和报告。
+实施期间没有更新上游、移动子模块 gitlink、推送远程、合并 master 或替换已安装服务。
+全部 47 个递归子模块的 gitlink 仍与依赖锁定记录一致。
 
-## Task outcomes
+## 各任务实施结果
 
-| Task | Implemented and verified | Remaining real gates |
+| 任务 | 已实现并验证 | 尚待实机验收 |
 |---|---|---|
-| S1 | Fixed UCRT64 toolchain/packages/FFmpeg; baseline native and Web suites; standard Moonlight 6.2.0 pairing and live HEVC video; 600-frame dynamic reference source checked | Live audio, input and physical LAN; RK3576 tool/product comparison |
-| S2 | Authoritative profiles, strict tuples, revision conflict, authenticated/CSRF management, public capability export, Vue editor; journalled atomic recovery preserves pairing/configuration | Qualification remains Experimental |
-| S3 | Actual DXGI capture/encode identities and QSV hardware session validation; no profile fallback; real unavailable NVENC and unresolved output roll back to working QSV | RTX 30/50 and multi-GPU hardware; physical disabling of the current QSV device |
-| S4 | One shared admission/configuration authority, reservation generations, real RTSP validation, partial worker failure cleanup, certificate-specific revocation, ordinary restart exclusion | Two physical clients, 20 LAN reconnect cycles and long-running resource checks |
-| S5 | Read-only ownership/port/ACL preflight, rollback procedure, packaged tools/docs/license and ZIP content/hash inspection | Fresh/repeated machine installation, installer failure rollback, upgrade/uninstall retention |
-| S6 | Shared runId, actual media/configuration/build evidence, first-stage monotonic timing, typed reports, dynamic-frame statistics and explicit unknowns | Three GPU families, RK3576/product C0b/C5/C9, 30-minute dynamic-frame and two-hour thermal gates, 100 menu transitions, physical input-to-photon |
+| S1 | 固定 UCRT64 工具链、软件包和 FFmpeg；完成原生与 Web 基线测试；标准 Moonlight 6.2.0 配对并解码实时 HEVC 视频；校验含 600 个动态帧号的参考测试源 | 真实音频、输入和物理局域网；RK3576 测试工具与产品客户端对照 |
+| S2 | 配置档案（profile）作为权威来源；严格校验完整媒体参数组合；版本冲突检测；管理接口认证和 CSRF 防护；公开能力导出；Vue 编辑界面；带事务日志的原子恢复，保留配对和配置 | 档位资格仍为 Experimental（实验性） |
+| S3 | 校验实际 DXGI 采集/编码设备身份及 QSV 硬件会话；禁止偏离 profile 的编码器回退；实测不可用 NVENC 和无法解析的输出设备均能回退至原有可用 QSV 配置 | RTX 30/50、多 GPU；在实机上禁用当前 QSV 设备后的故障恢复 |
+| S4 | 会话准入与配置共用互斥机制；带代号的预留状态；实际 RTSP 参数校验；工作线程部分启动失败后的清理；按客户端证书撤销连接；普通重启与串流互斥 | 两台物理客户端；20 次局域网断线重连；长时间运行的资源检查 |
+| S5 | 只读服务/进程归属、端口和 ACL 预检；回退流程；打包工具、文档和许可证；检查 ZIP 内容与哈希 | 实机全新/重复安装；安装失败回退；升级及卸载后的配置、配对保留 |
+| S6 | 统一 runId；实际媒体、配置及构建证据；基于单调时钟的首次阶段计时；按字段类型约束的报告；动态帧统计；明确保留未知指标 | 三类 GPU；RK3576/产品客户端 C0b、C5、C9；30 分钟动态帧、两小时热稳态、100 次菜单切换及物理输入到光子测量 |
 
-S2/S3/S4 shipped as one coherent source commit because startup policy,
-admission and actual encoder validation must be connected before use. Pure
-logic and integration regression tests were introduced incrementally; the
-ignored execution directory retains failing-before/passing-after evidence.
-No unchecked physical gate is implied by completing the implementation.
+S2/S3/S4 合并为一个完整的源码提交，因为启动策略、会话准入和实际编码器校验必须接通后才能使用。
+纯逻辑与集成回归测试按实施步骤逐步加入；被 Git 忽略的执行目录保留了实现前失败、实现后通过的证据。
+实现完成不代表尚未执行的实机验收已经通过。
 
-## Validation
+## 验证结果
 
-- Native: 967 tests, 956 passed, 11 conditional skips, zero failures (29.060 s).
-  Skips are the existing tray workflow, licensed Virtual HID, unavailable
-  NVENC/AMF and seven Windows-inapplicable external command fixtures.
-- Web: 13 files, 224 tests passed, including 12 profile-management cases.
-- PowerShell: deployment inventory 16 checks, real backup ACL 3 checks,
-  collector 24 checks and frame statistics 15 checks passed. JSON schema
-  validation rejects extra credential fields and unearned qualification.
-- Doxygen/Dockle: 1185 HTML pages built with strict checking. Locked uv docs
-  dependencies and explicit pinned theme assets are documented in build-baseline.md.
-- Native formatting: `uv run --locked lb-update-clang-format`, inspected with
-  no unrelated source changes. CMake lint passed on LF-normalized read-only
-  copies using four-space indentation and 240-column limits; the linter's
-  auto-line-ending path crashes on this tool version. CMake configuration and
-  Ninja builds passed; no build-system test project was invented.
-- Denbar source coverage: lines 97.9% (833/851), functions 100% (86/86), branches
-  58.4% (1388/2376). This is not 100% changed-code coverage. Remaining source
-  lines include real OS/COM failure paths and generation exhaustion; gcov branch
-  totals also include C++ exception edges. Coverage builds are not performance builds.
+- 原生测试：共 967 项，956 项通过，11 项按条件跳过，零失败，耗时 29.060 秒。
+  跳过项为既有托盘工作流、需授权的 Virtual HID、当前硬件不可用的 NVENC/AMF，以及 7 项不适用于 Windows 的外部命令测试。
+- Web 测试：13 个文件中的 224 项测试通过，其中包括 12 项 profile 管理用例。
+- PowerShell：部署清单 16 项检查、真实备份 ACL 3 项检查、报告采集器 24 项检查、帧统计 15 项检查全部通过。
+  JSON schema 校验会拒绝额外凭据字段和未经验证的资格升级。
+- Doxygen/Dockle：严格检查下成功构建 1185 个 HTML 页面。
+  锁定的 uv 文档依赖和固定主题资源的准备方法见 build-baseline.md。
+- 原生代码格式：执行 `uv run --locked lb-update-clang-format`，检查后没有无关源码改动。
+  CMake lint 使用统一为 LF 的只读副本，以 4 空格缩进、240 列限制检查通过；该版本 lint 工具的自动换行符识别路径会崩溃。
+  CMake 配置及 Ninja 构建均通过，没有新增专用构建系统测试工程。
+- Denbar 源码覆盖率：行覆盖率 97.9%（833/851），函数覆盖率 100%（86/86），分支覆盖率 58.4%（1388/2376）。
+  这不等于全部修改代码达到 100% 覆盖。未覆盖源码行包括真实 OS/COM 失败路径和会话代号耗尽；gcov 分支总数还包含 C++ 异常路径。
+  带覆盖率插桩的构建不用于性能验收。
 
-The last full run exposed a Windows timer-test assumption: an already-expired
-Asio timer need not be dispatched by its first nonblocking poll. The test now
-waits to a bounded deadline and checks reservation success before dereferencing.
-The timer case then passed 100 consecutive repetitions and the full suite
-passed. Failure logs remain preserved; no production check or test was disabled.
+最后一轮全量测试暴露了 Windows 定时器测试中的时序假设：Asio 定时器已经到期，不代表第一次非阻塞轮询就能执行其回调。
+测试已改为在截止时间内等待，并在解引用预留结果前确认成功。
+修正后，该定时器用例连续运行 100 次通过，全量测试也通过。
+失败日志继续保留，没有禁用生产检查或测试。
 
-Independent final review found stale configure-time provenance and acceptance
-of empty source fingerprints. Both were fixed and re-reviewed. Build provenance
-now refreshes before each build without rewriting unchanged generated content.
-The schema review also led to stricter rejection of null hardware entries.
+最终独立审查发现两项问题：仅在 CMake 配置时生成的构建指纹可能过期；报告采集器会接受空的源码指纹。
+两项均已修复并完成复查。构建指纹现在于每次构建前刷新，内容未变化时不重写生成文件。
+schema 审查还促成了更严格的输入检查，拒绝硬件数组中的空条目。
 
-## Local commits
+## 本地提交
 
-- `d4a286aa`: Windows CRLF portability of the existing Web documentation fixture.
-- `0fbdbb7a`: S1 toolchain, dependency and hardware baseline.
-- `762c3857`: S2/S3/S4 profile authority, hardware selection and session lifecycle.
-- `ad243352`: S5 deployment verifier, backup checks and packaging documentation.
-- `5563867f`: deterministic Windows timer expiry regression.
-- `d2c0c05f`: S6 correlated reports, measured stage timing and build provenance.
-- `ffae633a`: locked documentation tools and reproducible theme preparation.
+- `d4a286aa`：修正既有 Web 文档测试对 Windows CRLF 换行符的兼容性。
+- `0fbdbb7a`：记录 S1 工具链、依赖和硬件基线。
+- `762c3857`：实现 S2/S3/S4 的 profile 权威、硬件选择和会话生命周期。
+- `ad243352`：实现 S5 部署验证器、备份检查及打包文档。
+- `5563867f`：修正 Windows 定时器到期回归测试的时序稳定性。
+- `d2c0c05f`：实现 S6 关联报告、实测阶段计时和构建指纹。
+- `ffae633a`：锁定文档工具，记录可复现的主题资源准备流程。
 
-## Observed runtime behavior
+## 实际运行观察
 
-On UHD 730 driver 32.0.101.6129, the isolated Release host used DDX and actual
-hardware `hevc_qsv`. Standard Moonlight requested HEVC 1920x1080, target 60 fps,
-20,000 Kbps; the successful encoder used 14,987 Kbps after protocol overhead.
-The display was 2560x1440 at approximately 59.9506 Hz. These are observed device
-and encoder settings, not a distinct-frame rate or physical presentation result.
+在使用驱动 32.0.101.6129 的 UHD 730 上，隔离的 Release 主机使用 DDX 采集和实际硬件编码器 `hevc_qsv`。
+标准 Moonlight 请求 HEVC、1920x1080、目标 60 fps、20,000 Kbps；扣除协议开销后，成功创建的编码器使用 14,987 Kbps。
+显示器模式为 2560x1440，刷新率约 59.9506 Hz。
+这些是观察到的设备状态和编码器配置，不代表不同帧的实际吞吐或物理上屏结果。
 
-Applying a valid profile restarted and confirmed only after encoder/listener
-readiness. Selecting unavailable NVENC or an unresolved output restored the
-previous profile bytes and restarted to QSV. User configuration, pairing state
-and credentials retained their five original hashes. With a real client active,
-profile apply, ordinary config save and restart all returned HTTP 409. Abrupt
-disconnect released admission and retained Desktop; standard Moonlight resumed
-it with a different runId and decoded video again.
+应用有效 profile 后，服务重启，并在编码器及监听器就绪后确认配置。
+选择不可用的 NVENC 或无法解析的输出设备时，会逐字节恢复此前的 profile 文件，并重启回可用的 QSV 配置。
+用户配置、配对状态及凭据对应的 5 个原始文件哈希保持不变。
+真实客户端串流期间，profile 应用、普通配置保存和重启操作均返回 HTTP 409。
+客户端突然断开后，传输准入占用被释放，Desktop 应用保留；标准 Moonlight 随后使用新的 runId 恢复连接并再次解码视频。
 
-The host has no active Windows audio render endpoint (default endpoint lookup
-fails with 0x80070490), so capture and audible playback did not pass. Keyboard,
-mouse and gamepad end-to-end input remain unverified. No input driver was
-installed. The user handled the Windows network authorization prompt; physical
-LAN reachability still needs a client on the other machine. Initial baseline
-video was visually observed; later runs are supported by server and decoder
-logs. A later desktop screenshot recheck was unavailable because the UI helper
-returned stale window IDs, so no new visual observation is claimed.
+主机没有活动的 Windows 音频渲染端点，查找默认端点返回 0x80070490，因此音频采集和可听播放尚未通过。
+键盘、鼠标及手柄的端到端输入仍未验证；本次没有安装输入驱动。
+用户已处理 Windows 网络访问授权弹窗，物理局域网可达性仍需另一台机器上的客户端验证。
+初始基线视频经过目视确认，后续运行由服务端和解码器日志提供证据。
+之后尝试再次查看桌面截图时，UI 辅助工具返回了失效的窗口 ID，因此没有把该次检查记为新的目视验证。
 
-## Client handoff and next work
+## 客户端交接与后续工作
 
-Local client material is under `cmake-build-denbar-release/interop`: connection
-and pairing instructions, public `host-profile.json`, correlated report and
-dynamic reference source with its hash/bitstream description. Private credentials,
-certificates and unsanitized logs remain in the ignored runtime directory.
-The package manifest records exact binary/ZIP hashes and the embedded build
-revision; runtime evidence must not be replaced by the collector checkout HEAD.
+本地客户端资料位于 `cmake-build-denbar-release/interop`，包含连接和配对说明、公开的 `host-profile.json`、
+关联报告，以及带哈希和码流说明的动态参考测试源。
+私有凭据、证书和未经脱敏的日志仅保存在被 Git 忽略的运行目录中。
+产物清单记录了二进制和 ZIP 的准确哈希及内嵌构建提交号；不能用报告采集器所在工作区的 HEAD 代替运行中程序的证据。
 
-For the next physical client run, obtain a fresh public profile, launch its
-complete allowed tuple, then have the host operator export diagnostics and pass
-the new runId to the client report. Return board/BSP/kernel/MPP/Qt/QPA versions,
-dependency-lock digest, presenter backend/owner/fourcc/modifier, C0b comparison
-and C5 selection. Supply per-layer decoded dynamic frame IDs with calibrated
-clock domains for C9. The saved loopback runId must not be reused for that run.
+下一次物理客户端联调时，先获取新的公开 profile，按其中允许的完整参数组合启动连接，
+再由主机操作者导出诊断信息，将新的 runId 传给客户端报告。
+客户端需返回开发板、BSP、内核、MPP、Qt、QPA 版本，依赖锁文件摘要，
+呈现后端（presenter backend）、owner、fourcc、modifier，以及 C0b 对比结果和 C5 选定路径。
+C9 需要提供各层解码得到的动态帧号，并明确经过校准的时钟域。
+不得为新联调复用已经保存的本机回环测试 runId。
 
-1440p240 remains unqualified on every matrix row. Real dynamic frames and
-hardware measurements, including the product's Qt UI, are required before any
-Verified mode or release tag. Deployment and publishing await the user's
-separate instructions; the current ZIP is a local development artifact.
+验收矩阵中的所有组合均未取得 1440p240 资格。
+只有完成真实动态帧号和硬件测量，并覆盖产品的 Qt 界面，才能将模式标为 Verified（已验证）或创建发布标签。
+部署和发布等待用户另行指示；当前 ZIP 仅为本地开发产物。
 
-## Final portable-package smoke test
+## 最终便携包冒烟测试
 
-The clean source package is `ffae633a97304a85354d6927a0c8b85500e3c409`.
-CPack removes symbols, so the packaged executable was tested separately from
-the unstripped build output. The unpacked ZIP started with the preserved profile
-and pairing, standard Moonlight decoded live HEVC video, all three busy mutation
-checks returned 409, and disconnect released admission while retaining Desktop.
-No installer or service script ran. The isolated packaged host remains idle and
-available for the next client; only the test client was stopped.
+便携包来自干净的源码提交 `ffae633a97304a85354d6927a0c8b85500e3c409`。
+CPack 会移除符号，因此已将包内可执行文件与构建目录中未移除符号的文件分别验证。
+解压后的 ZIP 使用保留的 profile 和配对信息成功启动，标准 Moonlight 解码了实时 HEVC 视频，
+活动流期间的 3 类管理修改检查均返回 409，断开后释放传输准入占用并保留 Desktop。
+没有执行安装器或服务脚本。测试结束时，仅停止了测试客户端，隔离的便携包主机保持空闲，供下一台客户端继续联调。
 
-- Portable-package runId: `4C86E9320FCAEEFAF472334AF3634A58`.
-- ZIP SHA-256: `df54310e0e46eb6e1a88de445ca6b4182f4dd4a08a4a4ed1eaee563799067288`.
-- Tested packaged EXE SHA-256: `40c1b516bc4e527e7ce7e86b60ad96c96f889531d62ecdf3265c71c6c7b8d3ee`.
-- Report, public capability, hash manifest and connection guide are in
-  `cmake-build-denbar-release/interop/4C86E9320FCAEEFAF472334AF3634A58/`.
-- JSON schema validation passed against the actual report. It retains the
-  embedded clean source fingerprint and does not infer physical measurements.
+- 便携包测试 runId：`4C86E9320FCAEEFAF472334AF3634A58`。
+- ZIP SHA-256：`df54310e0e46eb6e1a88de445ca6b4182f4dd4a08a4a4ed1eaee563799067288`。
+- 已测试的包内 EXE SHA-256：`40c1b516bc4e527e7ce7e86b60ad96c96f889531d62ecdf3265c71c6c7b8d3ee`。
+- 报告、公开能力清单、哈希清单和连接指南位于
+  `cmake-build-denbar-release/interop/4C86E9320FCAEEFAF472334AF3634A58/`。
+- 实际报告已通过 JSON schema 校验，保留了内嵌的干净源码指纹，没有推断未测量的物理指标。
 
-The final progress/checklist commit is documentation only; it does not change
-the source revision embedded in this tested development package.
+最终进度和待测清单提交仅修改文档，不改变这个已测试开发包内嵌的源码提交号。

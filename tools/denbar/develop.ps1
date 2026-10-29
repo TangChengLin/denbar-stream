@@ -125,10 +125,13 @@ try {
         $latest = Get-Content -LiteralPath (Join-Path $build 'dist/latest-package.txt') -Raw
         $zip = Join-Path $build ('dist/' + $latest.Trim())
         $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-        $stage = Join-Path $build ('local-deploy/' + [IO.Path]::GetFileNameWithoutExtension($zip) + '-' + $digest.Substring(0,12))
+        # Keep Windows PowerShell 5.1 extraction paths below MAX_PATH even with
+        # the ZIP's own top-level directory and long shader file names.
+        $stage = Join-Path $build ('local-deploy/' + $digest.Substring(0,16))
         if (-not (Test-DenbarStage $zip $stage $digest)) {
             if (Test-Path -LiteralPath $stage) { Rename-Item -LiteralPath $stage -NewName ([IO.Path]::GetFileName($stage) + '.incomplete-' + [DateTime]::UtcNow.Ticks) }
-            $temporary = $stage + '.staging-' + [guid]::NewGuid().ToString('N')
+            $temporary = Join-Path (Split-Path $stage) ('tmp-' + [guid]::NewGuid().ToString('N').Substring(0,12))
+            if (Test-Path -LiteralPath $temporary) { throw 'Temporary deployment directory already exists; preserve it for inspection.' }
             Expand-Archive -LiteralPath $zip -DestinationPath $temporary -ErrorAction Stop
             if (-not (Test-DenbarStage $zip $temporary $digest $false)) { throw 'Extracted package failed file verification.' }
             [IO.File]::WriteAllText((Join-Path $temporary '.denbar-stage.sha256'),$digest,[Text.Encoding]::ASCII)

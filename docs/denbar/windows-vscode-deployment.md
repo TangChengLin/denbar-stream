@@ -56,9 +56,18 @@ gcc --version
 .\tools\denbar\develop.ps1 -Action Package
 ```
 
-Release 编译目录为 `cmake-build-denbar-release`；测试目录为 `cmake-build-denbar`。
-ZIP 在 `cmake-build-denbar-release/dist/denbar-stream-COMMIT8-win64-dev.zip`，校验文件后缀为 `.zip.sha256`；`.zip.manifest.json` 记录实际编译进程序的源码、脏状态和依赖指纹，以及包哈希。
-`dist/latest-package.txt` 记录最新包名。本机部署在 `local-deploy/` 下，完整包之间不混用 DLL、Web 资源或着色器。
+Release 编译目录为 cmake-build-denbar-release，测试目录为 cmake-build-denbar。
+打包输出示例（COMMIT8 表示实际提交号前八位）：
+
+```text
+cmake-build-denbar-release/dist/denbar-stream-COMMIT8-win64-dev.zip
+cmake-build-denbar-release/dist/denbar-stream-COMMIT8-win64-dev.zip.sha256
+cmake-build-denbar-release/dist/denbar-stream-COMMIT8-win64-dev.zip.manifest.json
+cmake-build-denbar-release/dist/latest-package.txt
+```
+
+manifest 记录实际编译进程序的源码、脏状态和依赖指纹，以及包哈希；latest-package.txt 记录最新包名。
+本机部署在 local-deploy 子目录，完整包之间不混用 DLL、Web 资源或着色器。
 单独调用 Run 而未传 `-ConfigPath` 时，创建并使用 `cmake-build-denbar-release/local-runtime/sunshine.conf`；
 它是独立的开发运行资料，首次使用需建立该实例自己的管理员和配对。
 

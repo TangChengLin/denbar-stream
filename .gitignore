@@ -44,6 +44,7 @@
 # build directories
 build/
 cmake-*/
+/.superpowers/
 /.dockle/
 /_site/
 

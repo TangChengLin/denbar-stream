@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "activeProfileId": "rtx-lan-experimental",
+  "profiles": [
+    {
+      "schemaVersion": 1,
+      "id": "rtx-lan-experimental",
+      "revision": "draft",
+      "capture": "ddx",
+      "encoder": "nvenc",
+      "adapterName": "",
+      "outputId": "",
+      "requireHardware": true,
+      "allowExperimental": true,
+      "allowedModes": [
+        {
+          "codec": "hevc",
+          "width": 1920,
+          "height": 1080,
+          "fps": 60,
+          "maxBitrateKbps": 40000,
+          "qualification": "Experimental",
+          "qualificationId": ""
+        },
+        {
+          "codec": "hevc",
+          "width": 2560,
+          "height": 1440,
+          "fps": 240,
+          "maxBitrateKbps": 100000,
+          "qualification": "Experimental",
+          "qualificationId": ""
+        }
+      ]
+    }
+  ]
+}

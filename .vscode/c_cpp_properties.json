@@ -1,0 +1,17 @@
+{
+  "configurations": [
+    {
+      "name": "Denbar UCRT64",
+      "compilerPath": "C:/msys64/ucrt64/bin/g++.exe",
+      "compileCommands": "${workspaceFolder}/cmake-build-denbar-release/compile_commands.json",
+      "intelliSenseMode": "windows-gcc-x64",
+      "cppStandard": "c++23",
+      "cStandard": "c17",
+      "includePath": [
+        "${workspaceFolder}",
+        "${workspaceFolder}/third-party"
+      ]
+    }
+  ],
+  "version": 4
+}

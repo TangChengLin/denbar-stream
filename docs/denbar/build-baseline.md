@@ -39,7 +39,7 @@ Ensure its directory is on the UCRT64 shell's PATH, together with `.venv/Scripts
 ```powershell
 uv sync --locked
 uv sync --locked --group docs
-& 'C:\msys64\msys2_shell.cmd' -defterm -here -no-start -ucrt64 -c 'cmake -S . -B cmake-build-denbar -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTS=ON -DBUILD_DOCS=ON -DSUNSHINE_PUBLISHER_NAME=Denbar -DSUNSHINE_PUBLISHER_WEBSITE=https://github.com/TangChengLin/denbar-stream -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/TangChengLin/denbar-stream/issues -DFFMPEG_PREPARED_BINARIES=E:/VisualStudioProjects/denbar-stream/cmake-build-denbar/_deps/ffmpeg-v2026.1017.131201/ffmpeg'
+& 'C:\msys64\msys2_shell.cmd' -defterm -here -no-start -ucrt64 -c 'cmake -S . -B cmake-build-denbar -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTS=ON -DBUILD_DOCS=ON -DSUNSHINE_PUBLISHER_NAME=Denbar -DSUNSHINE_PUBLISHER_WEBSITE=https://github.com/TangChengLin/denbar-stream -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/TangChengLin/denbar-stream/issues -DFFMPEG_PREPARED_BINARIES=E:/VisualStudioCodeProjects/denbar-stream/cmake-build-denbar/_deps/ffmpeg-v2026.1017.131201/ffmpeg'
 & 'C:\msys64\msys2_shell.cmd' -defterm -here -no-start -ucrt64 -c 'cmake --build cmake-build-denbar --parallel 4'
 & 'C:\msys64\msys2_shell.cmd' -defterm -here -no-start -ucrt64 -c './cmake-build-denbar/tests/test_sunshine.exe --gtest_color=no'
 npm test
@@ -60,7 +60,7 @@ virtual environment on PATH, prepare the theme's locked assets and build:
 npm --prefix third-party/dockle ci --ignore-scripts
 npm --prefix third-party/dockle run sync:highlighter
 npm --prefix third-party/dockle run sync:lucide
-export PYTHONPATH="E:/VisualStudioProjects/denbar-stream/third-party/dockle/src"
+export PYTHONPATH="E:/VisualStudioCodeProjects/denbar-stream/third-party/dockle/src"
 cmake --build cmake-build-denbar --target docs
 ```
 

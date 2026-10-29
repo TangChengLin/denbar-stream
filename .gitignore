@@ -35,7 +35,11 @@
 .idea/
 
 # VSCode IDE
-.vscode/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+!.vscode/c_cpp_properties.json
 
 # build directories
 build/

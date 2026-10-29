@@ -126,3 +126,28 @@ CPack 会移除符号，因此已将包内可执行文件与构建目录中未�
 交接说明已明确要求先由主机操作者启动已有隔离实例并确认就绪，再开展物理局域网和配对验证。
 本次未启动服务或执行新的媒体测试，也未修改服务端开发 ZIP、历史 runId 或档位资格。
 下一次 launch/resume 必须使用服务端新生成的 runId，不能复用交接包内的历史回环记录。
+
+## 2026-10-29 工程迁移和 VS Code 开发入口
+
+当前有效工作目录为 `E:/VisualStudioCodeProjects/denbar-stream`。源码、Git 数据、47 个递归子模块、私有运行资料及历史产物已转入新目录；
+Git 连通性和子模块提交核对通过，工程文件中的原源码目录引用已替换。CMake 主缓存及 FetchContent 子构建缓存按新位置重新生成，
+着色器目录联接已指向新源码；Python 虚拟环境通过 `uv sync --locked --reinstall --group docs --python 3.14.10` 重新生成入口。
+历史 ZIP、日志和实测报告作为原始证据保留原内容，不将旧二进制的指纹冒充成新构建结果。
+
+保留的工具链仍为 `C:/msys64`（GCC 16.2.0）；开始菜单的 5 个 MSYS2 快捷方式已改指该目录。
+工作区 PowerShell 的 PATH 已显式前置其 UCRT64 bin。VS Code 集成终端继承旧进程环境的问题及刷新方法见新指南。
+
+已新增可跟踪的 `.vscode` 配置、`tools/denbar/develop.ps1` 和 `develop.sh`。
+`Ctrl+Shift+B` 执行 Release 构建；“运行任务”提供环境检查、原生/Web 测试、文档、ZIP 打包、本机部署和隔离启动。
+部署阶段逐文件校验 ZIP 内容，以完成标记和临时目录原子改名避免复用中断的解压；启动前复查进程及 TCP/UDP 端口，工作流通过文件锁互斥。
+原有配对状态、私钥、证书、管理员凭据和 profile 已逐字节复制到 `cmake-build-denbar-release/local-runtime`，
+其中 `sunshine.conf` 仅调整运行路径。本次没有回滚客户端此前已经产生的配对进展。
+
+验证结果：Release 配置/构建和 CPack 打包通过；原生测试 967 项，956 通过、11 条件跳过、零失败；
+Web 224 项通过；部署完整性与真实 TCP/UDP 端口冲突检查 9 项通过。独立只读审查提出的解压完整性、UDP 冲突和预检命令问题已修复并复查。
+新文档见 [Windows 开发与部署指南](windows-vscode-deployment.md)，完整实验 profile 见 [Nvidia profile](nvidia-phase1-profile.json)。
+
+**清理尚未完成：** 自动执行审批返回 `blocked by policy`，拦截了原目录残留和 `C:/Program Files/msys64` 的删除，没有提供更具体原因。
+原目录目前仅残留空 Git 目录和 169 个已复制校验的只读依赖文件；另一套 MSYS2 也仍在磁盘上，均不用于当前构建。
+对应的用户历史和卸载注册项已备份；本机执行目录下准备了 `finish-cleanup.ps1`，供用户在管理员 PowerShell 中检查并执行。
+代理未运行该清理脚本，也未通过替代删除方式绕过审批拦截。

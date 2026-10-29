@@ -4,7 +4,7 @@
 
 ## 1. 仓库和已发布基线
 
-- 本机目录：`E:/VisualStudioProjects/denbar-stream`。
+- 本机目录：`E:/VisualStudioCodeProjects/denbar-stream`。
 - origin：`https://github.com/TangChengLin/denbar-stream.git`。
 - upstream：`https://github.com/LizardByte/Sunshine.git`。
 - 开发分支：`codex/denbar-stream-integration`。继续该分支，保护已有改动；如接收时已有人开发，先核对实际HEAD和工作区，不能重置到本文旧提交。
@@ -16,7 +16,7 @@
 1. `docs/superpowers/specs/2026-10-27-denbar-stream-integration-design.md`
 2. `docs/superpowers/plans/2026-10-27-denbar-stream-server-plan.md`
 
-仓内交接入口为 `docs/denbar/phase1-handoff.md`。新Agent先读 `AGENTS.md` 和以上文档，再核对当前源码与工具链。不要从移动的upstream/master重新开始，也不要因目录叫VisualStudioProjects就改成未经验证的MSVC工程。
+仓内交接入口为 `docs/denbar/phase1-handoff.md`。新Agent先读 `AGENTS.md` 和以上文档，再核对当前源码与工具链。不要从移动的upstream/master重新开始，也应继续沿用已验证的工具链，不因编辑器选择而切换为未经验证的 MSVC 工程。
 
 ## 2. 固定决策与实施顺序
 
@@ -59,7 +59,7 @@ S1不是整个任务的终点。先交付可复现的构建与对照结果，再
 ```text
 请在本机开始 denbar-stream 一期 Windows 串流服务端开发，并按已批准计划持续推进。
 
-项目目录：E:\VisualStudioProjects\denbar-stream
+项目目录：E:\VisualStudioCodeProjects\denbar-stream
 当前开发分支：codex/denbar-stream-integration
 origin：https://github.com/TangChengLin/denbar-stream.git
 upstream：https://github.com/LizardByte/Sunshine.git

@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 工作目录 `E:/VisualStudioProjects/denbar-stream`，开发基线 `d0b4a88ef727f8dabf80cc970a14739b55c885de`，分支 `codex/denbar-stream-integration`。
+- 工作目录 `E:/VisualStudioCodeProjects/denbar-stream`，开发基线 `d0b4a88ef727f8dabf80cc970a14739b55c885de`，分支 `codex/denbar-stream-integration`。
 - 主 C++23，保留上游第三方/CUDA 标准；Windows 使用 MSYS2 UCRT64；构建目录 `cmake-build-*`。
 - 一台主机同一时刻只允许一个活动串流连接；配对/加密/RTSP/RTP/FEC 线协议不修改。
 - 一期 HEVC Main、8-bit、4:2:0、SDR；1440p240 只有真实验证通过才标为已验证。

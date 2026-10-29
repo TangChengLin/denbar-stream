@@ -67,7 +67,7 @@
         "output": "1.6.1"
       },
       "ffmpegBundled": {
-        "command": "LC_ALL=C PKG_CONFIG_PATH=/e/VisualStudioProjects/denbar-stream/cmake-build-denbar/_deps/ffmpeg-v2026.1017.131201/ffmpeg/lib/pkgconfig pkg-config --modversion libavcodec libavutil libavformat libswscale libswresample opus vpl",
+        "command": "LC_ALL=C PKG_CONFIG_PATH=/e/VisualStudioCodeProjects/denbar-stream/cmake-build-denbar/_deps/ffmpeg-v2026.1017.131201/ffmpeg/lib/pkgconfig pkg-config --modversion libavcodec libavutil libavformat libswscale libswresample opus vpl",
         "exitCode": 0,
         "output": "63.1.102\r\n61.1.102\r\n63.1.102\r\n10.1.102\r\n7.1.102\r\n1.6.1\r\n2.17"
       },

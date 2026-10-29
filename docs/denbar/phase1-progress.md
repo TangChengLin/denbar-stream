@@ -160,3 +160,19 @@ Web 224 项通过；部署完整性与真实 TCP/UDP 端口冲突检查 9 项通
 新实例 PID 为 6524，认证管理接口返回 ready、busy=false、blocked=false、quicksync、hardware=true，四个 TCP 端口均已监听。
 本次运行包对应 5e526cbd 加本轮长路径修复，构建时 sourceDirty=true，manifest 与运行程序的指纹一致，未冒充干净发布版本。
 原有配对、证书和 profile 沿用迁移后的 local-runtime；当前仍是开发验证包，RTX/1440p240 验收状态保持待测。
+
+## 2026-10-29 VS Code 打包后处理修复
+
+用户运行 `Denbar: Package Release ZIP` 时，CPack 已生成 ZIP，随后 PowerShell 在计算包哈希时找不到 `Get-FileHash`，任务退出码为 1。
+已用原样继承环境的进程复现：VS Code 从 PowerShell 7 继承的模块搜索路径，使 Windows PowerShell 5.1 加载了另一版本的 Utility 模块；
+该版本未提供 Windows PowerShell 所需的 `Get-FileHash` 函数。直接从 PowerShell 7 调用 Windows PowerShell 会自动调整模块路径，不能代表该故障环境。
+
+开发入口现在将当前宿主的模块目录置于搜索路径首位，并通过该宿主的绝对 manifest 路径提前加载 Utility，同时保留原模块搜索路径。
+继承混合路径、仅含 PowerShell 7 路径、空路径三种 Windows PowerShell 5.1 环境，以及当前 PowerShell 7，均通过已知 SHA-256
+与解压、进程和网络预检命令可用性检查。独立只读审查未发现问题。本次改动仅涉及开发工具与文档。
+
+从 tasks.json 读取相同命令和参数、原样继承环境后，完整 Release 配置、构建、CPack 和 PowerShell 后处理重跑通过，任务退出码为 0。
+生成的开发 ZIP 含 162 个条目，必需的 EXE、DLL、Web 入口和服务脚本存在；ZIP、SHA-256 旁路文件与 manifest 的摘要一致：
+`bdf3f223a44ba30f73878b94ddc45ac29d72a50ba5be99919f3d58d7f1a6358c`。
+包对应 `53427e01` 加本轮修改，manifest 如实记录 `sourceDirty=true`；修复提交后的下一次打包会使用新的提交号。
+本轮没有修改原生媒体代码，未重复执行全套原生/Web 测试或开展新的硬件串流验收；RTX 和 1440p240 待测状态保持不变。

@@ -49,6 +49,8 @@ gcc --version
   本次迁移将原有配对、profile 和凭据复制到稳定的 `local-runtime` 目录；任务沿用该配置，已有 Sunshine 或所需端口被占用时会拒绝重复启动。
 
 任务使用 `tools/denbar/develop.ps1` 和 `develop.sh`，从脚本位置计算仓库根，不依赖固定的源码盘符。
+脚本会优先使用当前 PowerShell 自带的模块，避免 VS Code 从 PowerShell 7 继承的模块路径使 Windows PowerShell 5.1
+在 ZIP 生成后找不到 `Get-FileHash`，并保留原有模块搜索路径。
 也可以从 PowerShell 调用，例如：
 
 ```powershell

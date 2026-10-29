@@ -13,6 +13,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# VS Code process tasks may inherit another PowerShell edition's module paths.
+# Load this host's utility functions and retain the inherited paths for other tools.
+$hostModules = [IO.Path]::Combine($PSHOME, 'Modules')
+$env:PSModulePath = $hostModules + [IO.Path]::PathSeparator + $env:PSModulePath
+Import-Module ([IO.Path]::Combine($hostModules, 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop
+
 function Test-DenbarStage {
     <# .SYNOPSIS Verify every extracted ZIP file and the completed-stage marker before reuse. #>
     param([string]$ZipPath, [string]$StagePath, [string]$Digest, [bool]$CheckMarker = $true)

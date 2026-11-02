@@ -41,6 +41,8 @@ inputs = [
   "docs/denbar/profiles.md",
   "docs/denbar/deployment.md",
   "docs/denbar/windows-vscode-deployment.md",
+  "docs/denbar/windows-service.md",
+  "docs/denbar/validation/2026-11-02-input-permissions.md",
   "docs/denbar/validation/lan-matrix.md",
   "docs/contributing.md",
   "src",

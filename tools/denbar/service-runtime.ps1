@@ -1,0 +1,242 @@
+<# .SYNOPSIS Windows-only service/ACL integration for the Denbar deployment engine. #>
+function ConvertTo-DenbarPowerShellLiteral([string]$Value) { return "'" + $Value.Replace("'","''") + "'" }
+function New-DenbarElevationCommand([string]$Script,$Arguments) {
+    $command = '$ProgressPreference = ''SilentlyContinue''; & ' + (ConvertTo-DenbarPowerShellLiteral $Script)
+    foreach ($key in $Arguments.Keys) {
+        if ($key -notmatch '^[a-zA-Z]+$') { throw 'Invalid elevation parameter name.' }
+        $command += ' -' + $key
+        if ($Arguments[$key] -is [bool]) { $command += ':$' + $Arguments[$key].ToString().ToLowerInvariant() }
+        else { $command += ' ' + (ConvertTo-DenbarPowerShellLiteral ([string]$Arguments[$key])) }
+    }
+    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+}
+function Initialize-DenbarNative {
+    if ('DenbarServiceNative' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+public static class DenbarServiceNative {
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr data,int size,out int needed);
+    [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid,uint index);
+    [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenSCManager(string machine,string database,uint access);
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenService(IntPtr manager,string name,uint access);
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool ChangeServiceConfig(IntPtr service,uint type,uint start,uint error,string binary,string group,IntPtr tag,string dependencies,string account,string password,string display);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool DeleteService(IntPtr service);
+    [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr handle);
+    public static int Integrity(uint pid) {
+        IntPtr process=OpenProcess(0x1000,false,pid), token=IntPtr.Zero, data=IntPtr.Zero;
+        if(process==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            if(!OpenProcessToken(process,8,out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            int size; GetTokenInformation(token,25,IntPtr.Zero,0,out size); data=Marshal.AllocHGlobal(size);
+            if(!GetTokenInformation(token,25,data,size,out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            IntPtr sid=Marshal.ReadIntPtr(data); uint index=(uint)Marshal.ReadByte(GetSidSubAuthorityCount(sid))-1;
+            return Marshal.ReadInt32(GetSidSubAuthority(sid,index));
+        } finally {if(data!=IntPtr.Zero)Marshal.FreeHGlobal(data);if(token!=IntPtr.Zero)CloseHandle(token);CloseHandle(process);}
+    }
+    public static bool IsSystem(uint pid) {
+        IntPtr process=OpenProcess(0x1000,false,pid),token=IntPtr.Zero,data=IntPtr.Zero;
+        if(process==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            if(!OpenProcessToken(process,8,out token))throw new Win32Exception(Marshal.GetLastWin32Error());
+            int size;GetTokenInformation(token,1,IntPtr.Zero,0,out size);data=Marshal.AllocHGlobal(size);
+            if(!GetTokenInformation(token,1,data,size,out size))throw new Win32Exception(Marshal.GetLastWin32Error());
+            return new SecurityIdentifier(Marshal.ReadIntPtr(data)).Value=="S-1-5-18";
+        }finally{if(data!=IntPtr.Zero)Marshal.FreeHGlobal(data);if(token!=IntPtr.Zero)CloseHandle(token);CloseHandle(process);}
+    }
+    public static void Configure(string wrapper,bool remove) {
+        IntPtr manager=OpenSCManager(null,null,1);
+        if(manager==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr service=IntPtr.Zero;
+        try {
+            service=OpenService(manager,"SunshineService",remove?0x10000u:2u);
+            if(service==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
+            bool ok=remove?DeleteService(service):ChangeServiceConfig(service,0xffffffff,3,1,"\""+wrapper+"\"",null,IntPtr.Zero,null,"LocalSystem",null,"Denbar Sunshine Service");
+            if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());
+        } finally {if(service!=IntPtr.Zero)CloseServiceHandle(service);CloseServiceHandle(manager);}
+    }
+}
+'@
+}
+function Get-DenbarWindowsSnapshot([int]$Port=47989) {
+    $service = Get-CimInstance Win32_Service -Filter "Name='SunshineService'" -ErrorAction Stop
+    $services = if ($service) { [pscustomobject]@{path=$service.PathName;state=$service.State;account=$service.StartName;mode=$service.StartMode;pid=$service.ProcessId} } else { $null }
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name='sunshine.exe'" -ErrorAction Stop | ForEach-Object { [pscustomobject]@{path=$_.ExecutablePath;parent=$_.ParentProcessId;pid=$_.ProcessId;session=$_.SessionId} })
+    $listeners = @()
+    foreach ($entry in @((Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(($Port-5),$Port,($Port+1),($Port+21))})) + @((Get-NetUDPEndpoint -ErrorAction Stop | Where-Object {$_.LocalPort -in @(($Port+9),($Port+10),($Port+11))}))) {
+        $process = Get-CimInstance Win32_Process -Filter ("ProcessId="+$entry.OwningProcess) -ErrorAction Stop
+        $listeners += [pscustomobject]@{path=$process.ExecutablePath;parent=$process.ParentProcessId;pid=$entry.OwningProcess;port=$entry.LocalPort}
+    }
+    return @{service=$services;processes=$processes;listeners=$listeners;legacy=@(Get-CimInstance Win32_Service -Filter "Name='sunshinesvc'" -ErrorAction Stop)}
+}
+function Set-DenbarWindowsProtection([string]$Path,[bool]$Private) {
+    $root = Get-Item -LiteralPath $Path -Force
+    $items = @($root)
+    if ($root.PSIsContainer) { $items += @(Get-ChildItem -LiteralPath $Path -Recurse -Force) }
+    foreach ($item in $items) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Cannot protect a reparse point.' }
+        $acl = if ($item.PSIsContainer) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
+        $acl.SetAccessRuleProtection($true,$false)
+        $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+        $inherit = if($item.PSIsContainer){[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'}else{[Security.AccessControl.InheritanceFlags]::None}
+        foreach($sid in @('S-1-5-18','S-1-5-32-544')){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid),'FullControl',$inherit,'None','Allow'))}
+        $readers=if($Private){@($script:DenbarTrustedOperators)}else{@('S-1-5-32-545')}
+        foreach($reader in $readers){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($reader),'ReadAndExecute',$inherit,'None','Allow'))}
+        Set-Acl -LiteralPath $item.FullName -AclObject $acl -ErrorAction Stop
+    }
+    Test-DenbarWindowsProtection $Path $Private
+}
+function Assert-DenbarAccessPolicy($Acl,[bool]$Private,$Operators,[bool]$AllowChildCreation) {
+    $trusted=@('S-1-5-18','S-1-5-32-544')
+    try{$trusted+=([Security.Principal.NTAccount]::new('NT SERVICE','TrustedInstaller')).Translate([Security.Principal.SecurityIdentifier]).Value}catch{}
+    if($Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Protected object has an untrusted owner.'}
+    $mask=[int64][Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    $mask=$mask -bor 0x50000000
+    if($AllowChildCreation){$mask=([int64][Security.AccessControl.FileSystemRights]'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership') -bor 0x10000000}
+    foreach($rule in $Acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($rule.AccessControlType -ne 'Allow'){continue}
+        if(-not $Private -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)){continue}
+        $sid=$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        if($sid -in $trusted){continue}
+        if($Private -and $sid -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){throw 'Private data permits broad account groups.'}
+        if(([int64][int]$rule.FileSystemRights -band $mask) -ne 0){throw 'Non-administrator can modify or replace a protected object.'}
+        if($Private -and $sid -notin $Operators){throw 'Private data has an unexpected reader.'}
+    }
+}
+function Test-DenbarWindowsAncestors([string]$Path) {
+    $full=Get-DenbarPath $Path
+    $programFiles=[IO.Path]::GetFullPath([Environment]::GetFolderPath('ProgramFiles')).TrimEnd('\')
+    $programData=[IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
+    $anchor=if($full -ieq $programFiles -or (Test-DenbarWithin $full $programFiles)){$programFiles}elseif($full -ieq $programData -or (Test-DenbarWithin $full $programData)){$programData}else{throw 'Protected deployment paths must stay under Program Files or ProgramData.'}
+    $probe=$full
+    while($probe.Length -ge $anchor.Length){
+        if(Test-Path -LiteralPath $probe){
+            $acl=Get-Acl -LiteralPath $probe -ErrorAction Stop
+            # ProgramData permits creation of new children, but not replacement of existing protected children.
+            Assert-DenbarAccessPolicy $acl $false @() ($probe -ieq $programData)
+        }
+        if($probe -ieq $anchor){break};$probe=Split-Path $probe
+    }
+}
+function Test-DenbarWindowsProtection([string]$Path,[bool]$Private,[bool]$Recurse=$true) {
+    Get-DenbarPath $Path | Out-Null
+    Test-DenbarWindowsAncestors $Path
+    $items=@((Get-Item -LiteralPath $Path -Force))
+    if($items[0].PSIsContainer -and $Recurse){$items+=@(Get-ChildItem -LiteralPath $Path -Force -Recurse)}
+    foreach($item in $items){
+        $acl=Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
+        Assert-DenbarAccessPolicy $acl $Private $script:DenbarTrustedOperators $false
+    }
+}
+function Initialize-DenbarWindowsRoots([string]$Base,[string]$Data) {
+    $programFiles=Get-DenbarPath ([Environment]::GetFolderPath('ProgramFiles'))
+    if(-not(Test-DenbarWithin $Base $programFiles)){throw 'InstallBase must be a protected subdirectory of Program Files.'}
+    foreach($path in @($Base,$Data)){
+        Test-DenbarWindowsAncestors $path
+        $missing=[Collections.Generic.List[string]]::new();$probe=$path
+        while(-not(Test-Path -LiteralPath $probe)){$missing.Add($probe);$probe=Split-Path $probe}
+        if($probe -ine $programFiles -and $probe -ine [Environment]::GetFolderPath('CommonApplicationData')){Test-DenbarWindowsProtection $probe $false $false}
+        for($i=$missing.Count-1;$i -ge 0;$i--){
+            [IO.Directory]::CreateDirectory($missing[$i])|Out-Null
+            $owner=(Get-Acl -LiteralPath $missing[$i]).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if($owner -notin @('S-1-5-18','S-1-5-32-544',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)){throw 'A new parent directory was created by another user.'}
+            Set-DenbarWindowsProtection $missing[$i] ($path -eq $Data)
+        }
+        Test-DenbarWindowsProtection $path ($path -eq $Data) $false
+    }
+}
+function Assert-DenbarWindowsService($State,[bool]$AbsentAllowed=$false) {
+    $service=Get-CimInstance Win32_Service -Filter "Name='SunshineService'" -ErrorAction Stop
+    if(-not $service -and $AbsentAllowed){return $null}
+    if(-not $service -or $service.PathName -ine ('"'+$State.wrapper+'"') -or $service.StartName -ne 'LocalSystem' -or $service.StartMode -ne 'Manual'){throw 'Service is missing or no longer owned by this deployment.'}
+    return $service
+}
+function Stop-DenbarWindowsService($State) {
+    $service=Assert-DenbarWindowsService $State
+    if($service.State -ne 'Stopped'){Stop-Service -Name SunshineService -ErrorAction Stop;(Get-Service SunshineService).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(35))}
+    $deadline=[DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $snapshot=Get-DenbarWindowsSnapshot (Get-DenbarConfiguration $State.configRoot -Preview).port
+        $owned=@($snapshot.processes|Where-Object{$_.path -ieq (Join-Path $State.installRoot 'sunshine.exe')})
+        if(-not $owned.Count -and -not @($snapshot.listeners).Count){return}
+        if([DateTime]::UtcNow -gt $deadline){throw 'Child process or streaming ports did not stop; configuration was not overwritten.'}
+        Start-Sleep -Milliseconds 250
+    }while($true)
+}
+function Wait-DenbarWindowsService($State) {
+    Initialize-DenbarNative
+    $session=[DenbarServiceNative]::WTSGetActiveConsoleSessionId()
+    if($session -eq [uint32]::MaxValue){throw 'Log in to an interactive Windows desktop before starting capture.'}
+    $deadline=[DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $service=Assert-DenbarWindowsService $State
+        $children=@(Get-CimInstance Win32_Process -Filter "Name='sunshine.exe'" -ErrorAction Stop|Where-Object{$_.ParentProcessId -eq $service.ProcessId -and $_.ExecutablePath -ieq (Join-Path $State.installRoot 'sunshine.exe')})
+        $ports=@(Get-NetTCPConnection -State Listen -ErrorAction Stop|Where-Object{$_.LocalPort -in @(($State.basePort-5),$State.basePort,($State.basePort+1),($State.basePort+21))})
+        $ready=$children.Count -eq 1 -and @($ports|Where-Object{$_.OwningProcess -eq $children[0].ProcessId}).Count -ge 4
+        if($ready){
+            if($children[0].SessionId -ne $session -or [DenbarServiceNative]::Integrity($children[0].ProcessId) -lt 16384 -or -not [DenbarServiceNative]::IsSystem($children[0].ProcessId)){throw 'Capture process lacks LocalSystem identity, System integrity or the active console session.'}
+            return
+        }
+        if([DateTime]::UtcNow -gt $deadline){throw 'Service child/ports did not become ready. Retained logs describe hardware or configuration failures.'}
+        Start-Sleep -Milliseconds 500
+    }while($true)
+}
+function Set-DenbarWindowsService($State) {
+    Initialize-DenbarNative
+    $current=Get-CimInstance Win32_Service -Filter "Name='SunshineService'" -ErrorAction Stop
+    if($current){
+        if($current.PathName -notin $script:DenbarAllowedServicePaths -or $current.StartName -ne 'LocalSystem' -or $current.StartMode -ne 'Manual' -or $current.State -ne 'Stopped'){throw 'Cannot reconfigure an unowned or non-stopped service.'}
+        [DenbarServiceNative]::Configure($State.wrapper,$false)
+    }else{New-Service -Name SunshineService -BinaryPathName ('"'+$State.wrapper+'"') -DisplayName 'Denbar Sunshine Service' -StartupType Manual -ErrorAction Stop|Out-Null}
+    Assert-DenbarWindowsService $State|Out-Null
+}
+function Set-DenbarWindowsRules($State,[bool]$Remove,[bool]$Synchronize=$false) {
+    $exe=Join-Path $State.installRoot 'sunshine.exe'
+    for($i=0;$i -lt 2;$i++){
+        $ports=if($i -eq 0){@(($State.basePort-5),$State.basePort,($State.basePort+1),($State.basePort+21))}else{@(($State.basePort+9),($State.basePort+10),($State.basePort+11))}
+        $protocol=if($i -eq 0){'TCP'}else{'UDP'}
+        $existing=@(Get-NetFirewallRule -ErrorAction Stop|Where-Object{$_.Name -eq $State.rules[$i]})
+        if($existing){
+            $program=@(Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $existing -ErrorAction Stop)
+            if($program.Count -ne 1 -or $program[0].Program -ine $exe){throw 'A firewall rule name belongs to another program.'}
+            if($Remove){Remove-NetFirewallRule -Name $State.rules[$i] -ErrorAction Stop}
+            elseif($Synchronize){Set-NetFirewallRule -Name $State.rules[$i] -Enabled True -Direction Inbound -Action Allow -Program $exe -Protocol $protocol -LocalPort $ports -Profile Private -RemoteAddress LocalSubnet -ErrorAction Stop|Out-Null}
+            else{throw 'New managed firewall rule already exists.'}
+        }elseif(-not $Remove){
+            New-NetFirewallRule -Name $State.rules[$i] -DisplayName $State.rules[$i] -Direction Inbound -Action Allow -Program $exe -Protocol $protocol -LocalPort $ports -Profile Private -RemoteAddress LocalSubnet -ErrorAction Stop|Out-Null
+        }
+    }
+}
+function New-DenbarWindowsBackend($States,[int]$Port=47989,[string]$OperatorSid='') {
+    $script:DenbarServicePort=$Port
+    $script:DenbarOperatorSid=if($OperatorSid){[Security.Principal.SecurityIdentifier]::new($OperatorSid).Value}else{[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}
+    $operators=@($script:DenbarOperatorSid,[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)+@($States|Where-Object{$_}|ForEach-Object{@($_.operatorSid)+@($_.operators)})
+    $script:DenbarTrustedOperators=@($operators|Where-Object{$_}|Select-Object -Unique)
+    foreach($sid in $script:DenbarTrustedOperators){
+        [Security.Principal.SecurityIdentifier]::new([string]$sid)|Out-Null
+        if($sid -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){throw 'Broad account groups cannot be deployment operators.'}
+    }
+    $script:DenbarAllowedServicePaths=@($States|Where-Object{$_}|ForEach-Object{'"'+$_.wrapper+'"'})
+    return @{
+        operatorSid=$script:DenbarOperatorSid
+        trustedOperators=$script:DenbarTrustedOperators
+        Snapshot={Get-DenbarWindowsSnapshot $script:DenbarServicePort}
+        Protect={param($Path,$Private) Set-DenbarWindowsProtection $Path $Private}
+        ValidatePrivate={param($Path) Test-DenbarWindowsProtection $Path $true}
+        Stop={param($State) Stop-DenbarWindowsService $State}
+        Configure={param($State) Set-DenbarWindowsService $State}
+        Start={param($State) $s=Assert-DenbarWindowsService $State;if($s.State -ne 'Running'){Start-Service -Name SunshineService -ErrorAction Stop}}
+        Wait={param($State) Wait-DenbarWindowsService $State}
+        Remove={param($State) Assert-DenbarWindowsService $State|Out-Null;Initialize-DenbarNative;[DenbarServiceNative]::Configure($State.wrapper,$true)}
+        RulesAdd={param($State) Set-DenbarWindowsRules $State $false}
+        RulesRemove={param($State) Set-DenbarWindowsRules $State $true}
+        RulesSync={param($State) Set-DenbarWindowsRules $State $false $true}
+    }
+}

@@ -36,6 +36,18 @@ jobs:
 
           Invoke-Pester -Configuration $config
 
+      - name: Test packaged service tools (Windows PowerShell)
+        shell: powershell
+        run: |
+          & ./tests/denbar/service.Tests.ps1
+          if (-not $?) { exit 1 }
+
+      - name: Test packaged service tools (PowerShell 7)
+        shell: pwsh
+        run: |
+          & ./tests/denbar/service.Tests.ps1
+          if (-not $?) { exit 1 }
+
       - name: Upload coverage artifact
         if: >-
           always() &&

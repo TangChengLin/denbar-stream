@@ -8,6 +8,8 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/tools/denbar/"
         DESTINATION "tools/denbar" COMPONENT assets FILES_MATCHING PATTERN "*.ps1")
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/docs/denbar/"
         DESTINATION "docs/denbar" COMPONENT assets FILES_MATCHING PATTERN "*.md" PATTERN "*.json")
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/scripts/denbar/"
+        DESTINATION "." COMPONENT assets FILES_MATCHING PATTERN "*.cmd")
 
 # Hardening: include zlib1.dll (loaded via LoadLibrary() in openssl's libcrypto.a)
 install(FILES "${ZLIB}" DESTINATION "." COMPONENT application)
@@ -54,6 +56,11 @@ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/firewall/"
 install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/assets/"
         DESTINATION "${SUNSHINE_ASSETS_DIR}"
         COMPONENT assets)
+
+# Inventory the actual installed (and stripped) ZIP payload, never runtime config.
+configure_file("${PROJECT_SOURCE_DIR}/cmake/packaging/denbar_manifest.cmake.in"
+               "${CMAKE_BINARY_DIR}/denbar_package_manifest.cmake" @ONLY)
+install(SCRIPT "${CMAKE_BINARY_DIR}/denbar_package_manifest.cmake" COMPONENT assets)
 
 # copy assets (excluding shaders) to build directory, for running without install
 file(COPY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/assets/"

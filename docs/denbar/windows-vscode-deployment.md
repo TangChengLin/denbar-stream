@@ -108,6 +108,9 @@ C:\Program Files\DenbarStream\config\denbar-profiles.json
 
 ## SYSTEM 服务的按需启动和停止
 
+新 ZIP 提供根目录安装、启动、停止、查询及恢复入口，完整说明见 [一键 SYSTEM 服务部署](windows-service.md)。
+新工具通过受保护的机器记录管理安装，不会自动接管本机先前手动登记的服务。
+
 需要控制管理员窗口及 UAC 安全桌面时，使用现有 `tools/sunshinesvc.exe` 服务启动器。
 服务名称固定为 `SunshineService`，设为 `Manual`（手动）时，不随 Windows 开机自动启动；
 启动后持续运行，关闭浏览器管理页面不会停止服务。

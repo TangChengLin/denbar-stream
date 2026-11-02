@@ -46,6 +46,12 @@
 **Files:** cmake/packaging/windows.cmake, cmake/packaging/denbar_manifest.cmake.in, docs/denbar/windows-service.md, docs/denbar/phase1-progress.md.
 
 - [x] Add install rules and complete package inventory generation.
-- [ ] Build/package using the pinned workflow and inspect ZIP contents/manifest/config exclusion.
+- [x] Build/package using the pinned workflow and inspect ZIP contents/manifest/config exclusion.
 - [x] Document fresh install/import/managed upgrade/start/stop/status/recovery and remaining real RTX tests.
-- [ ] Independent fresh review; fix concrete findings, rerun affected tests, commit locally and report the actual artifact.
+- [x] Independent fresh review; fix concrete findings, rerun affected tests, commit locally and report the actual artifact.
+
+Verified release artifact: `denbar-stream-3e2d027a-win64-dev.zip`, clean runtime/source commit
+`3e2d027a643eb0ad4d74537849c687a62c88bdc4`, 158 inventoried payload files, 173 ZIP entries.
+SHA-256: `4983956d5c78b97918a7381c854abe9709f445c9012a55ee87ed227ceee3708c`.
+Both PowerShell hosts pass 65 isolated checks; existing inventory 16 and backup ACL 3 pass.
+Strict docs build passed (1188 pages before this final result entry). Native install/upgrade/UAC on another RTX host remains pending.

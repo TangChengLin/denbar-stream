@@ -235,3 +235,12 @@ Windows PowerShell 5.1 和 PowerShell 7 各 65 项隔离检查通过，覆盖实
 操作见 [Windows ZIP 一键 SYSTEM 服务](windows-service.md)。待测：另一台 RTX 30/50 主机实际首次安装、
 受管升级/回退和 UAC 串流；新脚本的隔离测试不替代真实 SCM/防火墙/UAC 全流程实测。
 目标主机的 NVENC、显示、音频、输入和 1440p240 硬件验收状态保持独立，不因安装成功自动通过。
+
+发行产物验证完成：`cmake-build-denbar-release/dist/denbar-stream-3e2d027a-win64-dev.zip`，
+61,528,447 字节，173 个 ZIP 条目，其中包内清单覆盖 158 个发行文件。
+包内所有文件 SHA-256 校验通过，五个 CMD 入口、三份服务脚本、中文指南和工具齐全，未包含 config、私钥或配对。
+实际 EXE 中的构建指纹与内外清单一致：`3e2d027a643eb0ad4d74537849c687a62c88bdc4`、`sourceDirty=false`。
+ZIP SHA-256 为 `4983956d5c78b97918a7381c854abe9709f445c9012a55ee87ed227ceee3708c`，
+与 `.sha256` 和 `.manifest.json` 旁路文件一致。Windows PowerShell 5.1 实际解压及包内只读 Status 运行通过，
+旧手工服务仍为 LocalSystem/Manual，PID 24808；没有执行新安装器的原生服务注册、切换或提权实机测试。
+本次仅修改部署脚本、打包与文档，没有修改原生媒体或 Web 代码，未重复运行既有完整原生/Web 测试。

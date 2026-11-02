@@ -106,6 +106,35 @@ C:\Program Files\DenbarStream\config\denbar-profiles.json
 前台命令指定其他 `sunshine.conf` 时，Denbar profile 位于那个文件的同目录；其他数据文件的默认路径并不会全部随之切换。
 主机管理入口是目标机器本地的 `https://localhost:47990`；客户端使用目标机器的局域网地址。
 
+## SYSTEM 服务的按需启动和停止
+
+需要控制管理员窗口及 UAC 安全桌面时，使用现有 `tools/sunshinesvc.exe` 服务启动器。
+服务名称固定为 `SunshineService`，设为 `Manual`（手动）时，不随 Windows 开机自动启动；
+启动后持续运行，关闭浏览器管理页面不会停止服务。
+首次部署应先备份完整配置，将完整包和配置部署到普通用户不可修改的受保护目录，再注册服务。
+
+安装完成后，在管理员 PowerShell 中按需启动、查询和停止：
+
+```powershell
+Start-Service -Name SunshineService
+Get-Service -Name SunshineService | Select-Object Name, Status, StartType
+# 先正常结束客户端串流，再停止服务。
+Stop-Service -Name SunshineService
+```
+
+程序还提供 `--shortcut` 入口。例如，本机批准的版本目录为：
+
+```powershell
+& 'C:\Program Files\DenbarStream\8e0f9b4b\sunshine.exe' --shortcut
+```
+
+该入口在服务未启动时请求 Windows 提权并启动服务，服务已运行时不会额外启动普通 Sunshine 实例。
+可创建以此 EXE 为目标、参数为 `--shortcut` 的桌面快捷方式；日常使用该快捷方式即可。
+服务模式仍使用程序旁的完整 `config` 目录，不更换账号、证书或配对。
+
+优先在断开客户端后通过托盘 Quit 正常退出。托盘 Restart 会重新启动服务子进程，
+不能把它当成停止服务；直接结束 Sunshine 子进程也可能被启动器重新拉起。
+
 ## 完整 Nvidia profile：1080p60 与 1440p240
 
 完整磁盘示例见 [nvidia-phase1-profile.json](nvidia-phase1-profile.json)。它是服务端 `denbar-profiles.json` 格式：

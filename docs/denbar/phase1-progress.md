@@ -194,3 +194,9 @@ UIAccess=false，Session ID 为 2；当前没有安装 Sunshine Windows 服务�
 已读取新 PID 19136 的实际令牌：High/Full、已提升、UIAccess=false、Session ID 2，服务仍未安装；
 16:54 日志继续记录输入桌面和 DXGI 访问拒绝。该对照确认管理员启动只覆盖了普通管理员窗口，
 SYSTEM 服务切换及 UAC 复测仍待执行；本次新会话 runId 尚待补齐，不能复用首次排查的旧 runId。
+
+用户已批准中断串流并切换按需 SYSTEM 服务。完整包 148 个文件与固定 ZIP 逐项核对通过，
+切换脚本预检、9 项 ACL 掩码检查和专用控制台的正常退出测试通过；脚本已放入操作者专有的暂存目录。
+Windows 首次 RunAs 返回“操作已被用户取消”，管理员脚本尚未执行，原 PID 19136 仍运行，
+目标目录及服务均未创建。正在等待完成系统提权，服务切换和 UAC 三项实测尚未通过。
+后续手动启动/停止及 `--shortcut` 使用方法已加入 [Windows 开发与部署指南](windows-vscode-deployment.md)。

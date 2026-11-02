@@ -176,3 +176,16 @@ Web 224 项通过；部署完整性与真实 TCP/UDP 端口冲突检查 9 项通
 `bdf3f223a44ba30f73878b94ddc45ac29d72a50ba5be99919f3d58d7f1a6358c`。
 包对应 `53427e01` 加本轮修改，manifest 如实记录 `sourceDirty=true`；修复提交后的下一次打包会使用新的提交号。
 本轮没有修改原生媒体代码，未重复执行全套原生/Web 测试或开展新的硬件串流验收；RTX 和 1440p240 待测状态保持不变。
+
+## 2026-11-02 管理员窗口和 UAC 键鼠权限排查
+
+已实测双击启动的便携 Sunshine PID 25220 为普通用户的 Medium/Limited 进程，未提升权限，
+UIAccess=false，Session ID 为 2；当前没有安装 Sunshine Windows 服务。
+同包现有日志记录 Windows 鼠标注入拒绝访问、OpenInputDesktop 错误 0x5、DuplicateOutput 错误 0x80070005，
+确认管理员窗口/UAC 失败涉及服务端实际权限限制。
+
+已核对当前锁定的 libvirtualhid 输入路径及上游服务启动器，无需通过修改客户端协议或关闭 UAC 处理。
+当前开发目录允许 Authenticated Users 修改程序文件，不适合直接注册为 LocalSystem 服务；
+已整理受保护版本目录、保留完整配置与配对、按需服务启动及回退的具体方案。
+切换会中断当前串流并新增高权限服务，尚未执行，等待用户批准。
+详细证据及逐项待测清单见 [本轮权限排查记录](validation/2026-11-02-input-permissions.md)。

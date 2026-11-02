@@ -4,7 +4,7 @@
 
 2026-11-02 对本机正在运行的便携 Sunshine 进行只读排查。用户报告普通桌面键鼠可用，
 打开 UAC 提示或管理员 PowerShell 后，RK3576 无法正常控制。
-客户端提供的关联 runId 为 `41BFED2FD378AD92ECF25FCC96D5689F`；本次没有重新 launch/resume，
+客户端提供的关联 runId 为 `41BFED2FD378AD92ECF25FCC96D5689F`；首次只读排查没有重新 launch/resume，
 也没有将本机令牌采样冒充成运行程序已有的 diagnostics 字段。
 
 已实测当前 Sunshine 权限不足。管理员窗口的输入完整性限制与 UAC 安全桌面的访问限制需要分别验证，
@@ -58,11 +58,25 @@ Microsoft 的 [SendInput 文档](https://learn.microsoft.com/en-us/windows/win32
 回退时，只停止并移除本次新建的服务及规则，保留新目录和失败证据，再启动原便携目录。
 原目录的配置和配对数据不覆盖、不删除。
 
+## 用户以管理员启动后的对照
+
+用户随后自行退出旧实例，并以管理员身份重新启动 Sunshine，反馈管理员 PowerShell 内的键鼠已正常，
+但 UAC 提示仍不可见、不可点击。该管理员窗口结果来自用户实测，不是代理自动注入按键的结果。
+
+2026-11-02 16:55:14 +08:00 读取新 PID `19136` 的实际令牌，确认 High 完整性等级，
+RID `12288`、`TokenIsElevated=true`、`TokenElevationType=Full`、`TokenUIAccess=false`，Session ID 仍为 2。
+服务清单仍为空。当前采样进程为 Medium，CIM 未提供该提升进程的路径和命令行，因此不以空字段推断进程不存在。
+
+同一包日志在 16:54 的新记录继续出现 `OpenInputDesktop [0x00000005]`、
+`DuplicateOutput() test failed [0x80070005]` 及 Windows 鼠标注入拒绝访问。
+该对照进一步区分了 High 管理员窗口和 UAC 安全桌面的权限要求，SYSTEM 服务方案仍待批准和实测。
+用户重启后的会话 runId 尚待补齐，不能用首次排查的旧 runId 标识这次对照。
+
 ## 尚待验证
 
 服务切换后分别测试普通窗口、管理员 PowerShell、任务管理器、UAC 画面与输入、关闭 UAC 后恢复。
 新 launch/resume 使用新的 runId；客户端记录每项结果及 generation，不能沿用旧 runId 代表新会话。
 真实游戏、Raw Input/反作弊兼容性仍需逐项实测，管理员 PowerShell 正常不等于所有游戏通过。
 
-本次只读检查未安装服务、修改 ACL/防火墙或停止进程；6 个配置及凭据文件的哈希清单、令牌 JSON
-和只读采样脚本仅保存在 Git 忽略的本地执行目录。当前运行实例保持原状态。
+代理的只读检查未安装服务、修改 ACL/防火墙或停止进程；6 个配置及凭据文件的哈希清单、令牌 JSON
+和只读采样脚本仅保存在 Git 忽略的本地执行目录。管理员启动由用户自行执行，代理未切换服务。

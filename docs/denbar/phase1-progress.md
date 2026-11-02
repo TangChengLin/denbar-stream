@@ -189,3 +189,8 @@ UIAccess=false，Session ID 为 2；当前没有安装 Sunshine Windows 服务�
 已整理受保护版本目录、保留完整配置与配对、按需服务启动及回退的具体方案。
 切换会中断当前串流并新增高权限服务，尚未执行，等待用户批准。
 详细证据及逐项待测清单见 [本轮权限排查记录](validation/2026-11-02-input-permissions.md)。
+
+后续用户自行以管理员身份重新启动后，管理员 PowerShell 内键鼠恢复，UAC 仍不可见、不可点击。
+已读取新 PID 19136 的实际令牌：High/Full、已提升、UIAccess=false、Session ID 2，服务仍未安装；
+16:54 日志继续记录输入桌面和 DXGI 访问拒绝。该对照确认管理员启动只覆盖了普通管理员窗口，
+SYSTEM 服务切换及 UAC 复测仍待执行；本次新会话 runId 尚待补齐，不能复用首次排查的旧 runId。

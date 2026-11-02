@@ -200,3 +200,15 @@ SYSTEM 服务切换及 UAC 复测仍待执行；本次新会话 runId 尚待补�
 Windows 首次 RunAs 返回“操作已被用户取消”，管理员脚本尚未执行，原 PID 19136 仍运行，
 目标目录及服务均未创建。正在等待完成系统提权，服务切换和 UAC 三项实测尚未通过。
 后续手动启动/停止及 `--shortcut` 使用方法已加入 [Windows 开发与部署指南](windows-vscode-deployment.md)。
+
+18:30 用户确认系统提权后完成实际服务切换：完整包部署到 `C:/Program Files/DenbarStream/8e0f9b4b`，
+备份位于 `C:/ProgramData/DenbarStream/Backups/switch-20261102-183002`，6 个配置、证书和配对文件哈希保持一致。
+SunshineService 为 LocalSystem/Manual；实际子 PID 21352 为 SYSTEM/System 完整性等级，位于活动 Session 2，
+四个 TCP 监听均归属该进程。目标树 176 项所有者和 ACL 独立复核通过，新规则限定新 EXE、Private、LocalSubnet。
+原目录和规则保留回退；桌面按需启动快捷方式已创建，服务运行时调用 `--shortcut` 不会产生第二个实例。
+18:32 新会话 `4D8F9BD5184A1682F32B49DD7F9E6564` 已连接。用户随后明确确认：普通桌面及管理员 PowerShell
+画面、键鼠正常；UAC 显示、键盘导航、鼠标操作、Esc 关闭及关闭后的键入/拖动恢复均正常。
+本次 UAC 权限问题联调通过，原配对完整保留；真实游戏、Raw Input/反作弊、任务管理器单项及 1440p240 仍未据此宣告通过。
+
+联调连接期间状态文件新增一条客户端记录；最终复核原配对全部保留，账号、密码摘要、salt、主机 uniqueid 未改变，
+其余 5 个配置/证书文件哈希一致。状态文件的正常新增记录保留，不强制回滚到部署前的整文件哈希。

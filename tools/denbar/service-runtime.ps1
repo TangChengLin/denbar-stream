@@ -65,10 +65,14 @@ public static class DenbarServiceNative {
 }
 '@
 }
+function Get-DenbarWindowsServiceRegistration {
+    Get-CimInstance Win32_Service -Filter "Name='SunshineService'" -ErrorAction Stop
+}
 function Get-DenbarWindowsSnapshot([int]$Port=47989) {
-    $service = Get-CimInstance Win32_Service -Filter "Name='SunshineService'" -ErrorAction Stop
+    $service = Get-DenbarWindowsServiceRegistration
     $services = if ($service) { [pscustomobject]@{path=$service.PathName;state=$service.State;account=$service.StartName;mode=$service.StartMode;pid=$service.ProcessId} } else { $null }
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name='sunshine.exe'" -ErrorAction Stop | ForEach-Object { [pscustomobject]@{path=$_.ExecutablePath;parent=$_.ParentProcessId;pid=$_.ProcessId;session=$_.SessionId} })
+    $processFilter = if ($service) { "Name='sunshine.exe'" } else { "Name='sunshine.exe' OR Name='sunshinesvc.exe'" }
+    $processes = @(Get-CimInstance Win32_Process -Filter $processFilter -ErrorAction Stop | ForEach-Object { [pscustomobject]@{path=$_.ExecutablePath;parent=$_.ParentProcessId;pid=$_.ProcessId;session=$_.SessionId} })
     $listeners = @()
     foreach ($entry in @((Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(($Port-5),$Port,($Port+1),($Port+21))})) + @((Get-NetUDPEndpoint -ErrorAction Stop | Where-Object {$_.LocalPort -in @(($Port+9),($Port+10),($Port+11))}))) {
         $process = Get-CimInstance Win32_Process -Filter ("ProcessId="+$entry.OwningProcess) -ErrorAction Stop
@@ -76,10 +80,10 @@ function Get-DenbarWindowsSnapshot([int]$Port=47989) {
     }
     return @{service=$services;processes=$processes;listeners=$listeners;legacy=@(Get-CimInstance Win32_Service -Filter "Name='sunshinesvc'" -ErrorAction Stop)}
 }
-function Set-DenbarWindowsProtection([string]$Path,[bool]$Private) {
+function Set-DenbarWindowsProtection([string]$Path,[bool]$Private,[bool]$Recurse=$true) {
     $root = Get-Item -LiteralPath $Path -Force
     $items = @($root)
-    if ($root.PSIsContainer) { $items += @(Get-ChildItem -LiteralPath $Path -Recurse -Force) }
+    if ($root.PSIsContainer -and $Recurse) { $items += @(Get-ChildItem -LiteralPath $Path -Recurse -Force) }
     foreach ($item in $items) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Cannot protect a reparse point.' }
         $acl = if ($item.PSIsContainer) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
@@ -91,7 +95,7 @@ function Set-DenbarWindowsProtection([string]$Path,[bool]$Private) {
         foreach($reader in $readers){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($reader),'ReadAndExecute',$inherit,'None','Allow'))}
         Set-Acl -LiteralPath $item.FullName -AclObject $acl -ErrorAction Stop
     }
-    Test-DenbarWindowsProtection $Path $Private
+    Test-DenbarWindowsProtection $Path $Private $Recurse
 }
 function Assert-DenbarAccessPolicy($Acl,[bool]$Private,$Operators,[bool]$AllowChildCreation) {
     $trusted=@('S-1-5-18','S-1-5-32-544')
@@ -214,10 +218,11 @@ function Set-DenbarWindowsRules($State,[bool]$Remove,[bool]$Synchronize=$false) 
         }
     }
 }
-function New-DenbarWindowsBackend($States,[int]$Port=47989,[string]$OperatorSid='') {
+function New-DenbarWindowsBackend($States,[int]$Port=47989,[string]$OperatorSid='',$RetainedRecord) {
     $script:DenbarServicePort=$Port
     $script:DenbarOperatorSid=if($OperatorSid){[Security.Principal.SecurityIdentifier]::new($OperatorSid).Value}else{[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}
-    $operators=@($script:DenbarOperatorSid,[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)+@($States|Where-Object{$_}|ForEach-Object{@($_.operatorSid)+@($_.operators)})
+    $readableRecords = @($States) + @($RetainedRecord)
+    $operators=@($script:DenbarOperatorSid,[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)+@($readableRecords|Where-Object{$_}|ForEach-Object{@($_.operatorSid)+@($_.operators)})
     $script:DenbarTrustedOperators=@($operators|Where-Object{$_}|Select-Object -Unique)
     foreach($sid in $script:DenbarTrustedOperators){
         [Security.Principal.SecurityIdentifier]::new([string]$sid)|Out-Null
@@ -228,8 +233,8 @@ function New-DenbarWindowsBackend($States,[int]$Port=47989,[string]$OperatorSid=
         operatorSid=$script:DenbarOperatorSid
         trustedOperators=$script:DenbarTrustedOperators
         Snapshot={Get-DenbarWindowsSnapshot $script:DenbarServicePort}
-        Protect={param($Path,$Private) Set-DenbarWindowsProtection $Path $Private}
-        ValidatePrivate={param($Path) Test-DenbarWindowsProtection $Path $true}
+        Protect={param($Path,$Private,[bool]$Recurse=$true) Set-DenbarWindowsProtection $Path $Private $Recurse}
+        ValidatePrivate={param($Path,[bool]$Recurse=$true) Test-DenbarWindowsProtection $Path $true $Recurse}
         Stop={param($State) Stop-DenbarWindowsService $State}
         Configure={param($State) Set-DenbarWindowsService $State}
         Start={param($State) $s=Assert-DenbarWindowsService $State;if($s.State -ne 'Running'){Start-Service -Name SunshineService -ErrorAction Stop}}

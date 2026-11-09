@@ -29,10 +29,21 @@ function Package([string]$Name,[string]$Payload='first') {
     return $root
 }
 function Model {
-    $script:model = @{service=$null;processes=@();listeners=@();legacy=@();events=[Collections.Generic.List[string]]::new();fail='';failedOnce=$false}
+    $script:model = @{service=$null;processes=@();listeners=@();legacy=@();events=[Collections.Generic.List[string]]::new();protectedPaths=[Collections.Generic.List[string]]::new();fail='';failedOnce=$false}
     return @{
         Snapshot = { @{service=$script:model.service;processes=$script:model.processes;listeners=$script:model.listeners;legacy=$script:model.legacy} }
-        Protect = { param($Path,$Private) $script:model.events.Add('protect') }
+        Protect = {
+            param($Path,$Private)
+            $script:model.events.Add('protect')
+            $script:model.protectedPaths.Add($Path)
+            $name = Split-Path $Path -Leaf
+            $archiveFault = $script:model.fail -eq 'archive' -and $name -eq 'history'
+            $confirmedFault = $script:model.fail -eq 'confirmedAcl' -and $name -eq 'transaction.json' -and (Read-DenbarJson $Path).phase -eq 'confirmed'
+            if (($archiveFault -or $confirmedFault) -and -not $script:model.failedOnce) {
+                $script:model.failedOnce = $true
+                throw 'Injected confirmation or archive failure.'
+            }
+        }
         ValidatePrivate = { param($Path) }
         Stop = { param($State) $script:model.events.Add('stop'); if($script:model.fail -eq 'stop' -and -not $script:model.failedOnce){$script:model.failedOnce=$true;throw 'Injected stop failure.'}; $script:model.service.state='Stopped' }
         Configure = { param($State) $script:model.events.Add('configure'); if($script:model.service -and $script:model.service.state -ne 'Stopped'){throw 'Cannot reconfigure a running service.'}; $script:model.service=@{path=('"'+$State.wrapper+'"');state='Stopped';account='LocalSystem';mode='Manual';pid=10} }
@@ -166,6 +177,111 @@ try {
     $script:model.fail='stop';$script:model.failedOnce=$false
     Reject { Invoke-DenbarServiceInstall (New-DenbarServicePlan $second $state (& $backend.Snapshot) $base '' $true) $data $backend } 'Stop failure must not be hidden.'
     Assert ($script:model.service.state -eq 'Running' -and $script:model.service.path -eq ('"'+$state.wrapper+'"')) 'Stop failure must retain the original running instance.'
+    $reinstallData = Join-Path $fixture 'reinstall-data'
+    [IO.Directory]::CreateDirectory($reinstallData) | Out-Null
+    $reinstallLedger = Join-Path $reinstallData 'deployment.json'
+    $reinstallJournal = Join-Path $reinstallData 'transaction.json'
+    $backend = Model
+    $noService = & $backend.Snapshot
+    Write-DenbarJson $state $reinstallLedger $backend
+    $reinstall = New-DenbarServicePlan $second $state $noService $base '' $false
+    Assert ($reinstall.kind -eq 'reinstall' -and -not $reinstall.prior -and $reinstall.configSource -eq $state.configRoot) 'A deleted managed service must reuse retained config without treating the old service as restorable.'
+    Reject { New-DenbarServicePlan $second $state $foreign $base '' $false } 'A detached ledger must not authorize another service.'
+    Reject { New-DenbarServicePlan $second $state @{service=$null;legacy=@('legacy');processes=@();listeners=@()} $base '' $false } 'A detached ledger must not authorize a legacy service.'
+    Reject { New-DenbarServicePlan $second $state @{service=$null;legacy=@();processes=@('sunshine');listeners=@()} $base '' $false } 'A detached ledger must not authorize an active portable process.'
+    $missing = Read-DenbarJson $reinstallLedger
+    $missing.installRoot = Join-Path $base 'removed-old-version'
+    $missing.configRoot = Join-Path $missing.installRoot 'config'
+    $missing.wrapper = Join-Path $missing.installRoot 'tools/sunshinesvc.exe'
+    Write-DenbarJson $missing $reinstallLedger $backend
+    $oldDigest = Get-DenbarSha256 $reinstallLedger
+    Reject { New-DenbarServicePlan $second $missing $noService $base '' $false } 'Missing retained config must require an explicit source.'
+    $reinstall = New-DenbarServicePlan $second $missing $noService $base $state.configRoot $false
+    Assert ($reinstall.kind -eq 'reinstall' -and $reinstall.configSource -eq $state.configRoot) 'An explicit source must repair a detached record even when its old payload is gone.'
+    Assert ((Get-DenbarSha256 $reinstallLedger) -ceq $oldDigest) 'Planning must preserve the active ledger bytes.'
+    Write-DenbarJson @{phase='prepared'} $reinstallJournal $backend
+    Reject { Invoke-DenbarServiceInstall $reinstall $reinstallData $backend } 'Pending recovery must block a detached install.'
+    Remove-Item -LiteralPath $reinstallJournal
+    Write-DenbarJson $state $reinstallLedger $backend
+    Reject { Invoke-DenbarServiceInstall $reinstall $reinstallData $backend } 'A plan must refuse a newer ledger discovered under the lock.'
+    Assert (-not $script:model.service -and -not ($script:model.events -contains 'configure')) 'A changed ledger must be rejected before touching SCM.'
+    Assert (-not ($script:model.protectedPaths -contains $reinstallData)) 'A rejected reinstall must not rewrite the ACL of an existing machine data tree.'
+    Write-DenbarJson $missing $reinstallLedger $backend
+    $script:model.fail = 'wait'
+    Reject { Invoke-DenbarServiceInstall $reinstall $reinstallData $backend } 'Detached installation must report failed candidate readiness.'
+    Assert (-not $script:model.service -and @($script:model.events | Where-Object { $_ -eq 'configure' }).Count -eq 1) 'Rollback must remove the candidate and leave the deleted service absent.'
+    Assert ((Get-DenbarSha256 $reinstallLedger) -ceq $oldDigest) 'Failed reinstall must preserve the old active record.'
+    Assert (Test-Path -LiteralPath (Join-Path $reinstall.target 'config/sunshine_state.json')) 'Failed candidate config must be kept for inspection or import.'
+    $script:model.fail = ''
+    $reinstall = New-DenbarServicePlan $second $missing (& $backend.Snapshot) $base $state.configRoot $false
+    $replacement = Invoke-DenbarServiceInstall $reinstall $reinstallData $backend
+    $archive = Read-DenbarJson (Join-Path $reinstallData ('history/'+$reinstall.transaction+'.json'))
+    Assert ($archive.phase -eq 'confirmed' -and $archive.staleDeployment.installRoot -eq $missing.installRoot) 'Successful reinstall must archive the stale record with the confirmed transaction.'
+    Assert ((Read-DenbarJson $reinstallLedger).installRoot -eq $replacement.installRoot -and $script:model.service.state -eq 'Running') 'A confirmed reinstall must replace the active record and start the candidate once.'
+    foreach ($file in @('sunshine_state.json','credentials/cakey.pem','credentials/cacert.pem')) {
+        Assert ((Get-DenbarSha256 (Join-Path $state.configRoot $file)) -ceq (Get-DenbarSha256 (Join-Path $replacement.configRoot $file))) 'Reinstall must retain pairing and certificate bytes.'
+    }
+    $archive.id = [guid]::NewGuid().ToString('N')
+    $archive.phase = 'switching'
+    $recoveryOperator = 'S-1-5-21-1-2-3-1002'
+    $backend.trustedOperators = @($recoveryOperator)
+    Write-DenbarJson $archive $reinstallJournal $backend
+    Invoke-DenbarServiceRecovery $reinstallData $backend $base | Out-Null
+    Assert (-not $script:model.service -and (Read-DenbarJson $reinstallLedger).installRoot -eq $missing.installRoot) 'An interruption after the ledger write must restore the detached record and absent service.'
+    Assert ((Read-DenbarJson $reinstallLedger).operators -contains $recoveryOperator) 'Rewritten rollback records must include the trusted readers used in their ACL.'
+    Assert (-not (Test-Path -LiteralPath $reinstallJournal)) 'Completed detached recovery must archive its transaction.'
+    Assert (Test-Path -LiteralPath (Join-Path $replacement.configRoot 'sunshine_state.json')) 'Detached recovery must retain the candidate config.'
+
+    $entry = Package 'detached entry point' 'entry'
+    $entryTools = Join-Path $entry 'tools/denbar'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../tools/denbar/service.ps1'),$core -Destination $entryTools
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../scripts/denbar/Install-Denbar.cmd') -Destination $entry
+    $mockRuntime = @'
+$script:RealDenbarPath = ${function:Get-DenbarPath}
+function Get-DenbarPath([string]$Path) {
+    $machineData = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'DenbarStream'
+    if ($Path -ieq $machineData) { return $env:DENBAR_TEST_DATA }
+    & $script:RealDenbarPath $Path
+}
+function New-DenbarWindowsBackend { return @{} }
+function Test-DenbarWindowsProtection {}
+function Get-DenbarWindowsServiceRegistration {}
+function Get-DenbarWindowsSnapshot { return @{service=$null;legacy=@();processes=@();listeners=@()} }
+'@
+    [IO.File]::WriteAllText((Join-Path $entryTools 'service-runtime.ps1'),$mockRuntime,$utf8)
+    $entryInventory = Join-Path $entry 'denbar-package.json'
+    $entryManifest = Read-DenbarJson $entryInventory
+    $entryManifest.files = @(Get-DenbarFiles $entry | Where-Object { $_.path -ne 'denbar-package.json' })
+    Write-DenbarJson $entryManifest $entryInventory $backend
+    $digestBeforePreview = Get-DenbarSha256 $reinstallLedger
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $env:ComSpec
+    $start.Arguments = '/d /v:off /s /c ""'+(Join-Path $entry 'Install-Denbar.cmd')+'" -InstallBase "'+$base+'" -ConfigSource "'+$state.configRoot+'" -WhatIf"'
+    $start.EnvironmentVariables['DENBAR_TEST_DATA'] = $reinstallData
+    $start.EnvironmentVariables['DENBAR_NO_PAUSE'] = '1'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    $out = $process.StandardOutput.ReadToEnd()
+    $err = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    Assert ($process.ExitCode -eq 0) ('Packaged Install CMD preview failed: '+$out+' '+$err)
+    $preview = $out | ConvertFrom-Json
+    Assert ($preview.readOnly -and $preview.kind -eq 'reinstall' -and $preview.configuration -eq $state.configRoot) 'The real ZIP entry point must plan import despite the missing old config and wrapper.'
+    Assert ((Get-DenbarSha256 $reinstallLedger) -ceq $digestBeforePreview) 'Install CMD preview must leave the stale record in place.'
+    foreach ($failure in @('archive','confirmedAcl')) {
+        $script:model.service = $null
+        $reinstall = New-DenbarServicePlan $second (Read-DenbarJson $reinstallLedger) (& $backend.Snapshot) $base $state.configRoot $false
+        $script:model.fail = $failure
+        $script:model.failedOnce = $false
+        Reject { Invoke-DenbarServiceInstall $reinstall $reinstallData $backend } 'Post-commit failure must be reported for recovery.'
+        Assert ((Read-DenbarJson $reinstallJournal).phase -eq 'confirmed' -and $script:model.service.state -eq 'Running') 'Post-commit failure must not undo a committed installation.'
+        $recovered = Invoke-DenbarServiceRecovery $reinstallData $backend $base
+        Assert ($recovered.installRoot -eq $reinstall.target -and $script:model.service.state -eq 'Running') 'Recovery must finish archiving the committed installation without stopping it.'
+        Assert (-not (Test-Path -LiteralPath $reinstallJournal)) 'The confirmed transaction must be removed from the active cache after recovery.'
+    }
     $runtime=Join-Path $PSScriptRoot '../../tools/denbar/service-runtime.ps1'
     if(Test-Path -LiteralPath $runtime){. $runtime}
     Assert ([bool](Get-Command ConvertTo-DenbarPowerShellLiteral -ErrorAction SilentlyContinue)) 'UAC serialization API is not implemented.'

@@ -123,17 +123,20 @@ function Get-DenbarConfiguration([string]$Root,[switch]$Preview) {
     }
     return [pscustomobject]@{root=$Root;files=$files;text=($lines -join '');rewrite=$rewrite;port=$port}
 }
+function Get-DenbarManagedRoot($State,[string]$Base) {
+    $root = Get-DenbarPath $State.installRoot
+    if ($State.schemaVersion -ne 1 -or -not (Test-DenbarWithin $root $Base) -or $State.wrapper -ine (Join-Path $root 'tools/sunshinesvc.exe') -or $State.configRoot -ine (Join-Path $root 'config')) { throw 'Invalid managed deployment record.' }
+    return $root
+}
 function Assert-DenbarOwnership($State,$Snapshot,[string]$Base) {
     if (@($Snapshot.legacy).Count) { throw 'A legacy Sunshine service must be handled separately.' }
     if (-not $State) { if ($Snapshot.service) { throw 'An unmanaged SunshineService already exists; it will not be adopted.' }; return }
-    $root = Get-DenbarPath $State.installRoot
-    if ($State.schemaVersion -ne 1 -or -not (Test-DenbarWithin $root $Base) -or $State.wrapper -ine (Join-Path $root 'tools/sunshinesvc.exe') -or $State.configRoot -ine (Join-Path $root 'config')) { throw 'Invalid managed deployment record.' }
+    $root = Get-DenbarManagedRoot $State $Base
     $package = Get-DenbarPackage $root
     if ($package.id -cne $State.packageId -or $package.manifestHash -cne $State.manifestHash) { throw 'Installed package does not match its ownership record.' }
     if (-not $Snapshot.service -or $Snapshot.service.path -ine ('"'+$State.wrapper+'"') -or $Snapshot.service.account -ne 'LocalSystem' -or $Snapshot.service.mode -ne 'Manual') { throw 'Service identity no longer matches this managed deployment.' }
 }
-function New-DenbarServicePlan($Package,$State,$Snapshot,[string]$Base,[string]$ConfigSource,[bool]$AllowStop) {
-    $Base = Get-DenbarPath $Base
+function Assert-DenbarInstallConflicts($State,$Snapshot,[string]$Base) {
     Assert-DenbarOwnership $State $Snapshot $Base
     foreach ($process in @($Snapshot.processes)) {
         if (-not $State -or $process.path -ine (Join-Path $State.installRoot 'sunshine.exe') -or $process.parent -ne $Snapshot.service.pid) { throw 'A foreign or unknown Sunshine process is active; exit it explicitly first.' }
@@ -141,23 +144,50 @@ function New-DenbarServicePlan($Package,$State,$Snapshot,[string]$Base,[string]$
     foreach ($listener in @($Snapshot.listeners)) {
         if (-not $State -or $listener.path -ine (Join-Path $State.installRoot 'sunshine.exe') -or $listener.parent -ne $Snapshot.service.pid) { throw 'A required port is occupied or its owner is unknown.' }
     }
+}
+function Get-DenbarInstallSource([string]$PackageRoot,$Record,[bool]$Detached,[string]$ConfigSource) {
+    if ($Record -and -not $Detached) {
+        if ($ConfigSource -and (Get-DenbarPath $ConfigSource) -ine $Record.configRoot) { throw 'An upgrade always preserves the existing managed configuration.' }
+        return $Record.configRoot
+    }
+    if ($ConfigSource) { return Get-DenbarPath $ConfigSource }
+    if ($Record) {
+        if (-not (Test-Path -LiteralPath $Record.configRoot -PathType Container)) {
+            throw ('The previous SunshineService is absent and its configuration is missing: '+$Record.configRoot+'. Supply -ConfigSource with a complete retained config directory.')
+        }
+        return $Record.configRoot
+    }
+    $besidePackage = Join-Path $PackageRoot 'config'
+    if (Test-Path -LiteralPath $besidePackage) { return $besidePackage }
+    return ''
+}
+function New-DenbarServicePlan($Package,$State,$Snapshot,[string]$Base,[string]$ConfigSource,[bool]$AllowStop) {
+    $Base = Get-DenbarPath $Base
+    $record = $State
+    $stale = $null
+    if ($State -and -not $Snapshot.service) {
+        Get-DenbarManagedRoot $State $Base | Out-Null
+        $stale = $State
+        $State = $null
+    }
+    Assert-DenbarInstallConflicts $State $Snapshot $Base
     if ($State -and $State.packageId -ceq $Package.id -and (Get-DenbarConfiguration $State.configRoot -Preview).port -eq $State.basePort) {
         return [pscustomobject]@{kind='unchanged';prior=$State;package=$Package}
     }
-    if ($Base -ieq $Package.root -or (Test-DenbarWithin $Base $Package.root) -or ((Test-DenbarWithin $Package.root $Base) -and (-not $State -or $Package.root -ine $State.installRoot))) { throw 'Source package and installation base overlap.' }
+    if ($Base -ieq $Package.root -or (Test-DenbarWithin $Base $Package.root) -or ((Test-DenbarWithin $Package.root $Base) -and (-not $record -or $Package.root -ine $record.installRoot))) { throw 'Source package and installation base overlap.' }
     $running = $State -and $Snapshot.service.state -eq 'Running'
     if ($State -and $Snapshot.service.state -notin @('Running','Stopped')) { throw 'Wait for the service to reach a stable state.' }
     if ($running -and -not $AllowStop) { throw 'A running managed service requires -AllowStop for upgrade.' }
-    if ($State) {
-        $source = $State.configRoot
-        if ($ConfigSource -and (Get-DenbarPath $ConfigSource) -ine $source) { throw 'An upgrade always preserves the existing managed configuration.' }
-    } elseif ($ConfigSource) { $source = Get-DenbarPath $ConfigSource }
-    elseif (Test-Path -LiteralPath (Join-Path $Package.root 'config')) { $source = Join-Path $Package.root 'config' }
-    else { $source = '' }
+    $source = Get-DenbarInstallSource $Package.root $record ([bool]$stale) $ConfigSource
     $config = Get-DenbarConfiguration $source -Preview
+    if ($stale -and -not $config.files.Count) { throw 'The retained configuration directory is empty. Supply -ConfigSource with a complete retained config directory.' }
     $transaction = [guid]::NewGuid().ToString('N')
     $target = Join-Path $Base ($Package.id + '-' + $transaction.Substring(0,8))
-    return [pscustomobject]@{kind=$(if($State){'upgrade'}else{'fresh'});package=$Package;prior=$State;priorRunning=[bool]$running;configSource=$source;config=$config;target=$target;transaction=$transaction;base=$Base}
+    $kind = if ($State) { 'upgrade' } elseif ($stale) { 'reinstall' } else { 'fresh' }
+    return [pscustomobject]@{kind=$kind;package=$Package;prior=$State;staleDeployment=$stale;priorRunning=[bool]$running;configSource=$source;config=$config;target=$target;transaction=$transaction;base=$Base}
+}
+function Test-DenbarSameRecord($Left,$Right) {
+    return (ConvertTo-Json -InputObject $Left -Depth 24 -Compress) -ceq (ConvertTo-Json -InputObject $Right -Depth 24 -Compress)
 }
 function Open-DenbarDeploymentLock([string]$Root) {
     try { return [IO.File]::Open((Join-Path $Root 'install.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) }
@@ -177,16 +207,26 @@ function Copy-DenbarConfiguration($Info,[string]$Destination,$Backend,[bool]$Ove
     elseif (-not (Test-Path -LiteralPath (Join-Path $Destination 'sunshine.conf'))) { [IO.File]::WriteAllText((Join-Path $Destination 'sunshine.conf'),''); & $Backend.Protect $Destination $true }
 }
 function Close-DenbarTransaction($Journal,[string]$Data,$Backend) {
-    $history = Join-Path $Data 'history'; [IO.Directory]::CreateDirectory($history) | Out-Null; & $Backend.Protect $history $true
+    $history = Get-DenbarPath (Join-Path $Data 'history')
+    [IO.Directory]::CreateDirectory($history) | Out-Null
+    & $Backend.Protect $history $true $false
     $path = Join-Path $Data 'transaction.json'
     if (Test-Path -LiteralPath $path) { [IO.File]::Move($path,(Join-Path $history ($Journal.id+'.json'))) }
-    & $Backend.Protect $history $true
 }
 function Undo-DenbarServiceTransaction($Journal,[string]$Data,$Backend) {
     $snapshot = & $Backend.Snapshot
     $allowed = @('"'+$Journal.next.wrapper+'"')
     if ($Journal.prior) { $allowed += ('"'+$Journal.prior.wrapper+'"') }
     if (@($snapshot.legacy).Count -or ($snapshot.service -and ($snapshot.service.path -notin $allowed -or $snapshot.service.account -ne 'LocalSystem' -or $snapshot.service.mode -ne 'Manual'))) { throw 'Recovery refuses an unrelated service.' }
+    $statePath = Join-Path $Data 'deployment.json'
+    $restoreDetachedRecord = $false
+    if ($Journal.staleDeployment) {
+        $current = Read-DenbarJson $statePath
+        $restoreDetachedRecord = -not (Test-DenbarSameRecord $current $Journal.staleDeployment)
+        if ($restoreDetachedRecord -and $current -and -not (Test-DenbarSameRecord $current $Journal.next)) {
+            throw 'Recovery refuses to overwrite a different deployment record.'
+        }
+    }
     if(-not $Journal.PSObject.Properties['rollbackPhase']){$Journal|Add-Member -NotePropertyName rollbackPhase -NotePropertyValue 'none'}
     $alreadyPrior=$Journal.prior -and $snapshot.service -and $snapshot.service.path -ieq ('"'+$Journal.prior.wrapper+'"')
     $untouchedPrior=$alreadyPrior -and $snapshot.service.state -eq 'Running' -and -not $Journal.started
@@ -231,8 +271,14 @@ function Undo-DenbarServiceTransaction($Journal,[string]$Data,$Backend) {
         Write-DenbarJson $Journal.prior (Join-Path $Data 'deployment.json') $Backend
     } else {
         if ($snapshot.service) { & $Backend.Remove $Journal.next }
-        $statePath = Join-Path $Data 'deployment.json'
-        if (Test-Path -LiteralPath $statePath) { [IO.File]::Move($statePath,(Join-Path $Data ('failed-state-'+$Journal.id+'.json'))) }
+        if ($Journal.staleDeployment) {
+            if ($restoreDetachedRecord) {
+                $operators = @($Journal.staleDeployment.operators) + @($Journal.staleDeployment.operatorSid) + @($Backend.trustedOperators)
+                $Journal.staleDeployment | Add-Member -NotePropertyName operators -NotePropertyValue @($operators | Where-Object { $_ } | Select-Object -Unique) -Force
+                Write-DenbarJson $Journal (Join-Path $Data 'transaction.json') $Backend
+                Write-DenbarJson $Journal.staleDeployment $statePath $Backend
+            }
+        } elseif (Test-Path -LiteralPath $statePath) { [IO.File]::Move($statePath,(Join-Path $Data ('failed-state-'+$Journal.id+'.json'))) }
     }
     $Journal.phase = 'rolledBack'
     Write-DenbarJson $Journal (Join-Path $Data 'transaction.json') $Backend
@@ -242,12 +288,24 @@ function Invoke-DenbarServiceInstall($Plan,[string]$Data,$Backend) {
     if ($Plan.kind -eq 'unchanged') { return $Plan.prior }
     $Data = Get-DenbarPath $Data
     if($Plan.configSource -and ($Data -ieq $Plan.configSource -or (Test-DenbarWithin $Data $Plan.configSource) -or $Plan.target -ieq $Plan.configSource -or (Test-DenbarWithin $Plan.target $Plan.configSource))){throw 'Configuration source contains a deployment destination.'}
-    [IO.Directory]::CreateDirectory($Data) | Out-Null; & $Backend.Protect $Data $true
+    if (Test-Path -LiteralPath $Data) {
+        & $Backend.ValidatePrivate $Data $false
+    } else {
+        [IO.Directory]::CreateDirectory($Data) | Out-Null
+        & $Backend.Protect $Data $true $false
+    }
     $lock = Open-DenbarDeploymentLock $Data
     $journal = $null
+    $confirmed = $false
     try {
         if (Test-Path -LiteralPath (Join-Path $Data 'transaction.json')) { throw 'An interrupted transaction requires -Action Recover.' }
-        Assert-DenbarOwnership $Plan.prior (& $Backend.Snapshot) $Plan.base
+        $statePath = Join-Path $Data 'deployment.json'
+        if (Test-Path -LiteralPath $statePath) { & $Backend.ValidatePrivate $statePath $false }
+        $expected = if ($Plan.staleDeployment) { $Plan.staleDeployment } else { $Plan.prior }
+        if (-not (Test-DenbarSameRecord (Read-DenbarJson $statePath) $expected)) { throw 'The deployment record changed after planning. Run Install again.' }
+        $snapshot = & $Backend.Snapshot
+        Assert-DenbarInstallConflicts $Plan.prior $snapshot $Plan.base
+        if ($Plan.prior -and $snapshot.service.state -ne $(if ($Plan.priorRunning) { 'Running' } else { 'Stopped' })) { throw 'The service state changed after planning. Run Install again.' }
         if (Test-Path -LiteralPath $Plan.target) { throw 'New version directory already exists; preserve it for inspection.' }
         [IO.Directory]::CreateDirectory($Plan.target) | Out-Null; & $Backend.Protect $Plan.target $false
         foreach ($file in $Plan.package.files) {
@@ -261,11 +319,12 @@ function Invoke-DenbarServiceInstall($Plan,[string]$Data,$Backend) {
         $backup = Join-Path $Data ('backups/'+$Plan.transaction)
         [IO.Directory]::CreateDirectory($backup) | Out-Null; & $Backend.Protect $backup $true
         $next = [pscustomobject]@{schemaVersion=1;packageId=$Plan.package.id;manifestHash=$Plan.package.manifestHash;installRoot=$Plan.target;configRoot=(Join-Path $Plan.target 'config');wrapper=(Join-Path $Plan.target 'tools/sunshinesvc.exe');basePort=$Plan.config.port;rules=@(('Denbar-'+$Plan.transaction+'-TCP'),('Denbar-'+$Plan.transaction+'-UDP'));backup=$backup;operatorSid=$Backend.operatorSid;operators=@($Backend.trustedOperators)}
-        $journal = [pscustomobject]@{schemaVersion=1;id=$Plan.transaction;phase='prepared';prior=$Plan.prior;priorRunning=$Plan.priorRunning;next=$next;backup=$backup;started=$false}
+        $journal = [pscustomobject]@{schemaVersion=1;id=$Plan.transaction;phase='prepared';prior=$Plan.prior;staleDeployment=$Plan.staleDeployment;priorRunning=$Plan.priorRunning;next=$next;backup=$backup;started=$false}
         Write-DenbarJson $journal (Join-Path $Data 'transaction.json') $Backend
         if ($Plan.priorRunning) { & $Backend.Stop $Plan.prior }
         $journal.phase='stopped'; Write-DenbarJson $journal (Join-Path $Data 'transaction.json') $Backend
         $config = Get-DenbarConfiguration $Plan.configSource
+        if ($config.port -ne $Plan.config.port -or ($Plan.staleDeployment -and -not $config.files.Count)) { throw 'The configuration changed after planning. Run Install again.' }
         Copy-DenbarConfiguration $config (Join-Path $backup 'config') $Backend $false $false
         Copy-DenbarConfiguration $config $next.configRoot $Backend
         [IO.File]::WriteAllText((Join-Path $next.configRoot '.denbar-copy-complete'),$Plan.transaction)
@@ -274,16 +333,26 @@ function Invoke-DenbarServiceInstall($Plan,[string]$Data,$Backend) {
         & $Backend.RulesAdd $next
         $journal.phase='switching'; Write-DenbarJson $journal (Join-Path $Data 'transaction.json') $Backend
         & $Backend.Configure $next
-        if ($Plan.kind -eq 'fresh' -or $Plan.priorRunning) {
+        if ($Plan.kind -in @('fresh','reinstall') -or $Plan.priorRunning) {
             $journal.started=$true; Write-DenbarJson $journal (Join-Path $Data 'transaction.json') $Backend
             & $Backend.Start $next; & $Backend.Wait $next
         }
-        Write-DenbarJson $next (Join-Path $Data 'deployment.json') $Backend
+        Write-DenbarJson $next $statePath $Backend
         $journal.phase='confirmed'; Write-DenbarJson $journal (Join-Path $Data 'transaction.json') $Backend
+        $confirmed = $true
         Close-DenbarTransaction $journal $Data $Backend
         return $next
     } catch {
         $original = $_.Exception.Message
+        if (-not $confirmed -and $journal -and $journal.phase -eq 'confirmed') {
+            # The atomic journal replacement can succeed before its final ACL check fails.
+            $persisted = Read-DenbarJson (Join-Path $Data 'transaction.json')
+            $confirmed = $persisted.id -ceq $journal.id -and $persisted.phase -eq 'confirmed'
+        }
+        if ($confirmed) { throw ('The installation is committed. Run -Action Recover to finish archiving. '+$original) }
+        if ($journal -and $journal.staleDeployment -and $journal.started) {
+            $original += ' Candidate config is retained at '+$journal.next.configRoot+'.'
+        }
         if ($journal) {
             try { Undo-DenbarServiceTransaction $journal $Data $Backend }
             catch { throw ($original + ' Recovery also failed: ' + $_.Exception.Message + ' Keep all versions/backups; run -Action Recover after resolving ownership.') }
@@ -294,12 +363,20 @@ function Invoke-DenbarServiceInstall($Plan,[string]$Data,$Backend) {
 
 function Invoke-DenbarServiceRecovery([string]$Data,$Backend,[string]$Base) {
     $Data = Get-DenbarPath $Data
-    & $Backend.ValidatePrivate $Data
+    & $Backend.ValidatePrivate $Data $false
     $lock = Open-DenbarDeploymentLock $Data
     try {
-        $journal = Read-DenbarJson (Join-Path $Data 'transaction.json')
+        $journalPath = Join-Path $Data 'transaction.json'
+        if (Test-Path -LiteralPath $journalPath) { & $Backend.ValidatePrivate $journalPath $false }
+        $statePath = Join-Path $Data 'deployment.json'
+        if (Test-Path -LiteralPath $statePath) { & $Backend.ValidatePrivate $statePath $false }
+        $journal = Read-DenbarJson $journalPath
         if (-not $journal) { return Read-DenbarJson (Join-Path $Data 'deployment.json') }
         if ($journal.schemaVersion -ne 1 -or $journal.id -notmatch '^[0-9a-f]{32}$') { throw 'Invalid recovery journal.' }
+        if ($journal.staleDeployment) {
+            if ($journal.prior) { throw 'Invalid recovery journal with both a prior service and a detached record.' }
+            Get-DenbarManagedRoot $journal.staleDeployment (Get-DenbarPath $Base) | Out-Null
+        }
         foreach ($state in @($journal.next,$journal.prior)) {
             if (-not $state) { continue }
             $root = Get-DenbarPath $state.installRoot
@@ -309,6 +386,7 @@ function Invoke-DenbarServiceRecovery([string]$Data,$Backend,[string]$Base) {
         }
         $backup = Get-DenbarPath $journal.backup
         if (-not (Test-DenbarWithin $backup (Join-Path $Data 'backups'))) { throw 'Recovery backup escaped the protected data root.' }
+        & $Backend.ValidatePrivate $backup
         if ($journal.phase -eq 'confirmed') {
             $state = Read-DenbarJson (Join-Path $Data 'deployment.json')
             Assert-DenbarOwnership $state (& $Backend.Snapshot) $Base

@@ -4,6 +4,8 @@ Install, start, stop, inspect or recover a managed on-demand Denbar SYSTEM servi
 .DESCRIPTION
 Run from a complete extracted Windows ZIP. Unknown existing services are never adopted.
 Install supports -ConfigSource for same-machine migration and -AllowStop for a running managed upgrade.
+If the managed service was deleted, Install imports its retained config and archives the old record.
+If that config is missing, supply -ConfigSource with a complete retained configuration.
 Status and -WhatIf are read-only. No driver, profile qualification or UAC policy is changed.
 #>
 [CmdletBinding(SupportsShouldProcess=$true)]
@@ -68,38 +70,60 @@ try {
         $package=Get-DenbarPackage $PackageRoot
         Invoke-DenbarElevation $package
     }
-    $state=Read-DenbarJson (Join-Path $data 'deployment.json')
-    $journal=Read-DenbarJson (Join-Path $data 'transaction.json')
+    $statePath = Join-Path $data 'deployment.json'
+    $journalPath = Join-Path $data 'transaction.json'
+    $state = Read-DenbarJson $statePath
+    $journal = Read-DenbarJson $journalPath
     $states=@($state)
     if($journal){$states+=@($journal.prior,$journal.next)}
-    $port=if($state -and $Action -eq 'Status'){[int]$state.basePort}elseif($state){(Get-DenbarConfiguration $state.configRoot -Preview).port}elseif($ConfigSource){(Get-DenbarConfiguration $ConfigSource -Preview).port}elseif(Test-Path -LiteralPath (Join-Path $PackageRoot 'config')){(Get-DenbarConfiguration (Join-Path $PackageRoot 'config') -Preview).port}else{47989}
-    $backend=New-DenbarWindowsBackend $states $port $OperatorSid
+    $backend=New-DenbarWindowsBackend $states 47989 $OperatorSid $journal.staleDeployment
     if(Test-Path -LiteralPath $data){Test-DenbarWindowsProtection $data $true $false}
+    if($state){Test-DenbarWindowsProtection $statePath $true $false}
+    if($journal){Test-DenbarWindowsProtection $journalPath $true $false}
+    if($Action -eq 'Install' -and $journal){throw 'An interrupted transaction requires -Action Recover before installation.'}
+    $detached = $state -and $Action -in @('Install','Status') -and -not (Get-DenbarWindowsServiceRegistration)
+    if ($detached) { Get-DenbarManagedRoot $state $InstallBase | Out-Null }
+    $detachedRoot = if ($detached) { $state.installRoot } else { $journal.staleDeployment.installRoot }
     foreach($owned in $states){
         if(-not $owned){continue}
+        if($owned.installRoot -ieq $detachedRoot -and -not (Test-Path -LiteralPath $owned.installRoot)){continue}
         Test-DenbarWindowsProtection $owned.installRoot $false
         if(Test-Path -LiteralPath $owned.configRoot){Test-DenbarWindowsProtection $owned.configRoot $true}
     }
+    $port = if ($Action -eq 'Install') {
+        $source = Get-DenbarInstallSource $PackageRoot $state $detached $ConfigSource
+        (Get-DenbarConfiguration $source -Preview).port
+    } elseif ($Action -eq 'Status' -and $state) {
+        [int]$state.basePort
+    } elseif ($Action -eq 'Recover' -and $journal.staleDeployment) {
+        [int]$journal.next.basePort
+    } elseif ($state) {
+        (Get-DenbarConfiguration $state.configRoot -Preview).port
+    } elseif ($Action -eq 'Recover' -and $journal.next) {
+        [int]$journal.next.basePort
+    } else { 47989 }
+    $backend=New-DenbarWindowsBackend $states $port $OperatorSid $journal.staleDeployment
     if($Action -eq 'Status'){
         $snapshot=Get-DenbarWindowsSnapshot $port
-        if($state){Assert-DenbarOwnership $state $snapshot $InstallBase}
-        Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;managed=[bool]$state;deployment=$state;service=$snapshot.service;processes=$snapshot.processes;pendingRecovery=[bool]$journal}) 0
+        if($state -and (-not $detached -or $snapshot.service -or @($snapshot.legacy).Count)){Assert-DenbarOwnership $state $snapshot $InstallBase}
+        Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;managed=[bool]($state -and $snapshot.service);staleDeployment=[bool]($state -and -not $snapshot.service);deployment=$state;service=$snapshot.service;processes=$snapshot.processes;pendingRecovery=[bool]$journal}) 0
     }
     $package=Get-DenbarPackage $PackageRoot
     if($ExpectedManifestHash -and $package.manifestHash -cne $ExpectedManifestHash){throw 'Source inventory changed after elevation was requested.'}
     $snapshot=Get-DenbarWindowsSnapshot $port
-    if($Action -ne 'Recover'){Assert-DenbarOwnership $state $snapshot $InstallBase}
+    if($Action -in @('Start','Stop')){Assert-DenbarOwnership $state $snapshot $InstallBase}
     if($Action -eq 'Install'){
-        if($journal){throw 'An interrupted transaction requires -Action Recover before installation.'}
         $plan=New-DenbarServicePlan $package $state $snapshot $InstallBase $ConfigSource ([bool]$AllowStop)
+        if($plan.kind -ne 'unchanged' -and $plan.config.port -ne $port){throw 'The configuration changed during preflight. Run Install again.'}
         if($WhatIfPreference){Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;readOnly=$true;kind=$plan.kind;target=$plan.target;configuration=$plan.configSource}) 0}
         if(-not $PSCmdlet.ShouldProcess($InstallBase,'Install the verified Manual LocalSystem service')){Complete-DenbarCommand @{success=$true;changed=$false} 0}
         $nextWrapper=if($plan.kind -eq 'unchanged'){$state.wrapper}else{Join-Path $plan.target 'tools/sunshinesvc.exe'}
         if($plan.kind -eq 'unchanged'){$backend=New-DenbarWindowsBackend @($state) $state.basePort $OperatorSid}
-        else{$backend=New-DenbarWindowsBackend @($state,@{wrapper=$nextWrapper}) $plan.config.port $OperatorSid}
+        else{$backend=New-DenbarWindowsBackend @($plan.prior,@{wrapper=$nextWrapper}) $plan.config.port $OperatorSid $plan.staleDeployment}
         Initialize-DenbarWindowsRoots $InstallBase $data
         $result=Invoke-DenbarServiceInstall $plan $data $backend
-        Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;kind=$plan.kind;deployment=$result;note='Manual startup. Verify NVIDIA encoding, audio, input and UAC with the real client; installation does not qualify a media mode.'}) 0
+        $archivedRecord = if ($plan.staleDeployment) { Join-Path $data ('history/'+$plan.transaction+'.json') }
+        Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;kind=$plan.kind;deployment=$result;archivedRecord=$archivedRecord;note='Manual startup. Verify NVIDIA encoding, audio, input and UAC with the real client; installation does not qualify a media mode.'}) 0
     }
     if($Action -eq 'Recover'){
         if($WhatIfPreference){Complete-DenbarCommand @{success=$true;action=$Action;readOnly=$true;pendingRecovery=[bool]$journal} 0}

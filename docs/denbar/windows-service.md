@@ -54,6 +54,23 @@ Manual 表示不会随开机启动；关闭浏览器或安装窗口不会停止�
 请先保留其完整配置，另行核对处理旧服务，再使用 ConfigSource 导入。
 本机此前手工登记的 8e0f9b4b 服务不会被开发测试自动替换。
 
+## 已删除旧服务后重新安装
+
+正常升级可以直接运行新版 Install-Denbar.cmd。若已手工删除旧 SunshineService，安装器会检测残留的受管记录。
+旧 config 仍在时，双击安装入口即可导入并备份它。新服务启动验证成功后，安装器用新记录替换活动 deployment.json，
+将旧记录放入 ProgramData/DenbarStream/history 下本次事务的 staleDeployment 字段。结果中的 archivedRecord 给出该文件路径。
+Status-Denbar.cmd 输出 staleDeployment 为 true 时，表示旧记录仍在但服务已经缺失。
+
+旧 config 已移走或删除时，从同机保留的完整配置中确认要导入的目录，再在新版解压目录运行下面的命令。
+
+```powershell
+.\Install-Denbar.cmd -ConfigSource 'D:\RetainedDenbar\config'
+```
+
+首次安装的备份可能早于配对，因此需要手工选择包含原状态文件、证书和私钥的完整来源。旧版本目录、配置和备份保留。
+有待恢复事务时先用 Recover-Denbar.cmd。重新安装失败时会撤回候选服务，原受管记录与候选配置保留。
+若新服务已确认、只剩归档未完成，Recover-Denbar.cmd 会补做归档。
+
 ## 配置路径与失败恢复
 
 指向原 config 内部文件的绝对路径会转为相对路径，备份保留原始字节。

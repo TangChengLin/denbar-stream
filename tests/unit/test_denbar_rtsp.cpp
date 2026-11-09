@@ -122,6 +122,17 @@ TEST_F(DenbarRtsp, ValidMoonlightBudgetReachesEncryptionCheckAndReleasesFailedHa
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
 }
 
+TEST_F(DenbarRtsp, Enabled300FpsModeReachesEncryptionCheck) {
+  auto profile = std::make_shared<denbar::profile_t>(*session.profile);
+  profile->allowed_modes.front().fps = 300;
+  session.profile = profile;
+  EXPECT_TRUE(announce("16000", "20000", "", false, [](auto &body) {
+                const auto position = body.find("maxFPS:60");
+                body.replace(position, std::string("maxFPS:60").size(), "maxFPS:300");
+              }).starts_with("RTSP/1.0 403"));
+  EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
+}
+
 TEST_F(DenbarRtsp, OversizedMaximumCannotHideBehindSmallConfiguredBudget) {
   EXPECT_TRUE(announce("100000", "1000").starts_with("RTSP/1.0 400"));
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);

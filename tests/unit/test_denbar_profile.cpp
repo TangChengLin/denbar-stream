@@ -63,7 +63,7 @@ TEST(DenbarProfile, RejectsMalformedVersionUnknownFieldsAndWrongTypes) {
 }
 
 TEST(DenbarProfile, RejectsInvalidModesAndUnsubstantiatedVerifiedClaims) {
-  for (const auto &[field, value] : nlohmann::json::object({{"codec", "av1"}, {"width", 0}, {"height", 1441}, {"fps", 241}, {"maxBitrateKbps", -1}, {"qualification", "Verified"}, {"extra", true}}).items()) {
+  for (const auto &[field, value] : nlohmann::json::object({{"codec", "av1"}, {"width", 0}, {"height", 1441}, {"fps", 301}, {"maxBitrateKbps", -1}, {"qualification", "Verified"}, {"extra", true}}).items()) {
     auto json = candidate();
     json["allowedModes"][0][field] = value;
     EXPECT_FALSE(denbar::parse_profile(json.dump())) << field;
@@ -103,12 +103,14 @@ TEST(DenbarProfile, ExperimentalIsOptInAndVerifiedRequiresEvidence) {
 TEST(DenbarProfile, ValidatesPartialLaunchWithoutAssumingCodecOrBitrate) {
   auto json = candidate();
   json["allowExperimental"] = true;
+  json["allowedModes"][1]["fps"] = 300;
   auto profile = denbar::parse_profile(json.dump());
-  ASSERT_TRUE(profile);
-  EXPECT_TRUE(denbar::validate_launch(*profile, 2560, 1440, 240, false));
+  ASSERT_TRUE(profile) << profile.error();
+  EXPECT_TRUE(denbar::validate_launch(*profile, 2560, 1440, 300, false));
   EXPECT_TRUE(denbar::validate_launch(*profile, 0, 0, 0, false));
-  EXPECT_FALSE(denbar::validate_launch(*profile, 1920, 1080, 240, false));
-  EXPECT_FALSE(denbar::validate_launch(*profile, 2560, 1440, 240, true));
+  EXPECT_FALSE(denbar::validate_launch(*profile, 1920, 1080, 300, false));
+  EXPECT_FALSE(denbar::validate_launch(*profile, 2560, 1440, 301, false));
+  EXPECT_FALSE(denbar::validate_launch(*profile, 2560, 1440, 300, true));
   EXPECT_FALSE(denbar::validate_launch(*profile, -1, 0, 0, false));
 }
 

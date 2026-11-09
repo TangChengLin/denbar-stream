@@ -166,6 +166,10 @@ Stop-Service -Name SunshineService
 如果源显示输出、动态内容或显示端没有对应能力，收到目标帧率参数也不能证明真实吞吐。
 每台主机应用后重新导出自己的 `host-profile.json`；profile revision 变化后让客户端刷新能力清单。
 
+测试 300 fps 时，可在 `/denbar` 复制 1440p240 档位并将副本的 `fps` 改为 `300`。保留 `qualification` 为
+`Experimental`、`qualificationId` 为空，并启用 `allowExperimental`。应用后重新导出 `host-profile.json`，
+由客户端请求 HEVC、2560×1440 和 300 fps。记录诊断里的 `runId`、请求与编码器的 `targetFps`，再测量实际帧率。
+
 ## actualEncoder 与 hardware 是实测输出
 
 认证 GET `/api/denbar/diagnostics` 返回实际观察值。以下字段不是 profile 配置项，不能手动设置：

@@ -17,9 +17,9 @@ TEST(DenbarProtocol, DecimalFieldsRejectGarbageSignsAndOverflow) {
 }
 
 TEST(DenbarProtocol, ExplicitLaunchModeCannotMasqueradeAsAbsentFields) {
-  const auto parsed = denbar::parse_launch_mode("1920x1080x60");
+  const auto parsed = denbar::parse_launch_mode("2560x1440x300");
   ASSERT_TRUE(parsed);
-  EXPECT_EQ(*parsed, (std::array<int, 3> {1920, 1080, 60}));
+  EXPECT_EQ(*parsed, (std::array<int, 3> {2560, 1440, 300}));
   for (const auto text : {"", "0x0x0", "1920x0x60", "1920x1080", "1920x1080x60x1", "-1x1080x60", "1920junkx1080x60", "999999999999x1080x60"}) {
     EXPECT_FALSE(denbar::parse_launch_mode(text)) << text;
   }

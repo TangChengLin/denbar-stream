@@ -44,7 +44,7 @@ adapter or output must match the device that is actually used.
 Modes are complete tuples, not independent lists of resolutions and frame rates.
 The client must request an enabled codec, width, height and frame rate exactly;
 its bitrate must be positive and within that tuple's limit. Bounds are even
-dimensions from 320x240 through 2560x1440, 1–300fps and 1–200,000Kbps. These are
+dimensions from 320x240 through 3840x2160, 1–300fps and 1–200,000Kbps. These are
 validation bounds, not hardware performance claims. H.264 is a compatibility
 codec; HEVC Main, 8-bit, 4:2:0 and SDR is the common phase-one candidate.
 

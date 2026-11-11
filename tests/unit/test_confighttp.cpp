@@ -2203,11 +2203,14 @@ TEST_F(DenbarConfigHttpTest, RejectsStaleMalformedAndBusyMutationsWithoutSideEff
 
 TEST_F(DenbarConfigHttpTest, SuccessfulApplyIsPendingAndPreservesUserConfigAndPairing) {
   const auto config_before = read_test_file(config::sunshine.config_file);
-  profile["allowedModes"][0]["fps"] = 300;
+  auto &mode = profile["allowedModes"][0];
+  mode["width"] = 3840;
+  mode["height"] = 2160;
+  mode["fps"] = 300;
   const auto response = client->request("POST", "/api/denbar/profiles/apply", body(), headers());
   ASSERT_EQ(response->status_code, "202 Accepted") << response->content.string();
   const auto saved = nlohmann::json::parse(read_test_file(profile_path));
-  EXPECT_EQ(saved["profiles"][0]["allowedModes"][0]["fps"], 300);
+  EXPECT_EQ(saved["profiles"][0]["allowedModes"][0], mode);
   auto json = nlohmann::json::parse(response->content.string());
   EXPECT_EQ(json["restartPending"], true);
   EXPECT_NE(json["profileRevision"], "old");

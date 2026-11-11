@@ -182,8 +182,8 @@ namespace denbar {
         fields(mode, {"codec", "width", "height", "fps", "maxBitrateKbps", "qualification", "qualificationId"});
         allowed_mode_t parsed;
         parsed.codec = string(mode, "codec");
-        parsed.width = integer(mode, "width", 320, 2560);
-        parsed.height = integer(mode, "height", 240, 1440);
+        parsed.width = integer(mode, "width", 320, 3840);
+        parsed.height = integer(mode, "height", 240, 2160);
         parsed.fps = integer(mode, "fps", 1, 300);
         parsed.max_bitrate_kbps = integer(mode, "maxBitrateKbps", 1, 200000);
         parsed.qualification = string(mode, "qualification");

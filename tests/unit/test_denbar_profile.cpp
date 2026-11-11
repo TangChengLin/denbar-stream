@@ -75,6 +75,27 @@ TEST(DenbarProfile, RejectsInvalidModesAndUnsubstantiatedVerifiedClaims) {
   EXPECT_FALSE(denbar::parse_profile(json.dump()));
 }
 
+TEST(DenbarProfile, AdmitsAndExports4KAndRejectsLargerEvenDimensions) {
+  auto json = candidate();
+  json["allowExperimental"] = true;
+  auto &mode = json["allowedModes"][1];
+  mode["width"] = 3840;
+  mode["height"] = 2160;
+  mode["fps"] = 300;
+  const auto profile = denbar::parse_profile(json.dump());
+  ASSERT_TRUE(profile) << profile.error();
+  EXPECT_TRUE(denbar::validate_launch(*profile, 3840, 2160, 300, false));
+  EXPECT_TRUE(denbar::validate_request(*profile, {"hevc", 3840, 2160, 300, 80000}));
+  EXPECT_FALSE(denbar::validate_request(*profile, {"hevc", 2560, 1440, 300, 80000}));
+  const auto exported = nlohmann::json::parse(denbar::export_host_profile(*profile, "host"));
+  EXPECT_EQ(exported["allowedModes"][1], mode);
+  mode["width"] = 3842;
+  EXPECT_FALSE(denbar::parse_profile(json.dump()));
+  mode["width"] = 3840;
+  mode["height"] = 2162;
+  EXPECT_FALSE(denbar::parse_profile(json.dump()));
+}
+
 TEST(DenbarProfile, RequiresExactCombinationAndEnforcesBitrateBeforeAdmission) {
   auto json = candidate();
   json["allowExperimental"] = true;

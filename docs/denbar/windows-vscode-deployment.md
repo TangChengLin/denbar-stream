@@ -170,6 +170,23 @@ Stop-Service -Name SunshineService
 `Experimental`、`qualificationId` 为空，并启用 `allowExperimental`。应用后重新导出 `host-profile.json`，
 由客户端请求 HEVC、2560×1440 和 300 fps。记录诊断里的 `runId`、请求与编码器的 `targetFps`，再测量实际帧率。
 
+升级到支持 3840×2160 的版本后，可在 `/denbar` 的 `allowedModes` 中加入以下 4K60 实验档位。
+
+```json
+{
+  "codec": "hevc",
+  "width": 3840,
+  "height": 2160,
+  "fps": 60,
+  "maxBitrateKbps": 100000,
+  "qualification": "Experimental",
+  "qualificationId": ""
+}
+```
+
+开启 `allowExperimental`，应用后重新导出 `host-profile.json`，让客户端请求同一档位。4K 档位的实际采集、编码和呈现帧率由目标机实测。
+回退到分辨率上限为 2560×1440 的版本前，先确认 `denbar-profiles.json` 中所有 profile 的档位都在旧版范围内，并确认 profile 事务已完成。
+
 ## actualEncoder 与 hardware 是实测输出
 
 认证 GET `/api/denbar/diagnostics` 返回实际观察值。以下字段不是 profile 配置项，不能手动设置：

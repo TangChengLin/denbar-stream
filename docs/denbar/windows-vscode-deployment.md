@@ -204,3 +204,21 @@ profile 使用 `fps`，诊断使用 `targetFps`。`actualEncoder: "nvenc"`、`ha
 都不能单独证明每秒有 240 个不同帧到达或物理上屏。
 必须完成真实动态帧号、分层统计和硬件测量，并覆盖产品的 Qt 菜单/提示、热稳态和恢复流程后，才能授予匹配硬件/驱动/显示指纹的 Verified 资格。
 当前 RTX 30/50 和 1440p240 仍保留待测状态。
+
+## 4K120 主机帧率日志
+
+结束旧串流后，使用新的 `/launch` 请求 HEVC、3840×2160、120 fps。测试时保持桌面内容持续变化，并记录本次 `runId`。
+视频通道建立后，Sunshine 以 `Info` 级别每约 10 秒输出一行 `Denbar stream metrics`。每行使用 `windowSeconds` 的实际时长计算帧率，停止时只保留已输出的完整窗口。
+
+- `captureFps` 是采集线程交付的桌面新帧率。DDX 的 `desktopUpdated` 和 `pointerOnly` 分别统计桌面更新帧和仅鼠标更新帧，`captured` 为两者合计。
+- `nvencAvgMs` 和 `nvencMaxMs` 是成功的 `encode_frame()` 调用的平均和最大耗时，包含提交与读取码流，排除调用前的图像转换和调用后的发送。`nvencSamples` 和 `nvencFailures` 分别记录成功和失败次数。零样本窗口的耗时为 `unknown`。
+- `sendFps` 按本机套接字成功提交全部视频分片的帧数 `sent` 计算。`sendFailures` 是提交失败的帧数。`repeated` 是 `sent` 中缺少新采集时间戳的补帧数，包含可能发出的起始占位帧。客户端的实际接收、解码和呈现帧率由客户端独立记录。
+- `Denbar DDX reinit` 在触发重建时记录 `runId`、`outputId` 和 `reason`。`reason` 可标识 DXGI 工厂状态变化、DDX 取帧或释放失败、采集尺寸或格式变化，以及切换显示输出。它表示触发重建的条件，显示器或驱动事件可结合前后日志判断。
+
+在主机 Web 管理页的 Troubleshooting 日志中查找本次 `runId`，也可对导出的日志文件筛选。
+
+```powershell
+$runId = '<本次 launch 的 runId>'
+$logPath = '<导出的主机日志文件>'
+Select-String -LiteralPath $logPath -SimpleMatch "Denbar stream metrics runId=$runId", "Denbar DDX reinit runId=$runId"
+```

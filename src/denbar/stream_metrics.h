@@ -1,0 +1,87 @@
+/**
+ * @file src/denbar/stream_metrics.h
+ * @brief Per-session capture, NVENC and complete-frame send observations.
+ */
+#pragma once
+
+// standard includes
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string_view>
+
+namespace denbar {
+  /**
+   * @brief Counters from one actual elapsed window, never physical presentation evidence.
+   */
+  struct frame_window_t {
+    std::chrono::steady_clock::duration elapsed {};  ///< Actual time since the preceding snapshot.
+    std::uint64_t captured {};  ///< Successful capture callbacks, including pointer-only updates.
+    std::uint64_t desktop_updated {};  ///< Captures whose backend reports a desktop update.
+    std::uint64_t pointer_only {};  ///< Captures without a backend desktop update.
+    double capture_fps {};  ///< Backend desktop updates per elapsed second, not distinct content frames.
+    std::uint64_t nvenc_samples {};  ///< Successful NVENC calls with a measured duration.
+    std::uint64_t nvenc_failures {};  ///< Failed NVENC calls, excluded from timing aggregates.
+    std::optional<double> nvenc_average_ms;  ///< Mean successful call duration; absent without samples.
+    std::optional<double> nvenc_max_ms;  ///< Largest successful call duration; absent without samples.
+    std::uint64_t sent {};  ///< Complete frames whose send path succeeded, once per frame.
+    std::uint64_t send_failures {};  ///< Frames whose send path failed, once per frame.
+    double send_fps {};  ///< Successful complete-frame sends per elapsed second.
+    std::uint64_t repeated {};  ///< Successful sends without a new capture timestamp.
+  };
+
+  /**
+   * @brief Mutex-protected observations owned by exactly one transport session.
+   * @details Keep this instance across encoder recreation. A new run owns a new instance.
+   */
+  class stream_metrics_t {
+  public:
+    using clock = std::chrono::steady_clock;  ///< Monotonic window and duration clock.
+
+    /**
+     * @brief Start observation after video ping succeeds; subsequent calls preserve the window.
+     * @param now Start time, injectable for deterministic tests.
+     */
+    void start(clock::time_point now = clock::now());
+    /**
+     * @brief Count a successful capture callback after observation has started.
+     * @param desktop_updated Whether the capture backend reports new desktop content.
+     */
+    void record_capture(bool desktop_updated);
+    /**
+     * @brief Count an NVENC call; successful nonnegative durations contribute timing samples.
+     * @param duration Measured host call duration, including waits inside that call.
+     * @param success Whether the call produced an encoded frame.
+     */
+    void record_nvenc(clock::duration duration, bool success);
+    /**
+     * @brief Count a complete frame after all FEC blocks, never once per packet or block.
+     * @param success Whether the complete frame send path succeeded.
+     * @param repeated Whether the frame lacked a new capture timestamp.
+     */
+    void record_send(bool success, bool repeated);
+    /**
+     * @brief Drain a window after at least ten seconds, including an empty observed window.
+     * @param now Snapshot time, injectable for deterministic tests.
+     * @return Actual elapsed observations, or no window before start or before ten seconds.
+     */
+    std::optional<frame_window_t> take_window(clock::time_point now = clock::now());
+    /**
+     * @brief Emit Info summaries every ten seconds, with stop-aware waits and no locked logging.
+     * @param token Cancellation request from the session-owned reporter thread.
+     * @param run_id Public correlation identifier for this session.
+     */
+    void report(std::stop_token token, std::string_view run_id);
+
+  private:
+    std::mutex mutex_;  ///< Protects lifecycle, counters and accumulated durations.
+    std::condition_variable_any wake_;  ///< Wakes the reporter on start or stop request.
+    bool started_ {};  ///< False until the video ping has succeeded.
+    clock::time_point window_started_ {};  ///< Origin for the current observation window.
+    frame_window_t pending_;  ///< Counters not yet included in a completed snapshot.
+    double nvenc_total_ms_ {};  ///< Sum of successful measured NVENC call durations.
+  };
+}  // namespace denbar

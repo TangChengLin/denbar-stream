@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 // lib includes
 #include <boost/core/noncopyable.hpp>
@@ -546,6 +547,7 @@ namespace platf {
     std::int32_t row_pitch {};  ///< Bytes between consecutive image rows.
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+    bool desktop_updated {true};  ///< Desktop-present marker for the capture-thread callback; unclassified backends default to true.
 
     /**
      * @brief Destroy the image.
@@ -705,6 +707,7 @@ namespace platf {
     denbar::device_identity_t device_identity;  ///< Actual capture device identity, independent of configuration.
     std::string capture_backend;  ///< Instantiated capture implementation.
     std::string output_id;  ///< Output name queried from the capture output.
+    std::string_view reinit_reason {};  ///< Static reason for capture reinitialization; read and written only on the capture thread.
     bool adapter_name_ambiguous {};  ///< Multiple enumerated adapters share this device description.
     /**
      * @brief Callback for when a new image is ready.

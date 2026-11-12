@@ -624,6 +624,7 @@ namespace platf::dxgi {
   public:
     dup_t dup;  ///< Desktop Duplication capture session.
     bool has_frame {};  ///< Whether a frame is currently held by the duplication object.
+    std::string_view reinit_reason {};  ///< Static reason for the most recent duplication reinitialization result.
     std::chrono::steady_clock::time_point last_protected_content_warning_time {};  ///< Last protected content warning time.
 
     /**

@@ -28,6 +28,7 @@ extern "C" {
 #include "cbs.h"
 #include "config.h"
 #include "denbar/host.h"
+#include "denbar/stream_metrics.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -1557,6 +1558,19 @@ namespace video {
   }
 
   /**
+   * @brief Report a DDX capture reinitialization for an active stream.
+   * @param display Capture instance requesting reinitialization.
+   * @param reason Trigger reported by the capture path.
+   * @param run_id Stream generation that owns the capture.
+   */
+  void log_ddx_reinit(const platf::display_t &display, std::string_view reason, std::string_view run_id) {
+    if (display.capture_backend == "ddx" && !run_id.empty()) {
+      BOOST_LOG(info) << "Denbar DDX reinit runId="sv << run_id << " outputId="sv << display.output_id
+                      << " reason="sv << (reason.empty() ? "unspecified"sv : reason);
+    }
+  }
+
+  /**
    * @brief Run the shared display capture thread for asynchronous encoding.
    * @details Capture callbacks share this thread's session queues and reusable image pool.
    *
@@ -1718,6 +1732,9 @@ namespace video {
           }
 
           if (frame_captured) {
+            if (img && capture_ctx->config.stream_metrics) {
+              capture_ctx->config.stream_metrics->record_capture(img->desktop_updated);
+            }
             capture_ctx->images->raise(img);
           }
 
@@ -1741,8 +1758,12 @@ namespace video {
       };
 
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+      auto reinit_reason = disp->reinit_reason;
 
       if (artificial_reinit && status != platf::capture_e::capture_error) {
+        if (status != platf::capture_e::reinit) {
+          reinit_reason = "requested_display_switch"sv;
+        }
         status = platf::capture_e::reinit;
 
         artificial_reinit = false;
@@ -1751,6 +1772,9 @@ namespace video {
       switch (status) {
         case platf::capture_e::reinit:
           {
+            for (const auto &capture_ctx : capture_ctxs) {
+              log_ddx_reinit(*disp, reinit_reason, capture_ctx.config.run_id);
+            }
             reinit_event.raise(true);
 
             // Some classes of images contain references to the display --> display won't delete unless img is deleted
@@ -1913,10 +1937,15 @@ namespace video {
    * @param packets Output queue that receives the encoded packet.
    * @param channel_data Stream session that receives the encoded packet.
    * @param frame_timestamp Capture timestamp associated with the encoded frame.
+   * @param metrics Active run statistics; null for encoder probes.
    * @return 0 when packets are queued; nonzero when NVENC encoding fails.
    */
-  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, denbar::stream_metrics_t *metrics) {
+    const auto started = metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
     auto encoded_frame = session.encode_frame(frame_nr);
+    if (metrics) {
+      metrics->record_nvenc(std::chrono::steady_clock::now() - started, !encoded_frame.data.empty());
+    }
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "NvENC returned empty packet";
       return -1;
@@ -1943,13 +1972,14 @@ namespace video {
    * @param packets Packets queued or emitted by the stream.
    * @param channel_data Channel data.
    * @param frame_timestamp Frame timestamp.
+   * @param metrics Active run statistics; null for encoder probes.
    * @return 0 when the frame is encoded and queued; nonzero on encoder failure.
    */
-  int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, denbar::stream_metrics_t *metrics = nullptr) {
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
       return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
-      return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
+      return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, metrics);
     }
 
     return -1;
@@ -2564,7 +2594,7 @@ namespace video {
         break;
       }
 
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, config.stream_metrics.get())) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
       }
@@ -2843,6 +2873,9 @@ namespace video {
             ctx->idr_events->pop();
           }
 
+          if (frame_captured && ctx->config.stream_metrics) {
+            ctx->config.stream_metrics->record_capture(captured_image->desktop_updated);
+          }
           if (frame_captured && pos->session->convert(*captured_image)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             ctx->shutdown_event->raise(true);
@@ -2855,7 +2888,7 @@ namespace video {
             frame_timestamp = captured_image->frame_timestamp;
           }
 
-          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp)) {
+          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp, ctx->config.stream_metrics.get())) {
             BOOST_LOG(error) << "Could not encode video packet"sv;
             ctx->shutdown_event->raise(true);
 
@@ -2882,6 +2915,12 @@ namespace video {
       };
 
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+      if (status == platf::capture_e::reinit || ec == platf::capture_e::reinit) {
+        const auto reason = status == platf::capture_e::reinit ? disp->reinit_reason : "requested_display_switch"sv;
+        for (const auto &ctx : synced_session_ctxs) {
+          log_ddx_reinit(*disp, reason, ctx->config.run_id);
+        }
+      }
       switch (status) {
         case platf::capture_e::reinit:
         case platf::capture_e::capture_error:

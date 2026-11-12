@@ -10,6 +10,7 @@
 #include <future>
 #include <optional>
 #include <queue>
+#include <system_error>
 #include <utility>
 
 // lib includes
@@ -25,6 +26,7 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "denbar/stream_metrics.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -1567,6 +1569,8 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto *session = packet->channel_data;
+      auto *metrics = session->config.monitor.stream_metrics.get();
+      const bool frame_is_dupe = !packet->frame_timestamp;
       auto lowseq = session->video.lowseq;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
@@ -1688,6 +1692,7 @@ namespace stream {
 
         size_t ratecontrol_frame_packets_sent = 0;
         size_t ratecontrol_group_packets_sent = 0;
+        bool frame_sent = true;
 
         auto blockIndex = 0;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
@@ -1735,10 +1740,8 @@ namespace stream {
 
           // RTP video timestamps use a 90 KHz clock and the frame_timestamp from when the frame was captured
           // When a timestamp isn't available (duplicate frames), the timestamp from rate control is used instead.
-          bool frame_is_dupe = false;
           if (!packet->frame_timestamp) {
             packet->frame_timestamp = ratecontrol_next_frame_start;
-            frame_is_dupe = true;
           }
           using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
           uint32_t timestamp = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
@@ -1818,7 +1821,9 @@ namespace stream {
                     session->localAddress,
                   };
 
-                  platf::send(send_info);
+                  if (!platf::send(send_info)) {
+                    frame_sent = false;
+                  }
                 }
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
@@ -1847,7 +1852,13 @@ namespace stream {
         });
 
         session->video.lowseq = lowseq;
+        if (metrics) {
+          metrics->record_send(frame_sent, frame_is_dupe);
+        }
       } catch (const std::exception &e) {
+        if (metrics) {
+          metrics->record_send(false, frame_is_dupe);
+        }
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
         std::this_thread::sleep_for(100ms);
       }
@@ -2180,6 +2191,21 @@ namespace stream {
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
+    std::jthread metrics_reporter;
+    if (auto metrics = session->config.monitor.stream_metrics) {
+      metrics->start();
+      try {
+        metrics_reporter = std::jthread([metrics, run_id = session->config.monitor.run_id](std::stop_token token) {
+          try {
+            metrics->report(token, run_id);
+          } catch (const std::exception &error) {
+            BOOST_LOG(warning) << "Denbar stream metrics runId="sv << run_id << " reporter stopped: "sv << error.what();
+          }
+        });
+      } catch (const std::system_error &error) {
+        BOOST_LOG(warning) << "Denbar stream metrics runId="sv << session->config.monitor.run_id << " could not start reporter: "sv << error.what();
+      }
+    }
     video::capture(session->mail, session->config.monitor, session);
   }
 
@@ -2420,6 +2446,9 @@ namespace stream {
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;
+      if (!session->config.monitor.run_id.empty()) {
+        session->config.monitor.stream_metrics = std::make_shared<denbar::stream_metrics_t>();
+      }
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);

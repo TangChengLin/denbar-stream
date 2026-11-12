@@ -1,0 +1,171 @@
+/**
+ * @file tests/unit/test_denbar_stream_metrics.cpp
+ * @brief Deterministic per-session stream counters and elapsed-window regressions.
+ */
+
+// test includes
+#include "../tests_common.h"
+
+// standard includes
+#include <chrono>
+#include <stop_token>
+
+// local includes
+#include <src/denbar/stream_metrics.h>
+
+using namespace std::chrono_literals;
+
+TEST(DenbarStreamMetrics, StartsOnlyAfterVideoPingAndReportsAtTenSeconds) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.record_capture(true);
+  metrics.record_nvenc(1ms, true);
+  metrics.record_send(true, false);
+  EXPECT_FALSE(metrics.take_window(origin + 20s));
+
+  metrics.start(origin);
+  for (int frame = 0; frame < 1200; ++frame) {
+    metrics.record_capture(true);
+    metrics.record_nvenc(1ms, true);
+    metrics.record_send(true, false);
+  }
+  EXPECT_FALSE(metrics.take_window(origin + 10s - 1ns));
+  const auto window = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(window);
+  EXPECT_EQ(window->elapsed, 10s);
+  EXPECT_EQ(window->captured, 1200u);
+  EXPECT_EQ(window->desktop_updated, 1200u);
+  EXPECT_EQ(window->pointer_only, 0u);
+  EXPECT_EQ(window->nvenc_samples, 1200u);
+  EXPECT_EQ(window->sent, 1200u);
+  EXPECT_DOUBLE_EQ(window->capture_fps, 120.0);
+  EXPECT_DOUBLE_EQ(window->send_fps, 120.0);
+  EXPECT_FALSE(metrics.take_window(origin + 10s));
+}
+
+TEST(DenbarStreamMetrics, UsesActualElapsedTimeAndStartsTheNextWindowAtItsSnapshot) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.start(origin);
+  for (int frame = 0; frame < 1200; ++frame) {
+    metrics.record_send(true, false);
+  }
+  const auto late = metrics.take_window(origin + 12s);
+  ASSERT_TRUE(late);
+  EXPECT_EQ(late->elapsed, 12s);
+  EXPECT_DOUBLE_EQ(late->send_fps, 100.0);
+
+  metrics.record_send(true, false);
+  EXPECT_FALSE(metrics.take_window(origin + 22s - 1ns));
+  const auto next = metrics.take_window(origin + 22s);
+  ASSERT_TRUE(next);
+  EXPECT_EQ(next->sent, 1u);
+  EXPECT_DOUBLE_EQ(next->send_fps, 0.1);
+}
+
+TEST(DenbarStreamMetrics, SeparatesDesktopPointerRepeatedAndFailedWork) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.start(origin);
+  metrics.record_capture(true);
+  metrics.record_capture(false);
+  metrics.record_capture(false);
+  metrics.record_nvenc(1ms, true);
+  metrics.record_nvenc(2ms, true);
+  metrics.record_nvenc(3ms, true);
+  metrics.record_nvenc(100ms, false);
+  metrics.record_send(true, false);
+  metrics.record_send(true, true);
+  metrics.record_send(false, false);
+  metrics.record_send(false, true);
+
+  const auto window = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(window);
+  EXPECT_EQ(window->captured, 3u);
+  EXPECT_EQ(window->desktop_updated, 1u);
+  EXPECT_EQ(window->pointer_only, 2u);
+  EXPECT_DOUBLE_EQ(window->capture_fps, 0.1);
+  EXPECT_EQ(window->nvenc_samples, 3u);
+  EXPECT_EQ(window->nvenc_failures, 1u);
+  ASSERT_TRUE(window->nvenc_average_ms);
+  ASSERT_TRUE(window->nvenc_max_ms);
+  EXPECT_DOUBLE_EQ(*window->nvenc_average_ms, 2.0);
+  EXPECT_DOUBLE_EQ(*window->nvenc_max_ms, 3.0);
+  EXPECT_EQ(window->sent, 2u);
+  EXPECT_EQ(window->send_failures, 2u);
+  EXPECT_EQ(window->repeated, 1u);
+  EXPECT_DOUBLE_EQ(window->send_fps, 0.2);
+}
+
+TEST(DenbarStreamMetrics, EmptyWindowsRemainObservableWithUnknownTiming) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.start(origin);
+  const auto empty = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(empty);
+  EXPECT_EQ(empty->captured, 0u);
+  EXPECT_EQ(empty->nvenc_samples, 0u);
+  EXPECT_EQ(empty->sent, 0u);
+  EXPECT_DOUBLE_EQ(empty->capture_fps, 0.0);
+  EXPECT_DOUBLE_EQ(empty->send_fps, 0.0);
+  EXPECT_FALSE(empty->nvenc_average_ms);
+  EXPECT_FALSE(empty->nvenc_max_ms);
+
+  metrics.record_nvenc(0ns, true);
+  const auto zero_duration = metrics.take_window(origin + 20s);
+  ASSERT_TRUE(zero_duration);
+  EXPECT_EQ(zero_duration->nvenc_samples, 1u);
+  ASSERT_TRUE(zero_duration->nvenc_average_ms);
+  EXPECT_DOUBLE_EQ(*zero_duration->nvenc_average_ms, 0.0);
+}
+
+TEST(DenbarStreamMetrics, RepeatedStartPreservesTheRunWhileNewInstancesStayIsolated) {
+  denbar::stream_metrics_t first;
+  denbar::stream_metrics_t second;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  first.start(origin);
+  first.record_capture(true);
+  first.record_nvenc(3ms, true);
+  first.record_send(true, true);
+  first.start(origin + 5s);
+  second.start(origin + 5s);
+  second.record_send(true, false);
+  EXPECT_FALSE(second.take_window(origin + 10s));
+
+  const auto first_window = first.take_window(origin + 10s);
+  ASSERT_TRUE(first_window);
+  EXPECT_EQ(first_window->captured, 1u);
+  EXPECT_EQ(first_window->repeated, 1u);
+  const auto second_window = second.take_window(origin + 15s);
+  ASSERT_TRUE(second_window);
+  EXPECT_EQ(second_window->captured, 0u);
+  EXPECT_EQ(second_window->nvenc_samples, 0u);
+  EXPECT_EQ(second_window->sent, 1u);
+  EXPECT_EQ(second_window->repeated, 0u);
+  EXPECT_FALSE(second_window->nvenc_average_ms);
+}
+
+TEST(DenbarStreamMetrics, RejectsClockRollbackWithoutLosingSamples) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.start(origin);
+  metrics.record_send(true, false);
+  EXPECT_FALSE(metrics.take_window(origin - 1s));
+  const auto window = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(window);
+  EXPECT_EQ(window->sent, 1u);
+}
+
+TEST(DenbarStreamMetrics, AlreadyStoppedReporterDoesNotWaitOrConsumeAWindow) {
+  denbar::stream_metrics_t metrics;
+  std::stop_source stop;
+  stop.request_stop();
+  metrics.report(stop.get_token(), "00000000000000000000000000000001");
+  const auto origin = denbar::stream_metrics_t::clock::now() - 20s;
+  metrics.start(origin);
+  metrics.record_send(true, false);
+  metrics.report(stop.get_token(), "00000000000000000000000000000001");
+  const auto window = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(window);
+  EXPECT_EQ(window->sent, 1u);
+}

@@ -214,6 +214,9 @@ namespace platf::dxgi {
     resource_t res {res_p};
 
     if (capture_status != capture_e::ok) {
+      if (capture_status == capture_e::reinit) {
+        reinit_reason = dup.reinit_reason;
+      }
       return capture_status;
     }
 
@@ -291,6 +294,7 @@ namespace platf::dxgi {
         // mismatched image pool and desktop texture sizes. If this happens, just reinit again.
         if (desc.Width != width || desc.Height != height) {
           BOOST_LOG(info) << "Capture size changed ["sv << width << 'x' << height << " -> "sv << desc.Width << 'x' << desc.Height << ']';
+          reinit_reason = "ddx_capture_size_changed"sv;
           return capture_e::reinit;
         }
 
@@ -298,6 +302,7 @@ namespace platf::dxgi {
         // reinitialize capture to try format detection again and create new images.
         if (capture_format != desc.Format) {
           BOOST_LOG(info) << "Capture format changed ["sv << dxgi_format_to_string(capture_format) << " -> "sv << dxgi_format_to_string(desc.Format) << ']';
+          reinit_reason = "ddx_capture_format_changed"sv;
           return capture_e::reinit;
         }
 
@@ -347,13 +352,19 @@ namespace platf::dxgi {
 
     if (img) {
       img->frame_timestamp = frame_timestamp;
+      // Reset pooled metadata even when the snapshot contains only a mouse update.
+      img->desktop_updated = frame_info.LastPresentTime.QuadPart != 0;
     }
 
     return capture_e::ok;
   }
 
   capture_e display_ddup_ram_t::release_snapshot() {
-    return dup.release_frame();
+    auto capture_status = dup.release_frame();
+    if (capture_status == capture_e::reinit) {
+      reinit_reason = dup.reinit_reason;
+    }
+    return capture_status;
   }
 
   std::shared_ptr<platf::img_t> display_ram_t::alloc_img() {

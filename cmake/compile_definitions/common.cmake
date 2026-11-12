@@ -173,6 +173,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/denbar/host.cpp"
         "${CMAKE_SOURCE_DIR}/src/denbar/session_policy.h"
         "${CMAKE_SOURCE_DIR}/src/denbar/session_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/src/denbar/stream_metrics.h"
+        "${CMAKE_SOURCE_DIR}/src/denbar/stream_metrics.cpp"
         "${CMAKE_SOURCE_DIR}/src/display_device.h"
         "${CMAKE_SOURCE_DIR}/src/display_device.cpp"
         "${CMAKE_SOURCE_DIR}/src/entry_handler.cpp"

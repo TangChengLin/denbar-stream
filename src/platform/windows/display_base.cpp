@@ -170,8 +170,13 @@ namespace platf::dxgi {
       case DXGI_ERROR_WAIT_TIMEOUT:
         return capture_e::timeout;
       case WAIT_ABANDONED:
+        reinit_reason = "ddx_acquire_wait_abandoned"sv;
+        return capture_e::reinit;
       case DXGI_ERROR_ACCESS_LOST:
+        reinit_reason = "ddx_acquire_access_lost"sv;
+        return capture_e::reinit;
       case DXGI_ERROR_ACCESS_DENIED:
+        reinit_reason = "ddx_acquire_access_denied"sv;
         return capture_e::reinit;
       default:
         BOOST_LOG(error) << "Couldn't acquire next frame [0x"sv << util::hex(status).to_string_view();
@@ -210,6 +215,7 @@ namespace platf::dxgi {
         return ok;
 
       case DXGI_ERROR_ACCESS_LOST:
+        reinit_reason = "ddx_release_access_lost"sv;
         return reinit;
 
       default:
@@ -223,6 +229,7 @@ namespace platf::dxgi {
   }
 
   capture_e display_base_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
+    reinit_reason = {};
     auto adjust_client_frame_rate = [&]() -> DXGI_RATIONAL {
       // Use exactly the requested rate if the client sent an X100 value
       if (client_frame_rate_strict.Numerator > 0) {
@@ -267,6 +274,7 @@ namespace platf::dxgi {
       // display or GPU changes. We should reinit to examine the updated state of
       // the display subsystem. It is recommended to call this once per frame.
       if (!factory->IsCurrent()) {
+        reinit_reason = "dxgi_factory_stale"sv;
         return platf::capture_e::reinit;
       }
 

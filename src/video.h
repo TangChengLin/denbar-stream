@@ -6,6 +6,7 @@
 
 // standard includes
 #include <chrono>
+#include <memory>
 #include <string_view>
 
 // local includes
@@ -20,6 +21,10 @@ extern "C" {
 }
 
 struct AVPacket;
+
+namespace denbar {
+  class stream_metrics_t;
+}
 
 namespace stream {
   struct session_t;
@@ -44,6 +49,7 @@ namespace video {
     int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
     std::string run_id;  ///< Immutable Denbar generation for asynchronous encoder observations.
+    std::shared_ptr<denbar::stream_metrics_t> stream_metrics;  ///< Shared counters for this run's video workers.
   };
 
   namespace amf {

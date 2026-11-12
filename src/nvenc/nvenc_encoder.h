@@ -21,6 +21,7 @@ namespace video {
 }  // namespace video
 
 namespace nvenc {
+  struct frame_timings_t;
 
   /**
    * @brief SDK-neutral standalone NVENC encoder interface.
@@ -58,9 +59,10 @@ namespace nvenc {
      *
      * @param frame_index Frame index that uniquely identifies the frame.
      * @param force_idr Whether to encode the frame as a forced IDR.
+     * @param timings Optional output for host-side timing of individual encode stages.
      * @return Encoded frame.
      */
-    virtual nvenc_encoded_frame encode_frame(std::uint64_t frame_index, bool force_idr) = 0;
+    virtual nvenc_encoded_frame encode_frame(std::uint64_t frame_index, bool force_idr, frame_timings_t *timings = nullptr) = 0;
 
     /**
      * @brief Invalidate reference frames in the requested range.

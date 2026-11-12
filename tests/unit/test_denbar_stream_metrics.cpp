@@ -16,6 +16,27 @@
 
 using namespace std::chrono_literals;
 
+namespace {
+  /**
+   * @brief Verify that absent stage samples remain unknown instead of inheriting another window.
+   * @param window Completed frame observation window.
+   */
+  void expect_no_nvenc_stages(const denbar::frame_window_t &window) {
+    EXPECT_EQ(window.nvenc_map_samples, 0u);
+    EXPECT_FALSE(window.nvenc_map_average_ms);
+    EXPECT_FALSE(window.nvenc_map_max_ms);
+    EXPECT_EQ(window.nvenc_submit_samples, 0u);
+    EXPECT_FALSE(window.nvenc_submit_average_ms);
+    EXPECT_FALSE(window.nvenc_submit_max_ms);
+    EXPECT_EQ(window.nvenc_wait_samples, 0u);
+    EXPECT_FALSE(window.nvenc_wait_average_ms);
+    EXPECT_FALSE(window.nvenc_wait_max_ms);
+    EXPECT_EQ(window.nvenc_bitstream_samples, 0u);
+    EXPECT_FALSE(window.nvenc_bitstream_average_ms);
+    EXPECT_FALSE(window.nvenc_bitstream_max_ms);
+  }
+}  // namespace
+
 TEST(DenbarStreamMetrics, StartsOnlyAfterVideoPingAndReportsAtTenSeconds) {
   denbar::stream_metrics_t metrics;
   const denbar::stream_metrics_t::clock::time_point origin {};
@@ -280,4 +301,109 @@ TEST(DenbarStreamMetrics, DdxIgnoresUnstartedEventsAndResetsWithoutCrossingSessi
   EXPECT_EQ(reset->ddx_accumulated_max, 0u);
   EXPECT_EQ(reset->ddx_accumulated_extra_frames, 0u);
   EXPECT_EQ(reset->ddx_pacing_misses, 0u);
+}
+
+TEST(DenbarStreamMetrics, NvencStagesUseIndependentSampleDenominators) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.start(origin);
+  metrics.record_nvenc(20ms, true, {1ms, 2ms, 3ms, 4ms});
+  metrics.record_nvenc(40ms, true, {3ms, 6ms, std::nullopt, 8ms});
+  metrics.record_nvenc(60ms, true, {5ms, std::nullopt, std::nullopt, std::nullopt});
+  metrics.record_nvenc(10ms, true);
+  const auto window = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(window);
+  EXPECT_EQ(window->nvenc_samples, 4u);
+  EXPECT_EQ(window->nvenc_failures, 0u);
+  EXPECT_EQ(window->nvenc_average_ms, 32.5);
+  EXPECT_EQ(window->nvenc_max_ms, 60.0);
+  EXPECT_EQ(window->nvenc_map_samples, 3u);
+  EXPECT_EQ(window->nvenc_map_average_ms, 3.0);
+  EXPECT_EQ(window->nvenc_map_max_ms, 5.0);
+  EXPECT_EQ(window->nvenc_submit_samples, 2u);
+  EXPECT_EQ(window->nvenc_submit_average_ms, 4.0);
+  EXPECT_EQ(window->nvenc_submit_max_ms, 6.0);
+  EXPECT_EQ(window->nvenc_wait_samples, 1u);
+  EXPECT_EQ(window->nvenc_wait_average_ms, 3.0);
+  EXPECT_EQ(window->nvenc_wait_max_ms, 3.0);
+  EXPECT_EQ(window->nvenc_bitstream_samples, 2u);
+  EXPECT_EQ(window->nvenc_bitstream_average_ms, 6.0);
+  EXPECT_EQ(window->nvenc_bitstream_max_ms, 8.0);
+}
+
+TEST(DenbarStreamMetrics, NvencStagesIgnoreFailedMissingAndNegativeSamplesButKeepZero) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.record_nvenc(10ms, true, {1ms, 2ms, 3ms, 4ms});
+  metrics.start(origin);
+  metrics.record_nvenc(100ms, false, {10ms, 20ms, 30ms, 40ms});
+  metrics.record_nvenc(-1ns, true, {10ms, 20ms, 30ms, 40ms});
+  metrics.record_nvenc(10ms, true);
+  metrics.record_nvenc(20ms, true, {-1ns, -2ns, -3ns, -4ns});
+  const auto invalid = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(invalid);
+  EXPECT_EQ(invalid->nvenc_samples, 2u);
+  EXPECT_EQ(invalid->nvenc_failures, 1u);
+  EXPECT_EQ(invalid->nvenc_average_ms, 15.0);
+  expect_no_nvenc_stages(*invalid);
+
+  metrics.record_nvenc(0ns, true, {0ns, -1ns, std::nullopt, 0ns});
+  metrics.record_nvenc(0ns, true, {std::nullopt, 0ns, -1ns, std::nullopt});
+  const auto synchronous = metrics.take_window(origin + 20s);
+  ASSERT_TRUE(synchronous);
+  EXPECT_EQ(synchronous->nvenc_samples, 2u);
+  EXPECT_EQ(synchronous->nvenc_average_ms, 0.0);
+  EXPECT_EQ(synchronous->nvenc_map_samples, 1u);
+  EXPECT_EQ(synchronous->nvenc_map_average_ms, 0.0);
+  EXPECT_EQ(synchronous->nvenc_map_max_ms, 0.0);
+  EXPECT_EQ(synchronous->nvenc_submit_samples, 1u);
+  EXPECT_EQ(synchronous->nvenc_submit_average_ms, 0.0);
+  EXPECT_EQ(synchronous->nvenc_submit_max_ms, 0.0);
+  EXPECT_EQ(synchronous->nvenc_wait_samples, 0u);
+  EXPECT_FALSE(synchronous->nvenc_wait_average_ms);
+  EXPECT_FALSE(synchronous->nvenc_wait_max_ms);
+  EXPECT_EQ(synchronous->nvenc_bitstream_samples, 1u);
+  EXPECT_EQ(synchronous->nvenc_bitstream_average_ms, 0.0);
+  EXPECT_EQ(synchronous->nvenc_bitstream_max_ms, 0.0);
+}
+
+TEST(DenbarStreamMetrics, NvencStagesResetAcrossWindowsAndStayIsolatedAcrossSessions) {
+  denbar::stream_metrics_t first;
+  denbar::stream_metrics_t second;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  first.start(origin);
+  second.start(origin);
+  first.record_nvenc(20ms, true, {1ms, 2ms, 3ms, 4ms});
+  const auto observed = first.take_window(origin + 10s);
+  const auto other_session = second.take_window(origin + 10s);
+  ASSERT_TRUE(observed);
+  ASSERT_TRUE(other_session);
+  EXPECT_EQ(observed->nvenc_map_samples, 1u);
+  EXPECT_EQ(observed->nvenc_submit_samples, 1u);
+  EXPECT_EQ(observed->nvenc_wait_samples, 1u);
+  EXPECT_EQ(observed->nvenc_bitstream_samples, 1u);
+  expect_no_nvenc_stages(*other_session);
+
+  first.record_nvenc(10ms, true);
+  const auto missing = first.take_window(origin + 20s);
+  ASSERT_TRUE(missing);
+  EXPECT_EQ(missing->nvenc_samples, 1u);
+  expect_no_nvenc_stages(*missing);
+
+  first.record_nvenc(40ms, true, {5ms, 6ms, 7ms, 8ms});
+  first.start(origin + 25s);
+  const auto fresh = first.take_window(origin + 30s);
+  ASSERT_TRUE(fresh);
+  EXPECT_EQ(fresh->nvenc_map_samples, 1u);
+  EXPECT_EQ(fresh->nvenc_map_average_ms, 5.0);
+  EXPECT_EQ(fresh->nvenc_map_max_ms, 5.0);
+  EXPECT_EQ(fresh->nvenc_submit_samples, 1u);
+  EXPECT_EQ(fresh->nvenc_submit_average_ms, 6.0);
+  EXPECT_EQ(fresh->nvenc_submit_max_ms, 6.0);
+  EXPECT_EQ(fresh->nvenc_wait_samples, 1u);
+  EXPECT_EQ(fresh->nvenc_wait_average_ms, 7.0);
+  EXPECT_EQ(fresh->nvenc_wait_max_ms, 7.0);
+  EXPECT_EQ(fresh->nvenc_bitstream_samples, 1u);
+  EXPECT_EQ(fresh->nvenc_bitstream_average_ms, 8.0);
+  EXPECT_EQ(fresh->nvenc_bitstream_max_ms, 8.0);
 }

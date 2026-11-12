@@ -79,9 +79,10 @@ namespace NVENC_NAMESPACE {
      *        Afterwards serves as parameter for `invalidate_ref_frames()`.
      *        No restrictions on the first frame index, but later frame indexes must be subsequent.
      * @param force_idr Whether to encode frame as forced IDR.
+     * @param timings Optional output for the stages measured during this call.
      * @return Encoded frame.
      */
-    ::nvenc::nvenc_encoded_frame encode_frame(uint64_t frame_index, bool force_idr) override;
+    ::nvenc::nvenc_encoded_frame encode_frame(uint64_t frame_index, bool force_idr, ::nvenc::frame_timings_t *timings) override;
 
     /**
      * @brief Perform reference frame invalidation (RFI) procedure.

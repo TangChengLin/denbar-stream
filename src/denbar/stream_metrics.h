@@ -13,6 +13,9 @@
 #include <stop_token>
 #include <string_view>
 
+// local includes
+#include "src/nvenc/nvenc_frame_timings.h"
+
 namespace denbar {
   /**
    * @brief Counters from one actual elapsed window, never physical presentation evidence.
@@ -37,6 +40,18 @@ namespace denbar {
     std::uint32_t ddx_accumulated_max {};  ///< Largest successful AccumulatedFrames value, or zero.
     std::uint64_t ddx_accumulated_extra_frames {};  ///< Sum of max(AccumulatedFrames - 1, 0), not measured transport loss.
     std::uint64_t ddx_pacing_misses {};  ///< Missed DDX capture pacing deadlines.
+    std::uint64_t nvenc_map_samples {};  ///< Successful calls with nonnegative map-input timing.
+    std::optional<double> nvenc_map_average_ms;  ///< Mean mapping duration over its own samples.
+    std::optional<double> nvenc_map_max_ms;  ///< Largest mapping duration; absent without samples.
+    std::uint64_t nvenc_submit_samples {};  ///< Successful calls with nonnegative submission timing.
+    std::optional<double> nvenc_submit_average_ms;  ///< Mean submission duration over its own samples.
+    std::optional<double> nvenc_submit_max_ms;  ///< Largest submission duration; absent without samples.
+    std::uint64_t nvenc_wait_samples {};  ///< Successful calls with nonnegative async-wait timing.
+    std::optional<double> nvenc_wait_average_ms;  ///< Mean async-wait duration over its own samples.
+    std::optional<double> nvenc_wait_max_ms;  ///< Largest async-wait duration; absent without samples.
+    std::uint64_t nvenc_bitstream_samples {};  ///< Successful calls with nonnegative bitstream timing.
+    std::optional<double> nvenc_bitstream_average_ms;  ///< Mean bitstream duration over its own samples.
+    std::optional<double> nvenc_bitstream_max_ms;  ///< Largest bitstream duration; absent without samples.
   };
 
   /**
@@ -75,8 +90,9 @@ namespace denbar {
      * @brief Count an NVENC call; successful nonnegative durations contribute timing samples.
      * @param duration Measured host call duration, including waits inside that call.
      * @param success Whether the call produced an encoded frame.
+     * @param timings Independently optional stage durations for the same call.
      */
-    void record_nvenc(clock::duration duration, bool success);
+    void record_nvenc(clock::duration duration, bool success, const nvenc::frame_timings_t &timings = {});
     /**
      * @brief Count a complete frame after all FEC blocks, never once per packet or block.
      * @param success Whether the complete frame send path succeeded.
@@ -103,5 +119,9 @@ namespace denbar {
     clock::time_point window_started_ {};  ///< Origin for the current observation window.
     frame_window_t pending_;  ///< Counters not yet included in a completed snapshot.
     double nvenc_total_ms_ {};  ///< Sum of successful measured NVENC call durations.
+    double nvenc_map_total_ms_ {};  ///< Sum of valid map-input durations from successful calls.
+    double nvenc_submit_total_ms_ {};  ///< Sum of valid submission durations from successful calls.
+    double nvenc_wait_total_ms_ {};  ///< Sum of valid async-wait durations from successful calls.
+    double nvenc_bitstream_total_ms_ {};  ///< Sum of valid bitstream durations from successful calls.
   };
 }  // namespace denbar

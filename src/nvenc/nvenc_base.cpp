@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -16,6 +17,7 @@
 #include <vector>
 
 // local includes
+#include "nvenc_frame_timings.h"
 #include "nvenc_utils.h"
 #include "src/config.h"
 #include "src/logging.h"
@@ -712,10 +714,25 @@ namespace NVENC_NAMESPACE {
     encoder_params = {};
   }
 
-  ::nvenc::nvenc_encoded_frame nvenc_base::encode_frame(uint64_t frame_index, bool force_idr) {
+  ::nvenc::nvenc_encoded_frame nvenc_base::encode_frame(uint64_t frame_index, bool force_idr, ::nvenc::frame_timings_t *timings) {
+    if (timings) {
+      *timings = {};
+    }
     if (!encoder) {
       return {};
     }
+
+    using clock = std::chrono::steady_clock;
+    using frame_timings_t = ::nvenc::frame_timings_t;
+    const auto measure = [timings](auto stage, const auto &operation) {
+      if (!timings) {
+        return operation();
+      }
+      const auto started = clock::now();
+      const auto result = operation();
+      timings->*stage = clock::now() - started;
+      return result;
+    };
 
     assert(registered_input_buffer);
     assert(output_bitstream);
@@ -728,7 +745,10 @@ namespace NVENC_NAMESPACE {
     NV_ENC_MAP_INPUT_RESOURCE mapped_input_buffer = {.version = NV_ENC_MAP_INPUT_RESOURCE_VER};
     mapped_input_buffer.registeredResource = registered_input_buffer;
 
-    if (nvenc_failed(nvenc->nvEncMapInputResource(encoder, &mapped_input_buffer))) {
+    const auto map_status = measure(&frame_timings_t::map_input, [&] {
+      return nvenc->nvEncMapInputResource(encoder, &mapped_input_buffer);
+    });
+    if (nvenc_failed(map_status)) {
       BOOST_LOG(error) << "NvEnc: NvEncMapInputResource() failed: " << last_nvenc_error_string;
       return {};
     }
@@ -749,7 +769,10 @@ namespace NVENC_NAMESPACE {
     pic_params.outputBitstream = output_bitstream;
     pic_params.completionEvent = async_event_handle;
 
-    if (nvenc_failed(nvenc->nvEncEncodePicture(encoder, &pic_params))) {
+    const auto submit_status = measure(&frame_timings_t::submit, [&] {
+      return nvenc->nvEncEncodePicture(encoder, &pic_params);
+    });
+    if (nvenc_failed(submit_status)) {
       BOOST_LOG(error) << "NvEnc: NvEncEncodePicture() failed: " << last_nvenc_error_string;
       return {};
     }
@@ -758,11 +781,14 @@ namespace NVENC_NAMESPACE {
     lock_bitstream.outputBitstream = output_bitstream;
     lock_bitstream.doNotWait = async_event_handle ? 1 : 0;
 
-    if (async_event_handle && !wait_for_async_event(100)) {
+    if (async_event_handle && !measure(&frame_timings_t::async_wait, [&] {
+          return wait_for_async_event(100);
+        })) {
       BOOST_LOG(error) << "NvEnc: frame " << frame_index << " encode wait timeout";
       return {};
     }
 
+    const auto bitstream_started = timings ? clock::now() : clock::time_point {};
     if (nvenc_failed(nvenc->nvEncLockBitstream(encoder, &lock_bitstream))) {
       BOOST_LOG(error) << "NvEnc: NvEncLockBitstream() failed: " << last_nvenc_error_string;
       return {};
@@ -775,6 +801,9 @@ namespace NVENC_NAMESPACE {
       lock_bitstream.pictureType == NV_ENC_PIC_TYPE_IDR,
       encoder_state.rfi_needs_confirmation,
     };
+    if (timings) {
+      timings->bitstream = clock::now() - bitstream_started;
+    }
 
     if (encoder_state.rfi_needs_confirmation) {
       // Invalidation request has been fulfilled, and video network packet will be marked as such

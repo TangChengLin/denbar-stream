@@ -34,6 +34,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
+#include "nvenc/nvenc_frame_timings.h"
 #include "platform/common.h"
 #include "sync.h"
 #include "video.h"
@@ -603,14 +604,15 @@ namespace video {
      * @brief Submit the next frame to NVENC and return the encoded payload.
      *
      * @param frame_index Monotonic frame index assigned by the video pipeline.
+     * @param timings Optional output for the NVENC stage timings of this frame.
      * @return Encoded NVENC frame payload and frame metadata.
      */
-    nvenc::nvenc_encoded_frame encode_frame(uint64_t frame_index) {
+    nvenc::nvenc_encoded_frame encode_frame(uint64_t frame_index, nvenc::frame_timings_t *timings) {
       if (!device || !device->nvenc) {
         return {};
       }
 
-      auto result = device->nvenc->encode_frame(frame_index, force_idr);
+      auto result = device->nvenc->encode_frame(frame_index, force_idr, timings);
       force_idr = false;
       return result;
     }
@@ -1941,10 +1943,11 @@ namespace video {
    * @return 0 when packets are queued; nonzero when NVENC encoding fails.
    */
   int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, denbar::stream_metrics_t *metrics) {
+    nvenc::frame_timings_t timings;
     const auto started = metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-    auto encoded_frame = session.encode_frame(frame_nr);
+    auto encoded_frame = session.encode_frame(frame_nr, metrics ? &timings : nullptr);
     if (metrics) {
-      metrics->record_nvenc(std::chrono::steady_clock::now() - started, !encoded_frame.data.empty());
+      metrics->record_nvenc(std::chrono::steady_clock::now() - started, !encoded_frame.data.empty(), timings);
     }
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "NvENC returned empty packet";

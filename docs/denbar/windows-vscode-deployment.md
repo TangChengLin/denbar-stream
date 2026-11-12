@@ -211,6 +211,9 @@ profile 使用 `fps`，诊断使用 `targetFps`。`actualEncoder: "nvenc"`、`ha
 视频通道建立后，Sunshine 以 `Info` 级别每约 10 秒输出一行 `Denbar stream metrics`。每行使用 `windowSeconds` 的实际时长计算帧率，停止时只保留已输出的完整窗口。
 
 - `captureFps` 是采集线程交付的桌面新帧率。DDX 的 `desktopUpdated` 和 `pointerOnly` 分别统计桌面更新帧和仅鼠标更新帧，`captured` 为两者合计。
+- `ddxPollTimeouts` 和 `ddxWaitTimeouts` 分别统计 `AcquireNextFrame` 的 0 ms 轮询和 200 ms 等待返回 `DXGI_ERROR_WAIT_TIMEOUT` 的次数。一次轮询超时表示该采样时刻还没有可取的更新。连续等待超时表示 Windows 在等待期间没有交付可取的更新。[Microsoft AcquireNextFrame 文档](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe)
+- `ddxAccumulatedFrames` 和 `ddxAccumulatedMax` 是每次成功取帧时 Windows 报告的 `AccumulatedFrames` 的窗口总和与峰值。`ddxAccumulatedExtraFrames` 累加每次大于 1 的部分，例如返回 3 时累加 2。仅鼠标更新的取帧报告 0。额外帧数升高表示多次桌面更新积累到一次取帧。[Microsoft DXGI_OUTDUPL_FRAME_INFO 文档](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_frame_info)
+- `ddxPacingMisses` 是采集线程发现原定取帧时刻已到、因而放弃当前节拍并重新等待取帧的次数。低 `captureFps` 时，等待超时增加且额外帧数与节拍错过次数低，表示窗口内可取的更新少。额外帧数或节拍错过次数升高时，可继续查采集调度和桌面更新积累。保持动态画面并比较同一 `runId` 的连续窗口。
 - `nvencAvgMs` 和 `nvencMaxMs` 是成功的 `encode_frame()` 调用的平均和最大耗时，包含提交与读取码流，排除调用前的图像转换和调用后的发送。`nvencSamples` 和 `nvencFailures` 分别记录成功和失败次数。零样本窗口的耗时为 `unknown`。
 - `sendFps` 按本机套接字成功提交全部视频分片的帧数 `sent` 计算。`sendFailures` 是提交失败的帧数。`repeated` 是 `sent` 中缺少新采集时间戳的补帧数，包含可能发出的起始占位帧。客户端的实际接收、解码和呈现帧率由客户端独立记录。
 - `Denbar DDX reinit` 在触发重建时记录 `runId`、`outputId` 和 `reason`。`reason` 可标识 DXGI 工厂状态变化、DDX 取帧或释放失败、采集尺寸或格式变化，以及切换显示输出。它表示触发重建的条件，显示器或驱动事件可结合前后日志判断。

@@ -60,6 +60,37 @@ namespace denbar {
     pending_.nvenc_max_ms = std::max(pending_.nvenc_max_ms.value_or(0.0), milliseconds);
   }
 
+  void stream_metrics_t::record_ddx_timeout(bool nonblocking) {
+    std::lock_guard lock(mutex_);
+    if (!started_) {
+      return;
+    }
+    if (nonblocking) {
+      ++pending_.ddx_poll_timeouts;
+    } else {
+      ++pending_.ddx_wait_timeouts;
+    }
+  }
+
+  void stream_metrics_t::record_ddx_acquired(std::uint32_t accumulated_frames) {
+    std::lock_guard lock(mutex_);
+    if (!started_) {
+      return;
+    }
+    pending_.ddx_accumulated_frames += accumulated_frames;
+    pending_.ddx_accumulated_max = std::max(pending_.ddx_accumulated_max, accumulated_frames);
+    if (accumulated_frames > 1) {
+      pending_.ddx_accumulated_extra_frames += accumulated_frames - 1;
+    }
+  }
+
+  void stream_metrics_t::record_ddx_pacing_miss() {
+    std::lock_guard lock(mutex_);
+    if (started_) {
+      ++pending_.ddx_pacing_misses;
+    }
+  }
+
   void stream_metrics_t::record_send(bool success, bool repeated) {
     std::lock_guard lock(mutex_);
     if (!started_) {
@@ -113,7 +144,7 @@ namespace denbar {
           return value ? std::format("{:.3f}", *value) : std::string {"unknown"};
         };
         BOOST_LOG(info) << std::format(
-          "Denbar stream metrics runId={} windowSeconds={:.6f} captured={} desktopUpdated={} pointerOnly={} captureFps={:.3f} nvencSamples={} nvencFailures={} nvencAvgMs={} nvencMaxMs={} sent={} sendFailures={} sendFps={:.3f} repeated={}",
+          "Denbar stream metrics runId={} windowSeconds={:.6f} captured={} desktopUpdated={} pointerOnly={} captureFps={:.3f} nvencSamples={} nvencFailures={} nvencAvgMs={} nvencMaxMs={} sent={} sendFailures={} sendFps={:.3f} repeated={} ddxPollTimeouts={} ddxWaitTimeouts={} ddxAccumulatedFrames={} ddxAccumulatedMax={} ddxAccumulatedExtraFrames={} ddxPacingMisses={}",
           owned_run_id,
           std::chrono::duration<double> {window->elapsed}.count(),
           window->captured,
@@ -127,7 +158,13 @@ namespace denbar {
           window->sent,
           window->send_failures,
           window->send_fps,
-          window->repeated
+          window->repeated,
+          window->ddx_poll_timeouts,
+          window->ddx_wait_timeouts,
+          window->ddx_accumulated_frames,
+          window->ddx_accumulated_max,
+          window->ddx_accumulated_extra_frames,
+          window->ddx_pacing_misses
         );
       }
       lock.lock();

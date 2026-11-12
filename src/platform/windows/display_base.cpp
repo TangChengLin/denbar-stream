@@ -46,6 +46,7 @@ using D3DKMT_GPU_PREFERENCE_QUERY_STATE = _D3DKMT_GPU_PREFERENCE_QUERY_STATE;  /
 #include "display.h"
 #include "misc.h"
 #include "src/config.h"
+#include "src/denbar/stream_metrics.h"
 #include "src/display_device.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -62,6 +63,7 @@ namespace platf::dxgi {
    * DDAPI-specific initialization goes here.
    */
   int duplication_t::init(display_base_t *display, const ::video::config_t &config) {
+    stream_metrics_ = config.stream_metrics;
     HRESULT status;
 
     // Capture format will be determined from the first call to AcquireNextFrame()
@@ -157,6 +159,9 @@ namespace platf::dxgi {
 
     switch (status) {
       case S_OK:
+        if (stream_metrics_) {
+          stream_metrics_->record_ddx_acquired(frame_info.AccumulatedFrames);
+        }
         // ProtectedContentMaskedOut seems to semi-randomly be TRUE or FALSE even when protected content
         // is on screen the whole time, so we can't just print when it changes. Instead we'll keep track
         // of the last time we printed the warning and print another if we haven't printed one recently.
@@ -168,6 +173,9 @@ namespace platf::dxgi {
         has_frame = true;
         return capture_e::ok;
       case DXGI_ERROR_WAIT_TIMEOUT:
+        if (stream_metrics_) {
+          stream_metrics_->record_ddx_timeout(timeout == 0ms);
+        }
         return capture_e::timeout;
       case WAIT_ABANDONED:
         reinit_reason = "ddx_acquire_wait_abandoned"sv;
@@ -230,6 +238,7 @@ namespace platf::dxgi {
 
   capture_e display_base_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
     reinit_reason = {};
+    auto *ddx_metrics = capture_backend == "ddx" ? stream_metrics_.get() : nullptr;
     auto adjust_client_frame_rate = [&]() -> DXGI_RATIONAL {
       // Use exactly the requested rate if the client sent an X100 value
       if (client_frame_rate_strict.Numerator > 0) {
@@ -292,6 +301,9 @@ namespace platf::dxgi {
 
         if (sleep_period <= 0ns) {
           // We missed next frame time, invalidating current frame pacing group
+          if (ddx_metrics) {
+            ddx_metrics->record_ddx_pacing_miss();
+          }
           frame_pacing_group_start = std::nullopt;
           frame_pacing_group_frames = 0;
           status = capture_e::timeout;
@@ -469,6 +481,7 @@ namespace platf::dxgi {
   }
 
   int display_base_t::init(const ::video::config_t &config, const std::string &display_name) {
+    stream_metrics_ = config.stream_metrics;
     std::once_flag windows_cpp_once_flag;
 
     std::call_once(windows_cpp_once_flag, []() {

@@ -516,6 +516,9 @@ namespace platf::dxgi {
      * @return Capture status after finalizing the captured image.
      */
     virtual int complete_img(img_t *img, bool dummy) = 0;
+
+  private:
+    std::shared_ptr<denbar::stream_metrics_t> stream_metrics_;  ///< Active run metrics for DDX pacing.
   };
 
   /**
@@ -628,7 +631,7 @@ namespace platf::dxgi {
     std::chrono::steady_clock::time_point last_protected_content_warning_time {};  ///< Last protected content warning time.
 
     /**
-     * @brief Initialize WGC capture for the selected display.
+     * @brief Initialize desktop duplication for the selected display.
      *
      * @param display Display object or identifier associated with the operation.
      * @param config Configuration values to apply.
@@ -659,6 +662,9 @@ namespace platf::dxgi {
     capture_e release_frame();
 
     ~duplication_t();
+
+  private:
+    std::shared_ptr<denbar::stream_metrics_t> stream_metrics_;  ///< Active run metrics for DDX acquisitions.
   };
 
   /**

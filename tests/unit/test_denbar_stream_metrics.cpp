@@ -8,6 +8,7 @@
 
 // standard includes
 #include <chrono>
+#include <limits>
 #include <stop_token>
 
 // local includes
@@ -168,4 +169,115 @@ TEST(DenbarStreamMetrics, AlreadyStoppedReporterDoesNotWaitOrConsumeAWindow) {
   const auto window = metrics.take_window(origin + 10s);
   ASSERT_TRUE(window);
   EXPECT_EQ(window->sent, 1u);
+}
+
+TEST(DenbarStreamMetrics, DdxAccumulatedFramesIncludeZeroAndKeepWideSums) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.start(origin);
+  for (const std::uint32_t frames : {0u, 1u, 4u, 2u}) {
+    metrics.record_ddx_acquired(frames);
+  }
+  const auto mixed = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(mixed);
+  EXPECT_EQ(mixed->ddx_accumulated_frames, 7u);
+  EXPECT_EQ(mixed->ddx_accumulated_max, 4u);
+  EXPECT_EQ(mixed->ddx_accumulated_extra_frames, 4u);
+  EXPECT_EQ(mixed->captured, 0u);
+
+  metrics.record_ddx_acquired(0);
+  const auto zero = metrics.take_window(origin + 20s);
+  ASSERT_TRUE(zero);
+  EXPECT_EQ(zero->ddx_accumulated_frames, 0u);
+  EXPECT_EQ(zero->ddx_accumulated_max, 0u);
+  EXPECT_EQ(zero->ddx_accumulated_extra_frames, 0u);
+
+  constexpr auto maximum = std::numeric_limits<std::uint32_t>::max();
+  metrics.record_ddx_acquired(maximum);
+  metrics.record_ddx_acquired(maximum);
+  const auto wide = metrics.take_window(origin + 30s);
+  ASSERT_TRUE(wide);
+  EXPECT_EQ(wide->ddx_accumulated_frames, std::uint64_t {maximum} * 2);
+  EXPECT_EQ(wide->ddx_accumulated_max, maximum);
+  EXPECT_EQ(wide->ddx_accumulated_extra_frames, (std::uint64_t {maximum} - 1) * 2);
+}
+
+TEST(DenbarStreamMetrics, DdxSeparatesPollWaitTimeoutsAndPacingMisses) {
+  denbar::stream_metrics_t metrics;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  metrics.start(origin);
+  metrics.record_ddx_timeout(true);
+  metrics.record_ddx_timeout(true);
+  metrics.record_ddx_timeout(false);
+  metrics.record_ddx_timeout(false);
+  metrics.record_ddx_timeout(false);
+  metrics.record_ddx_pacing_miss();
+  metrics.record_ddx_pacing_miss();
+  metrics.record_ddx_pacing_miss();
+  metrics.record_ddx_pacing_miss();
+  EXPECT_FALSE(metrics.take_window(origin + 10s - 1ns));
+  const auto window = metrics.take_window(origin + 10s);
+  ASSERT_TRUE(window);
+  EXPECT_EQ(window->ddx_poll_timeouts, 2u);
+  EXPECT_EQ(window->ddx_wait_timeouts, 3u);
+  EXPECT_EQ(window->ddx_pacing_misses, 4u);
+  EXPECT_EQ(window->ddx_accumulated_frames, 0u);
+  EXPECT_EQ(window->ddx_accumulated_max, 0u);
+  EXPECT_EQ(window->ddx_accumulated_extra_frames, 0u);
+  EXPECT_EQ(window->captured, 0u);
+  EXPECT_EQ(window->send_failures, 0u);
+}
+
+TEST(DenbarStreamMetrics, DdxIgnoresUnstartedEventsAndResetsWithoutCrossingSessions) {
+  denbar::stream_metrics_t first;
+  denbar::stream_metrics_t second;
+  const denbar::stream_metrics_t::clock::time_point origin {};
+  first.record_ddx_timeout(true);
+  first.record_ddx_timeout(false);
+  first.record_ddx_acquired(9);
+  first.record_ddx_pacing_miss();
+  first.start(origin);
+  const auto unstarted = first.take_window(origin + 10s);
+  ASSERT_TRUE(unstarted);
+  EXPECT_EQ(unstarted->ddx_poll_timeouts, 0u);
+  EXPECT_EQ(unstarted->ddx_wait_timeouts, 0u);
+  EXPECT_EQ(unstarted->ddx_accumulated_frames, 0u);
+  EXPECT_EQ(unstarted->ddx_accumulated_max, 0u);
+  EXPECT_EQ(unstarted->ddx_accumulated_extra_frames, 0u);
+  EXPECT_EQ(unstarted->ddx_pacing_misses, 0u);
+
+  first.record_ddx_timeout(true);
+  first.record_ddx_timeout(false);
+  first.record_ddx_acquired(5);
+  first.record_ddx_pacing_miss();
+  first.start(origin + 15s);
+  second.start(origin + 10s);
+  second.record_ddx_timeout(false);
+  second.record_ddx_timeout(false);
+  second.record_ddx_acquired(1);
+  const auto first_window = first.take_window(origin + 20s);
+  const auto second_window = second.take_window(origin + 20s);
+  ASSERT_TRUE(first_window);
+  ASSERT_TRUE(second_window);
+  EXPECT_EQ(first_window->ddx_poll_timeouts, 1u);
+  EXPECT_EQ(first_window->ddx_wait_timeouts, 1u);
+  EXPECT_EQ(first_window->ddx_accumulated_frames, 5u);
+  EXPECT_EQ(first_window->ddx_accumulated_max, 5u);
+  EXPECT_EQ(first_window->ddx_accumulated_extra_frames, 4u);
+  EXPECT_EQ(first_window->ddx_pacing_misses, 1u);
+  EXPECT_EQ(second_window->ddx_poll_timeouts, 0u);
+  EXPECT_EQ(second_window->ddx_wait_timeouts, 2u);
+  EXPECT_EQ(second_window->ddx_accumulated_frames, 1u);
+  EXPECT_EQ(second_window->ddx_accumulated_max, 1u);
+  EXPECT_EQ(second_window->ddx_accumulated_extra_frames, 0u);
+  EXPECT_EQ(second_window->ddx_pacing_misses, 0u);
+
+  const auto reset = first.take_window(origin + 30s);
+  ASSERT_TRUE(reset);
+  EXPECT_EQ(reset->ddx_poll_timeouts, 0u);
+  EXPECT_EQ(reset->ddx_wait_timeouts, 0u);
+  EXPECT_EQ(reset->ddx_accumulated_frames, 0u);
+  EXPECT_EQ(reset->ddx_accumulated_max, 0u);
+  EXPECT_EQ(reset->ddx_accumulated_extra_frames, 0u);
+  EXPECT_EQ(reset->ddx_pacing_misses, 0u);
 }

@@ -31,6 +31,12 @@ namespace denbar {
     std::uint64_t send_failures {};  ///< Frames whose send path failed, once per frame.
     double send_fps {};  ///< Successful complete-frame sends per elapsed second.
     std::uint64_t repeated {};  ///< Successful sends without a new capture timestamp.
+    std::uint64_t ddx_poll_timeouts {};  ///< AcquireNextFrame timeouts from nonblocking polls.
+    std::uint64_t ddx_wait_timeouts {};  ///< AcquireNextFrame timeouts from blocking waits.
+    std::uint64_t ddx_accumulated_frames {};  ///< Sum of successful AcquireNextFrame AccumulatedFrames values.
+    std::uint32_t ddx_accumulated_max {};  ///< Largest successful AccumulatedFrames value, or zero.
+    std::uint64_t ddx_accumulated_extra_frames {};  ///< Sum of max(AccumulatedFrames - 1, 0), not measured transport loss.
+    std::uint64_t ddx_pacing_misses {};  ///< Missed DDX capture pacing deadlines.
   };
 
   /**
@@ -51,6 +57,20 @@ namespace denbar {
      * @param desktop_updated Whether the capture backend reports new desktop content.
      */
     void record_capture(bool desktop_updated);
+    /**
+     * @brief Count a DDX timeout without treating it as a successful capture or send failure.
+     * @param nonblocking Whether AcquireNextFrame was called with a zero timeout.
+     */
+    void record_ddx_timeout(bool nonblocking);
+    /**
+     * @brief Accumulate backend values from a successful AcquireNextFrame call, including zero.
+     * @param accumulated_frames DXGI_OUTDUPL_FRAME_INFO::AccumulatedFrames observed by the caller.
+     */
+    void record_ddx_acquired(std::uint32_t accumulated_frames);
+    /**
+     * @brief Count a missed DDX pacing deadline after observation has started.
+     */
+    void record_ddx_pacing_miss();
     /**
      * @brief Count an NVENC call; successful nonnegative durations contribute timing samples.
      * @param duration Measured host call duration, including waits inside that call.

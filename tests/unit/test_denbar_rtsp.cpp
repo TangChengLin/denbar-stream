@@ -6,22 +6,50 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <array>
 #include <chrono>
+#include <filesystem>
 #include <string>
 #include <thread>
 
 // lib includes
 #include <boost/asio.hpp>
+#include <nlohmann/json.hpp>
 extern "C" {
 #include <moonlight-common-c/src/Rtsp.h>
 }
 
 // local includes
 #include "src/config.h"
+#include "src/denbar/host.h"
 #include "src/input.h"
 #include "src/rtsp.h"
 #include "src/stream.h"
 #include "src/video.h"
+
+namespace {
+  /**
+   * @brief Parse an experimental high-refresh policy through the production schema boundary.
+   * @param fps Exact allowed rate for the immutable launch profile.
+   * @return Parsed profile or its validation failure.
+   */
+  std::expected<denbar::profile_t, std::string> high_refresh_profile(int fps) {
+    const auto mode = nlohmann::json {{"codec", "hevc"}, {"width", 2560}, {"height", 1440}, {"fps", fps}, {"maxBitrateKbps", 100000}, {"qualification", "Experimental"}, {"qualificationId", ""}};
+    const auto profile = nlohmann::json {{"schemaVersion", 1}, {"id", "high-refresh"}, {"revision", "r1"}, {"capture", "ddx"}, {"encoder", "nvenc"}, {"adapterName", ""}, {"outputId", ""}, {"requireHardware", true}, {"allowExperimental", true}, {"allowedModes", {mode}}};
+    return denbar::parse_profile(profile.dump());
+  }
+
+  /**
+   * @brief Replace mandatory attributes without duplicating the SDP fields under test.
+   * @param body Existing real ANNOUNCE body.
+   * @param fps Requested integer frame rate.
+   */
+  void high_refresh_request(std::string &body, int fps) {
+    body.replace(body.find("clientViewportWd:1920"), sizeof("clientViewportWd:1920") - 1, "clientViewportWd:2560");
+    body.replace(body.find("clientViewportHt:1080"), sizeof("clientViewportHt:1080") - 1, "clientViewportHt:1440");
+    body.replace(body.find("maxFPS:60"), sizeof("maxFPS:60") - 1, "maxFPS:" + std::to_string(fps));
+  }
+}  // namespace
 
 namespace rtsp_stream {
   class rtsp_server_t;
@@ -135,6 +163,64 @@ TEST_F(DenbarRtsp, Enabled4K300FpsModeReachesEncryptionCheck) {
                 body.replace(position, std::string("maxFPS:60").size(), "maxFPS:300");
               }).starts_with("RTSP/1.0 403"));
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
+}
+
+TEST_F(DenbarRtsp, Parsed1440p560AnnounceRecordsNegotiationBeforeAllocation) {
+  const auto profile = high_refresh_profile(560);
+  ASSERT_TRUE(profile) << profile.error();
+  session.profile = std::make_shared<denbar::profile_t>(*profile);
+  const auto host = std::make_shared<denbar::host_runtime>(std::filesystem::path {}, gate, []() {
+  });
+  const auto previous_host = denbar::get_host_runtime();
+  auto restore = util::fail_guard([&] {
+    denbar::set_host_runtime(previous_host);
+  });
+  denbar::set_host_runtime(host);
+  session.run_id = host->begin_run();
+  EXPECT_TRUE(announce("80000", "100000", "a=x-nv-video[0].clientRefreshRateX100:56000\r\n", false, [](auto &body) {
+                high_refresh_request(body, 560);
+              }).starts_with("RTSP/1.0 403"));
+  EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
+  const auto diagnostics = nlohmann::json::parse(host->diagnostics_json());
+  EXPECT_EQ(diagnostics["runId"], session.run_id);
+  EXPECT_EQ(diagnostics["stage"], "negotiated");
+  EXPECT_EQ(diagnostics["requestedMedia"], (nlohmann::json {{"codec", "hevc"}, {"width", 2560}, {"height", 1440}, {"targetFps", 560}, {"bitrateKbps", 100000}}));
+  EXPECT_TRUE(diagnostics["encoderConfiguration"].is_null());
+  EXPECT_TRUE(diagnostics["stageTiming"]["negotiatedUs"].is_number_integer());
+  EXPECT_TRUE(diagnostics["stageTiming"]["encoderCreatedUs"].is_null());
+}
+
+TEST_F(DenbarRtsp, RejectsHighRefreshRequestsAboveTheParsedProfileBeforeNegotiation) {
+  const auto host = std::make_shared<denbar::host_runtime>(std::filesystem::path {}, gate, []() {
+  });
+  const auto previous_host = denbar::get_host_runtime();
+  auto restore = util::fail_guard([&] {
+    denbar::set_host_runtime(previous_host);
+  });
+  denbar::set_host_runtime(host);
+  for (const auto &rates : {std::array {300, 560, 56000}, std::array {560, 561, 56100}, std::array {560, 560, 56001}}) {
+    SCOPED_TRACE(testing::Message() << "profile=" << rates[0] << " requested=" << rates[1] << " refreshX100=" << rates[2]);
+    const auto profile = high_refresh_profile(rates[0]);
+    ASSERT_TRUE(profile) << profile.error();
+    session.profile = std::make_shared<denbar::profile_t>(*profile);
+    session.admission->release();
+    const auto token = gate.reserve("high-refresh-retry");
+    ASSERT_TRUE(token);
+    session.admission = std::make_shared<denbar::admission_lease>(gate, *token);
+    session.id = static_cast<uint32_t>(session.admission->token());
+    session.run_id = host->begin_run();
+    const auto refresh = "a=x-nv-video[0].clientRefreshRateX100:" + std::to_string(rates[2]) + "\r\n";
+    EXPECT_TRUE(announce("80000", "100000", refresh, false, [&](auto &body) {
+                  high_refresh_request(body, rates[1]);
+                }).starts_with("RTSP/1.0 400"));
+    EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
+    const auto diagnostics = nlohmann::json::parse(host->diagnostics_json());
+    EXPECT_EQ(diagnostics["runId"], session.run_id);
+    EXPECT_EQ(diagnostics["stage"], "announce_rejected");
+    EXPECT_TRUE(diagnostics["requestedMedia"].is_null());
+    EXPECT_TRUE(diagnostics["encoderConfiguration"].is_null());
+    EXPECT_TRUE(diagnostics["stageTiming"]["negotiatedUs"].is_null());
+  }
 }
 
 TEST_F(DenbarRtsp, OversizedMaximumCannotHideBehindSmallConfiguredBudget) {

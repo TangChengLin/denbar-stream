@@ -14,6 +14,7 @@
 // local includes
 #include "src/config.h"
 #include "src/crypto.h"
+#include "src/denbar/host.h"
 #include "src/denbar/session_policy.h"
 #include "src/nvhttp.h"
 
@@ -137,5 +138,33 @@ TEST_F(DenbarHttps, RealLaunchAndCancelRespectTheSharedConfigurationGate) {
   EXPECT_NE(request(*launch, "/launch?rikey=00000000000000000000000000000000&rikeyid=1&localAudioPlayMode=0&appid=0").find("status_code=\"409\""), std::string::npos);
   auto cancel = connect("cancel");
   EXPECT_NE(request(*cancel, "/cancel").find("status_code=\"409\""), std::string::npos);
+  EXPECT_EQ(gate.state(), denbar::admission_state_e::configuring);
+}
+
+TEST_F(DenbarHttps, Experimental1440p560LaunchPassesMediaValidationBeforeTheConfigurationGate) {
+  auto &gate = denbar::session_gate();
+  const auto profile_path = directory / "denbar-profiles.json";
+  std::ofstream(profile_path) << R"({"schemaVersion":1,"activeProfileId":"lab","profiles":[{
+    "schemaVersion":1,"id":"lab","revision":"r1","capture":"ddx","encoder":"nvenc",
+    "adapterName":"","outputId":"","requireHardware":true,"allowExperimental":true,
+    "allowedModes":[{"codec":"hevc","width":2560,"height":1440,"fps":560,
+      "maxBitrateKbps":100000,"qualification":"Experimental","qualificationId":""}]
+  }]})";
+  auto host = std::make_shared<denbar::host_runtime>(profile_path, gate, [] {
+  });
+  ASSERT_NE(host->initialize().active, nullptr);
+  auto previous_host = denbar::get_host_runtime();
+  denbar::set_host_runtime(host);
+  auto restore = util::fail_guard([&] {
+    denbar::set_host_runtime(previous_host);
+  });
+
+  // The initialized runtime holds the gate until startup readiness is confirmed.
+  ASSERT_EQ(gate.state(), denbar::admission_state_e::configuring);
+  const std::string query = "/launch?rikey=00000000000000000000000000000000&rikeyid=1&localAudioPlayMode=0&appid=0&mode=2560x1440x";
+  auto allowed = connect("launch-560");
+  EXPECT_NE(request(*allowed, query + "560").find("status_code=\"409\""), std::string::npos);
+  auto denied = connect("launch-561");
+  EXPECT_NE(request(*denied, query + "561").find("status_code=\"400\""), std::string::npos);
   EXPECT_EQ(gate.state(), denbar::admission_state_e::configuring);
 }

@@ -14,6 +14,7 @@
 
 // local includes
 #include <src/denbar/profile.h>
+#include <src/denbar/protocol.h>
 
 namespace {
   /**
@@ -63,7 +64,7 @@ TEST(DenbarProfile, RejectsMalformedVersionUnknownFieldsAndWrongTypes) {
 }
 
 TEST(DenbarProfile, RejectsInvalidModesAndUnsubstantiatedVerifiedClaims) {
-  for (const auto &[field, value] : nlohmann::json::object({{"codec", "av1"}, {"width", 0}, {"height", 1441}, {"fps", 301}, {"maxBitrateKbps", -1}, {"qualification", "Verified"}, {"extra", true}}).items()) {
+  for (const auto &[field, value] : nlohmann::json::object({{"codec", "av1"}, {"width", 0}, {"height", 1441}, {"fps", 561}, {"maxBitrateKbps", -1}, {"qualification", "Verified"}, {"extra", true}}).items()) {
     auto json = candidate();
     json["allowedModes"][0][field] = value;
     EXPECT_FALSE(denbar::parse_profile(json.dump())) << field;
@@ -94,6 +95,33 @@ TEST(DenbarProfile, AdmitsAndExports4KAndRejectsLargerEvenDimensions) {
   mode["width"] = 3840;
   mode["height"] = 2162;
   EXPECT_FALSE(denbar::parse_profile(json.dump()));
+}
+
+TEST(DenbarProfile, ParsesAdvertisesAndAdmitsExperimental1440p560WithoutExceedingItsProfile) {
+  auto json = candidate();
+  json["allowExperimental"] = true;
+  json["allowedModes"][1]["fps"] = 560;
+  const auto profile = denbar::parse_profile(json.dump());
+  ASSERT_TRUE(profile) << profile.error();
+  const auto launch = denbar::parse_launch_mode("2560x1440x560");
+  ASSERT_TRUE(launch) << launch.error();
+  EXPECT_EQ((*launch)[0], 2560);
+  EXPECT_EQ((*launch)[1], 1440);
+  EXPECT_EQ((*launch)[2], 560);
+  EXPECT_TRUE(denbar::validate_launch(*profile, (*launch)[0], (*launch)[1], (*launch)[2], false));
+  EXPECT_TRUE(denbar::validate_request(*profile, {"hevc", 2560, 1440, 560, 100000}));
+  const auto advertised = nlohmann::json::parse(denbar::export_host_profile(*profile, "host"));
+  ASSERT_EQ(advertised["allowedModes"].size(), 2);
+  EXPECT_EQ(advertised["allowedModes"][1], json["allowedModes"][1]);
+  EXPECT_EQ(advertised["allowedModes"][1]["qualification"], "Experimental");
+  EXPECT_EQ(advertised["allowedModes"][1]["qualificationId"], "");
+  EXPECT_FALSE(denbar::validate_launch(*profile, 2560, 1440, 561, false));
+  EXPECT_FALSE(denbar::validate_request(*profile, {"hevc", 2560, 1440, 561, 100000}));
+  EXPECT_FALSE(denbar::validate_request(*profile, {"hevc", 2560, 1440, 560, 100001}));
+  for (const int fps : {561, 1000}) {
+    json["allowedModes"][1]["fps"] = fps;
+    EXPECT_FALSE(denbar::parse_profile(json.dump())) << fps;
+  }
 }
 
 TEST(DenbarProfile, RequiresExactCombinationAndEnforcesBitrateBeforeAdmission) {
@@ -131,6 +159,8 @@ TEST(DenbarProfile, ValidatesPartialLaunchWithoutAssumingCodecOrBitrate) {
   EXPECT_TRUE(denbar::validate_launch(*profile, 0, 0, 0, false));
   EXPECT_FALSE(denbar::validate_launch(*profile, 1920, 1080, 300, false));
   EXPECT_FALSE(denbar::validate_launch(*profile, 2560, 1440, 301, false));
+  EXPECT_FALSE(denbar::validate_launch(*profile, 2560, 1440, 560, false));
+  EXPECT_FALSE(denbar::validate_request(*profile, {"hevc", 2560, 1440, 560, 80000}));
   EXPECT_FALSE(denbar::validate_launch(*profile, 2560, 1440, 300, true));
   EXPECT_FALSE(denbar::validate_launch(*profile, -1, 0, 0, false));
 }

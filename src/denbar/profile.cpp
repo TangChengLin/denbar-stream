@@ -154,6 +154,7 @@ namespace denbar {
 
     /**
      * @brief Validate a parsed profile object.
+     * @details Allowed modes accept integer rates from 1 to 560 fps.
      *
      * @param value Parsed JSON.
      * @return Validated profile.
@@ -184,7 +185,7 @@ namespace denbar {
         parsed.codec = string(mode, "codec");
         parsed.width = integer(mode, "width", 320, 3840);
         parsed.height = integer(mode, "height", 240, 2160);
-        parsed.fps = integer(mode, "fps", 1, 300);
+        parsed.fps = integer(mode, "fps", 1, 560);
         parsed.max_bitrate_kbps = integer(mode, "maxBitrateKbps", 1, 200000);
         parsed.qualification = string(mode, "qualification");
         parsed.qualification_id = string(mode, "qualificationId", true);

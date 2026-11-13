@@ -170,6 +170,29 @@ Stop-Service -Name SunshineService
 `Experimental`、`qualificationId` 为空，并启用 `allowExperimental`。应用后重新导出 `host-profile.json`，
 由客户端请求 HEVC、2560×1440 和 300 fps。记录诊断里的 `runId`、请求与编码器的 `targetFps`，再测量实际帧率。
 
+## 1440p560 实验档位
+
+结束串流后，在 `/denbar` 的 `allowedModes` 中加入以下对象，保留已有档位，并设置 `allowExperimental` 为 `true`。
+
+```json
+{
+  "codec": "hevc",
+  "width": 2560,
+  "height": 1440,
+  "fps": 560,
+  "maxBitrateKbps": 100000,
+  "qualification": "Experimental",
+  "qualificationId": ""
+}
+```
+
+应用后重新导出 `host-profile.json`，让客户端刷新能力并发起新的 SDR HEVC 4:2:0 会话。客户端须发送 `mode=2560x1440x560` 和 RTSP `maxFPS:560`，请求码率须符合该档位。若发送对应的 `clientRefreshRateX100`，560 fps 表示为 `56000`。
+在诊断页确认 `targetFps=560` 后，用持续变化的画面核对 `captureFps`、`sendFps` 和客户端呈现帧率。`targetFps` 表示配置目标，采集、编码和呈现能力以实机测量为准。
+若启用了 Sunshine 的自动刷新率设置，launch 会请求对应的 560 Hz 显示模式。请以 Windows 和 Sunshine 日志报告的实际源显示刷新率为准。
+回退到帧率上限为 300 的版本前，先确认所有 profile 都已移除超过 300 fps 的档位并完成配置事务。
+
+## 3840×2160 实验档位
+
 升级到支持 3840×2160 的版本后，可在 `/denbar` 的 `allowedModes` 中加入以下 4K60 实验档位。
 
 ```json

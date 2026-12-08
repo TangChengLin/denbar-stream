@@ -566,24 +566,12 @@ namespace confighttp {
 #endif
 
   /**
-   * @brief Log the request details.
+   * @brief Trace the management method and route while keeping credentials and query values out of logs.
    * @param request The HTTP request object.
    */
   void print_req(const req_https_t &request) {
     BOOST_LOG(debug) << "METHOD :: "sv << request->method;
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
-
-    for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << (name == "Authorization" ? "CREDENTIALS REDACTED" : val);
-    }
-
-    BOOST_LOG(debug) << " [--] "sv;
-
-    for (auto &[name, val] : request->parse_query_string()) {
-      BOOST_LOG(debug) << name << " -- " << val;
-    }
-
-    BOOST_LOG(debug) << " [--] "sv;
   }
 
   /**
@@ -886,7 +874,6 @@ namespace confighttp {
 
     // A browser-like request arrived with an Origin/Referer that doesn't match an allowed origin.
     // Require a CSRF token.
-    const std::string_view blocked_origin = (origin_it != request->header.end()) ? origin_it->second : referer_it->second;
     // Extract token from X-CSRF-Token header
     const auto header_it = request->header.find("X-CSRF-Token");
     if (header_it == request->header.end()) {
@@ -895,7 +882,7 @@ namespace confighttp {
       const auto query_it = query_params.find("csrf_token");
       if (query_it == query_params.end()) {
         auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
-        BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF protection blocked request from origin: "sv << blocked_origin;
+        BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF protection blocked a request from an untrusted origin"sv;
         BOOST_LOG(error) << "Web UI: To allow this origin, add it to the 'csrf_allowed_origins' option in your Sunshine configuration"sv;
         bad_request(response, "Missing CSRF token");
         return false;
@@ -1226,8 +1213,11 @@ namespace confighttp {
         return a["name"].get<std::string>() < b["name"].get<std::string>();
       });
 
-      file_handler::write_file(config::stream.file_apps.c_str(), file_tree.dump(4));
-      proc::refresh(config::stream.file_apps);
+      {
+        std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+        file_handler::write_file(config::stream.file_apps.c_str(), file_tree.dump(4));
+        proc::refresh(config::stream.file_apps);
+      }
 
       output_tree["status"] = true;
       send_response(response, output_tree);
@@ -1313,8 +1303,11 @@ namespace confighttp {
       }
       file_tree["apps"] = new_apps;
 
-      file_handler::write_file(config::stream.file_apps.c_str(), file_tree.dump(4));
-      proc::refresh(config::stream.file_apps);
+      {
+        std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+        file_handler::write_file(config::stream.file_apps.c_str(), file_tree.dump(4));
+        proc::refresh(config::stream.file_apps);
+      }
 
       output_tree["status"] = true;
       output_tree["result"] = std::format("application {} deleted", index);
@@ -1481,7 +1474,9 @@ namespace confighttp {
     });
     nvhttp::erase_all_clients();
     rtsp_stream::terminate_sessions();
-    proc::proc.terminate();
+    if (proc::proc.client_quit_allowed()) {
+      proc::proc.terminate();
+    }
     display_device::revert_configuration();
 
     nlohmann::json output_tree;
@@ -2682,7 +2677,18 @@ namespace confighttp {
     const auto port_https = net::map_port(PORT_HTTPS);
     const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
 
-    https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
+    // A single event loop serializes management handlers across both loopback sockets.
+    const auto io = std::make_shared<boost::asio::io_context>();
+    std::vector<std::unique_ptr<https_server_t>> listeners;
+    for (const auto &address : net::get_web_ui_bind_addresses(address_family)) {
+      auto listener = std::make_unique<https_server_t>(config::nvhttp.cert, config::nvhttp.pkey);
+      listener->io_service = io;
+      listener->config.address = address;
+      listener->config.port = port_https;
+      listener->config.reuse_address = true;
+      listeners.emplace_back(std::move(listener));
+    }
+    auto &server = *listeners.front();
 
     // Helper to create SPA entry handlers without repeating the signature
     auto page_handler = [](bool require_auth = true, bool redirect_if_username = false) {
@@ -2745,23 +2751,26 @@ namespace confighttp {
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
     server.resource["^/assets\\/.+$"]["GET"] = getAsset;
 
-    server.config.reuse_address = true;
-    server.config.address = net::get_bind_address(address_family);
-    server.config.port = port_https;
+    for (std::size_t i = 1; i < listeners.size(); ++i) {
+      listeners[i]->resource = server.resource;
+      listeners[i]->default_resource = server.default_resource;
+    }
 
     const auto display_addr = net::get_bind_address_url_host();
 
-    auto accept_and_run = [&](auto *https_server) {
+    auto accept_and_run = [&] {
       denbar::guard_listener([&] {
         platf::set_thread_name("confighttp::tcp");
-        https_server->start([&display_addr, shutdown_event](const unsigned short port) {
-          BOOST_LOG(info) << "Configuration UI available at [https://"sv << display_addr << ":" << port << "]";
-          if (!shutdown_event->peek()) {
-            if (const auto host = denbar::get_host_runtime()) {
-              host->ready(denbar::ready_component_e::management);
-            }
+        for (const auto &listener : listeners) {
+          listener->start();
+        }
+        BOOST_LOG(info) << "Configuration UI available at [https://"sv << display_addr << ":" << port_https << "]";
+        if (!shutdown_event->peek()) {
+          if (const auto host = denbar::get_host_runtime()) {
+            host->ready(denbar::ready_component_e::management);
           }
-        });
+        }
+        io->run();
       },
                              [&] {
                                return shutdown_event->peek();
@@ -2775,13 +2784,15 @@ namespace confighttp {
                                shutdown_event->raise(true);
                              });
     };
-    std::jthread tcp {accept_and_run, &server};
+    std::jthread tcp {accept_and_run};
 
     // Wait for any event
     shutdown_event->view();
 
-    server.stop();
-
+    io->stop();
     tcp.join();
+    for (const auto &listener : listeners) {
+      listener->stop();
+    }
   }
 }  // namespace confighttp

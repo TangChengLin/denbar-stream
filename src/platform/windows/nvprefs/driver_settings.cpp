@@ -7,11 +7,12 @@
 
 // local includes
 #include "nvprefs_common.h"
+#include "src/denbar/windows_identity.h"
 
 namespace {
 
-  const auto sunshine_application_profile_name = L"SunshineStream";
-  const auto sunshine_application_path = L"sunshine.exe";
+  const auto sunshine_application_profile_name = L"denbar-stream";
+  using denbar::windows_media_filename;
 
   void nvapi_error_message(NvAPI_Status status) {
     NvAPI_ShortString message = {};
@@ -239,7 +240,7 @@ namespace nvprefs {
     }
 
     NvAPI_UnicodeString sunshine_path = {};
-    fill_nvapi_string(sunshine_path, sunshine_application_path);
+    fill_nvapi_string(sunshine_path, windows_media_filename);
 
     NVDRS_APPLICATION application = {};
     application.version = NVDRS_APPLICATION_VER_V1;
@@ -249,8 +250,8 @@ namespace nvprefs {
       // Add application to application profile if missing
       application.version = NVDRS_APPLICATION_VER_V1;
       application.isPredefined = 0;
-      fill_nvapi_string(application.appName, sunshine_application_path);
-      fill_nvapi_string(application.userFriendlyName, sunshine_application_path);
+      fill_nvapi_string(application.appName, windows_media_filename);
+      fill_nvapi_string(application.userFriendlyName, windows_media_filename);
       fill_nvapi_string(application.launcher, L"");
 
       status = NvAPI_DRS_CreateApplication(session_handle, profile_handle, &application);
@@ -268,7 +269,7 @@ namespace nvprefs {
 
     if (!get_nvprefs_options().sunshine_high_power_mode) {
       if (status == NVAPI_OK && setting.settingLocation == NVDRS_CURRENT_PROFILE_LOCATION) {
-        // User requested to not use high power mode for sunshine.exe,
+        // User requested to not use high power mode for denbar-stream.exe,
         // remove the setting from application profile if it's been set previously
 
         status = NvAPI_DRS_DeleteProfileSetting(session_handle, profile_handle, PREFERRED_PSTATE_ID);
@@ -279,7 +280,7 @@ namespace nvprefs {
         }
         modified = true;
 
-        info_message(std::wstring(L"Removed PREFERRED_PSTATE for ") + sunshine_application_path);
+        info_message(std::wstring(L"Removed PREFERRED_PSTATE for ") + windows_media_filename);
       }
     } else if (status != NVAPI_OK || setting.settingLocation != NVDRS_CURRENT_PROFILE_LOCATION || setting.u32CurrentValue != PREFERRED_PSTATE_PREFER_MAX) {
       // Set power setting if needed
@@ -298,7 +299,7 @@ namespace nvprefs {
       }
       modified = true;
 
-      info_message(std::wstring(L"Changed PREFERRED_PSTATE to PREFERRED_PSTATE_PREFER_MAX for ") + sunshine_application_path);
+      info_message(std::wstring(L"Changed PREFERRED_PSTATE to PREFERRED_PSTATE_PREFER_MAX for ") + windows_media_filename);
     }
 
     return true;

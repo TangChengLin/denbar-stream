@@ -11,6 +11,7 @@
 // local includes
 #include "config.h"
 #include "confighttp.h"
+#include "denbar/windows_identity.h"
 #include "entry_handler.h"
 #include "globals.h"
 #include "httpcommon.h"
@@ -143,7 +144,7 @@ namespace service_ctrl {
         return;
       }
 
-      service_handle = OpenServiceA(scm_handle, "SunshineService", service_desired_access);
+      service_handle = OpenServiceA(scm_handle, denbar::windows_service_name, service_desired_access);
       if (!service_handle) {
         auto winerr = GetLastError();
         BOOST_LOG(error) << "OpenService() failed: "sv << winerr;
@@ -235,7 +236,7 @@ namespace service_ctrl {
     } while (sc.query_service_status(status) && status.dwCurrentState == SERVICE_START_PENDING);
 
     if (status.dwCurrentState != SERVICE_RUNNING) {
-      BOOST_LOG(error) << std::format("{} failed to start: {}"sv, platf::SERVICE_NAME, status.dwWin32ExitCode);
+      BOOST_LOG(error) << std::format("{} failed to start: {}"sv, denbar::windows_service_name, status.dwWin32ExitCode);
       return false;
     }
 

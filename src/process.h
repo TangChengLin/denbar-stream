@@ -79,6 +79,7 @@ namespace proc {
     bool auto_detach;  ///< Whether the process should detach automatically.
     bool wait_all;  ///< Whether Sunshine waits for all child processes.
     std::chrono::seconds exit_timeout;  ///< Exit timeout.
+    bool allow_client_quit = true;  ///< Whether client quit or trust revocation may terminate the application's process group.
   };
 
   /**
@@ -144,6 +145,11 @@ namespace proc {
      * @return Name of the most recently launched application.
      */
     std::string get_last_run_app_name();
+    /**
+     * @brief Read the quit policy captured when the current application launched.
+     * @return Whether a client quit or bulk unpair may terminate the application.
+     */
+    bool client_quit_allowed() const;
     /**
      * @brief Terminate the launched application process.
      */

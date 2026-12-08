@@ -7,6 +7,7 @@
 // standard includes
 #include <tuple>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <boost/asio.hpp>
@@ -127,9 +128,15 @@ namespace net {
   std::string get_bind_address(af_e af);
 
   /**
-   * @brief Get the configured bind address formatted as a URL host.
-   * @details IPv6 addresses are enclosed in brackets. An empty bind address is represented as `localhost`.
-   * @return URL host for links to services bound by Sunshine.
+   * @brief Select the management listener addresses independently of media for local-only access.
+   * @param af Configured address family.
+   * @return IPv4 loopback and, when IPv6 is enabled, IPv6 loopback for pc access, otherwise the configured media address.
+   */
+  std::vector<std::string> get_web_ui_bind_addresses(af_e af);
+
+  /**
+   * @brief Format the Web UI address as a URL host.
+   * @return Localhost for local-only or wildcard use, otherwise the configured host with IPv6 brackets when needed.
    */
   std::string get_bind_address_url_host();
 

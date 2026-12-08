@@ -272,6 +272,7 @@ namespace config {
 
     // Limit the packetsize to avoid fragmentation on a low MTU link
     int packetsize;  ///< Maximum payload size for network packets.
+    bool require_registered_app;  ///< Require the single managed application entry for GameStream launch and resume.
   };
 
   /**

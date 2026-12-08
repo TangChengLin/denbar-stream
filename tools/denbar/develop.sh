@@ -69,6 +69,10 @@ case "$action" in
         configure
         cmake --build "$build" --parallel 2
         revision="$("$git_native" rev-parse --short=8 HEAD)"
+        # Keep a working-tree build from replacing the clean package for its parent commit.
+        if [[ -n "$("$git_native" status --porcelain --untracked-files=normal --ignore-submodules=untracked)" ]]; then
+            revision="$revision-dirty"
+        fi
         name="denbar-stream-$revision-win64-dev"
         cpack -G ZIP --config "$build/CPackConfig.cmake" -B "$build/dist" \
             "-DCPACK_PACKAGE_FILE_NAME=$name" -DCPACK_PACKAGE_VENDOR=Denbar

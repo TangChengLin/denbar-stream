@@ -17,6 +17,7 @@
 #include "src/denbar/host.h"
 #include "src/denbar/session_policy.h"
 #include "src/nvhttp.h"
+#include "src/process.h"
 
 /** @brief Isolated real TLS listener with generated, paired client certificates. */
 class DenbarHttps: public BaseTest {
@@ -139,6 +140,130 @@ TEST_F(DenbarHttps, RealLaunchAndCancelRespectTheSharedConfigurationGate) {
   auto cancel = connect("cancel");
   EXPECT_NE(request(*cancel, "/cancel").find("status_code=\"409\""), std::string::npos);
   EXPECT_EQ(gate.state(), denbar::admission_state_e::configuring);
+}
+
+TEST_F(DenbarHttps, ClientQuitHonorsTheRunningAppPolicyAndClearsTheMediaHandshake) {
+  const auto apps_file = directory / "apps.json";
+  std::ofstream(apps_file) << R"({"env":{},"apps":[{"name":"Cloud","allow-client-quit":false},{"name":"Desktop"}]})";
+  auto parsed = proc::parse(apps_file.string());
+  ASSERT_TRUE(parsed);
+  auto previous = std::move(proc::proc);
+  proc::proc = std::move(*parsed);
+  const auto restore = util::fail_guard([&] {
+    rtsp_stream::terminate_sessions();
+    proc::proc.terminate();
+    proc::proc = std::move(previous);
+  });
+  for (const auto &app : proc::proc.get_apps()) {
+    SCOPED_TRACE(app.name);
+    const int id = std::stoi(app.id);
+    auto session = std::make_shared<rtsp_stream::launch_session_t>();
+    ASSERT_EQ(proc::proc.execute(id, session), 0);
+    ASSERT_EQ(proc::proc.running(), id);
+    ASSERT_TRUE(rtsp_stream::launch_session_raise(session));
+    auto client = connect("quit-" + app.name);
+    const auto result = request(*client, "/cancel");
+    EXPECT_NE(result.find("status_code=\"200\""), std::string::npos);
+    EXPECT_NE(result.find("<cancel>1</cancel>"), std::string::npos);
+    // A new handshake can be queued only if the previous one was removed.
+    EXPECT_TRUE(rtsp_stream::launch_session_raise(session));
+    rtsp_stream::terminate_sessions();
+    if (app.name == "Cloud") {
+      EXPECT_EQ(proc::proc.running(), id);
+      auto &gate = denbar::session_gate();
+      const auto token = gate.begin_config_update();
+      ASSERT_TRUE(token);
+      auto end_update = util::fail_guard([&] {
+        gate.end_config_update(*token);
+      });
+      auto duplicate = connect("duplicate");
+      const auto reply = request(*duplicate, "/launch?rikey=00000000000000000000000000000000&rikeyid=1&localAudioPlayMode=0&appid=" + app.id);
+      EXPECT_NE(reply.find("An app is already running"), std::string::npos);
+      EXPECT_EQ(proc::proc.running(), id);
+      auto resume = connect("resume");
+      // A valid resume reaches admission for the existing app; the held gate avoids probing local hardware.
+      EXPECT_NE(request(*resume, "/resume?rikey=00000000000000000000000000000000&rikeyid=1").find("status_code=\"409\""), std::string::npos);
+    } else {
+      EXPECT_EQ(proc::proc.running(), 0);
+    }
+    proc::proc.terminate();
+  }
+}
+
+TEST_F(DenbarHttps, RegisteredEntryIsRequiredForCloudLaunchAndResume) {
+  const auto original_stream = config::stream;
+  auto previous = std::move(proc::proc);
+  const auto restore = util::fail_guard([&] {
+    config::stream = original_stream;
+    proc::proc.terminate();
+    proc::proc = std::move(previous);
+  });
+  const auto apps_file = directory / "apps.json";
+  config::stream.file_apps = apps_file.string();
+  std::ofstream(apps_file) << R"({"env":{},"apps":[{"name":"Cloud","allow-client-quit":false}]})";
+  auto parsed = proc::parse(apps_file.string());
+  ASSERT_TRUE(parsed);
+  proc::proc = std::move(*parsed);
+  const auto cloud_id = proc::proc.get_apps().front().id;
+  auto catalog = connect("catalog");
+  EXPECT_NE(request(*catalog, "/applist").find("<ID>" + cloud_id + "</ID>"), std::string::npos);
+  auto &gate = denbar::session_gate();
+  const auto token = gate.begin_config_update();
+  ASSERT_TRUE(token);
+  const auto end_update = util::fail_guard([&] {
+    gate.end_config_update(*token);
+  });
+  // The held gate prevents accepted requests from starting hardware or executing a command.
+  const std::string launch = "/launch?rikey=00000000000000000000000000000000&rikeyid=1&localAudioPlayMode=0&appid=";
+  for (const auto &id : {std::string("0"), std::string("-1"), std::string("2"), std::string("invalid"), cloud_id + "&appid=" + cloud_id}) {
+    auto client = connect("bad-app");
+    const auto reply = request(*client, launch + id);
+    EXPECT_NE(reply.find("status_code=\"404\""), std::string::npos) << id;
+    EXPECT_NE(reply.find("<gamesession>0</gamesession>"), std::string::npos);
+  }
+  auto registered = connect("registered");
+  EXPECT_NE(request(*registered, launch + cloud_id).find("status_code=\"409\""), std::string::npos);
+  auto no_app = connect("no-app");
+  EXPECT_NE(request(*no_app, "/resume").find("<resume>0</resume>"), std::string::npos);
+
+  config::apply_config_for_test("require_registered_app = enabled\n");
+  const auto session = std::make_shared<rtsp_stream::launch_session_t>();
+  ASSERT_EQ(proc::proc.execute(std::stoi(cloud_id), session), 0);
+  auto running = connect("running-cloud");
+  const std::string resume = "/resume?rikey=00000000000000000000000000000000&rikeyid=1";
+  EXPECT_NE(request(*running, resume).find("status_code=\"409\""), std::string::npos);
+  ASSERT_TRUE(std::filesystem::remove(apps_file));
+  EXPECT_NO_THROW(config::apply_config_for_test("require_registered_app = enabled\n"));
+  EXPECT_FALSE(std::filesystem::exists(apps_file));
+  auto removed = connect("removed-entry");
+  EXPECT_NE(request(*removed, resume).find("status_code=\"403\""), std::string::npos);
+  EXPECT_EQ(proc::proc.running(), std::stoi(cloud_id));
+  proc::proc.terminate();
+  std::ofstream(apps_file) << "{";
+  auto corrupt = connect("invalid-catalog");
+  EXPECT_NE(request(*corrupt, launch + cloud_id).find("status_code=\"404\""), std::string::npos);
+  std::ofstream(apps_file) << R"({"env":{},"apps":[{"name":"Desktop"}]})";
+  auto desktop = proc::parse(apps_file.string());
+  ASSERT_TRUE(desktop);
+  proc::proc = std::move(*desktop);
+  const auto desktop_id = std::stoi(proc::proc.get_apps().front().id);
+  ASSERT_EQ(proc::proc.execute(desktop_id, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  auto unmanaged = connect("old-desktop");
+  const auto reply = request(*unmanaged, "/resume?rikey=00000000000000000000000000000000&rikeyid=1");
+  EXPECT_NE(reply.find("status_code=\"403\""), std::string::npos);
+  EXPECT_NE(reply.find("<resume>0</resume>"), std::string::npos);
+  EXPECT_EQ(proc::proc.running(), desktop_id);
+  proc::proc.terminate();
+  proc::proc.get_apps().clear();
+  auto unavailable = connect("catalog-unavailable");
+  const auto unavailable_reply = request(*unavailable, "/applist");
+  EXPECT_NE(unavailable_reply.find("status_code=\"503\""), std::string::npos);
+  EXPECT_EQ(unavailable_reply.find("<AppTitle>"), std::string::npos);
+  auto empty = connect("missing-list");
+  EXPECT_NE(request(*empty, launch + "0").find("status_code=\"404\""), std::string::npos);
+  config::apply_config_for_test("require_registered_app = disabled\n");
+  auto legacy = connect("legacy");
+  EXPECT_NE(request(*legacy, launch + "0").find("status_code=\"409\""), std::string::npos);
 }
 
 TEST_F(DenbarHttps, Experimental1440p560LaunchPassesMediaValidationBeforeTheConfigurationGate) {

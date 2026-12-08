@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-// moonlight-common-c includes
+// lib includes
 extern "C" {
 #include <moonlight-common-c/src/Input.h>
 }
@@ -151,7 +151,171 @@ namespace {
     lvh::Runtime *runtime_ = nullptr;  ///< Fake runtime installed in the global input backend.
     config::input_t original_input_;  ///< Input configuration restored after each test.
   };
+
+  /**
+   * @brief Drive mouse packets and disconnect cleanup against a fake device without racing timers.
+   */
+  class InputMouseSessionTest: public InputGamepadSessionTest {
+  protected:
+    /**
+     * @brief Isolate the real worker queue and direct incoming packets to the fake mouse.
+     */
+    void SetUp() override {
+      ASSERT_FALSE(task_pool.running());
+      saved_tasks_ = std::move(task_pool);
+      InputGamepadSessionTest::SetUp();
+      input::testing::set_input_task_sink(input::testing::process_queued_messages);
+      stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "mouse-client");
+      ASSERT_NE(context().mouse, nullptr);
+    }
+
+    /**
+     * @brief Restore the worker queue and the original input backend.
+     */
+    void TearDown() override {
+      InputGamepadSessionTest::TearDown();
+      static_cast<task_pool_util::TaskPool &>(task_pool) = std::move(saved_tasks_);
+    }
+
+    /**
+     * @brief Submit a mouse protocol packet through the normal input queue.
+     * @tparam Packet Fixed-size Moonlight packet type.
+     * @param packet Packet payload to send.
+     * @param magic Protocol message identifier.
+     */
+    template<class Packet>
+    void send_packet(Packet packet, std::uint32_t magic) {
+      packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+      packet.header.magic = util::endian::little(magic);
+      std::vector<std::uint8_t> bytes(sizeof(packet));
+      std::memcpy(bytes.data(), &packet, sizeof(packet));
+      input::passthrough(stream_input, std::move(bytes));
+    }
+
+    /**
+     * @brief Send a mouse button packet through the stream input queue.
+     * @param button One-based Moonlight button identifier.
+     * @param release Whether the client released the button.
+     */
+    void send_button(std::uint8_t button, bool release) {
+      NV_MOUSE_BUTTON_PACKET packet {};
+      packet.button = button;
+      send_packet(packet, release ? MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 : MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5);
+    }
+
+    /**
+     * @brief Wait for the next worker timer's actual deadline and dispatch it.
+     */
+    static void run_next_timer() {
+      const auto next_timer = task_pool.next();
+      ASSERT_TRUE(next_timer);
+      while (std::chrono::steady_clock::now() < *next_timer) {
+        std::this_thread::sleep_until(*next_timer);
+      }
+      auto task = task_pool.pop();
+      ASSERT_TRUE(task);
+      (*task)->run();
+    }
+
+    std::shared_ptr<input::input_t> stream_input;  ///< Stream sharing the fake mouse across reconnects.
+
+  private:
+    task_pool_util::TaskPool saved_tasks_;  ///< Tasks from other tests restored without executing them.
+  };
 }  // namespace
+
+TEST_F(InputMouseSessionTest, DisconnectReleasesFifthButton) {
+  send_button(BUTTON_X2, false);
+  ASSERT_EQ(context().mouse->last_submitted_event().button, lvh::MouseButton::extra);
+  ASSERT_TRUE(context().mouse->last_submitted_event().pressed);
+  task_pool.start(1);
+  input::reset(stream_input);
+  task_pool.stop();
+  task_pool.join();
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+}
+
+TEST_F(InputMouseSessionTest, DisconnectReleasesPendingLeftButtonAndResumesAbsoluteClicks) {
+  send_button(BUTTON_LEFT, false);
+  send_button(BUTTON_LEFT, true);
+  ASSERT_TRUE(context().mouse->last_submitted_event().pressed);
+  input::reset(stream_input);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+  stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "mouse-client");
+  send_button(BUTTON_LEFT, false);
+  send_button(BUTTON_LEFT, true);
+  EXPECT_TRUE(context().mouse->last_submitted_event().pressed);
+  input::reset(stream_input);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+}
+
+TEST_F(InputMouseSessionTest, RelativeClickReleasesImmediatelyAndAbsoluteClickAllowsRightClick) {
+  send_button(BUTTON_LEFT, false);
+  send_button(BUTTON_LEFT, true);
+  send_button(BUTTON_RIGHT, false);
+  EXPECT_EQ(context().mouse->last_submitted_event().button, lvh::MouseButton::right);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+  send_button(BUTTON_RIGHT, true);
+  input::testing::send_relative_mouse_packet(stream_input, 2, 2);
+  input::reset(stream_input);
+  EXPECT_EQ(context().mouse->last_submitted_event().kind, lvh::MouseEventKind::button);
+  EXPECT_EQ(context().mouse->last_submitted_event().button, lvh::MouseButton::left);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+  input::testing::send_relative_mouse_packet(stream_input, 2, 2);
+  send_button(BUTTON_LEFT, false);
+  send_button(BUTTON_LEFT, true);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+  NV_ABS_MOUSE_MOVE_PACKET absolute {};
+  absolute.width = util::endian::big<std::int16_t>(1920);
+  absolute.height = util::endian::big<std::int16_t>(1080);
+  send_packet(absolute, MOUSE_MOVE_ABS_MAGIC);
+  send_button(BUTTON_LEFT, false);
+  send_button(BUTTON_LEFT, true);
+  EXPECT_TRUE(context().mouse->last_submitted_event().pressed);
+  input::reset(stream_input);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+}
+
+TEST_F(InputMouseSessionTest, FinishesDelayedClickBeforeNextPressAndReleasesAtTimeout) {
+  send_button(BUTTON_LEFT, false);
+  send_button(BUTTON_LEFT, true);
+  const auto before_second_click = context().mouse->submit_count();
+  send_button(BUTTON_LEFT, false);
+  EXPECT_EQ(context().mouse->submit_count(), before_second_click + 2);
+  EXPECT_TRUE(context().mouse->last_submitted_event().pressed);
+  send_button(BUTTON_LEFT, true);
+  do {
+    ASSERT_NO_FATAL_FAILURE(run_next_timer());
+  } while (context().mouse->last_submitted_event().kind != lvh::MouseEventKind::button);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+}
+
+TEST_F(InputMouseSessionTest, AnOlderClientsTimerPreservesANewerLeftPress) {
+  auto second = input::alloc(std::make_shared<safe::mail_raw_t>(), "second-mouse-client");
+  // Only advance the release timer. The connect workaround moves the mouse independently.
+  task_pool_util::TaskPool connect_timers {std::move(task_pool)};
+  send_button(BUTTON_LEFT, false);
+  send_button(BUTTON_LEFT, true);
+  stream_input = std::move(second);
+  send_button(BUTTON_LEFT, false);
+  const auto before_timer = context().mouse->submit_count();
+  ASSERT_NO_FATAL_FAILURE(run_next_timer());
+  EXPECT_EQ(context().mouse->submit_count(), before_timer);
+  EXPECT_TRUE(context().mouse->last_submitted_event().pressed);
+  input::reset(stream_input);
+}
+
+TEST_F(InputMouseSessionTest, DisconnectDiscardsInputLeftOverFromPacketBatch) {
+  input::testing::set_input_task_sink({});
+  for (int index = 0; index < 32; ++index) {
+    send_button(BUTTON_X1, true);
+  }
+  send_button(BUTTON_X2, false);
+  input::reset(stream_input);
+  EXPECT_EQ(input::testing::queued_input_packet_count(stream_input), 0u);
+  input::testing::process_queued_messages(stream_input);
+  EXPECT_FALSE(context().mouse->last_submitted_event().pressed);
+}
 
 TEST(InputPacketValidationTest, RejectsEveryBufferShorterThanTheHeader) {
   for (std::size_t actual_size = 0; actual_size < sizeof(NV_INPUT_HEADER); ++actual_size) {

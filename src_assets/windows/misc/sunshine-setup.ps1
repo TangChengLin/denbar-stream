@@ -19,6 +19,7 @@ $DocsUrl = "https://docs.lizardbyte.dev/projects/sunshine"
 
 # Set preference variables for output streams
 $InformationPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 
 # Function to write output to both console (with color/stream) and log file (without color)
 function Write-LogMessage {
@@ -249,8 +250,8 @@ if (-not $isAdmin) {
 
     try {
         # Relaunch the script with elevation
-        Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -Wait
-        exit $LASTEXITCODE
+        $elevated = Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+        exit $elevated.ExitCode
     } catch {
         Write-Error "Failed to elevate privileges: $($_.Exception.Message)"
         exit 1
@@ -276,6 +277,14 @@ $script:LogPath = $LogPath
 
 . (Join-Path $ScriptDir "sunshine-setup-process.ps1")
 
+# A package owns only the wrapper installed below its own protected root.
+. (Join-Path $RootDir "tools/denbar/service-core.ps1")
+. (Join-Path $RootDir "tools/denbar/service-runtime.ps1")
+Test-DenbarWindowsAncestors $RootDir
+$serviceState = @{schemaVersion=2; wrapper=(Join-Path $RootDir 'tools\sunshinesvc.exe')}
+if ($Action -eq 'install') { & (Join-Path $ScriptDir 'install-preflight.ps1') -InstallRoot $RootDir }
+$installedService = Assert-DenbarWindowsService $serviceState $true
+
 # Main script logic
 Write-Information ""
 
@@ -286,75 +295,8 @@ if ($Action -eq "install") {
         -Color "Yellow"
     Write-Information ""
 
-    $totalSteps = 6
+    $totalSteps = 5
     $currentStep = 0
-
-    # Reset permissions on the install directory
-    $currentStep++
-    Write-Progress `
-        -Activity "Installing Sunshine" `
-        -Status "Resetting permissions on installation directory" `
-        -PercentComplete (($currentStep / $totalSteps) * 100)
-    Write-LogMessage -Message "🔐 Resetting permissions on installation directory" -Level "Step"
-    try {
-        Write-LogMessage -Message "Executing: icacls.exe `"$RootDir`" /reset" -Level "Information"
-
-        # Capture output to suppress it from console but log it
-        $stdoutFile = [System.IO.Path]::GetTempFileName()
-        $stderrFile = [System.IO.Path]::GetTempFileName()
-
-        try {
-            $icaclsProcess = Start-Process `
-                -FilePath "icacls.exe" `
-                -ArgumentList "`"$RootDir`" /reset" `
-                -Wait `
-                -PassThru `
-                -NoNewWindow `
-                -RedirectStandardOutput $stdoutFile `
-                -RedirectStandardError $stderrFile
-
-            # Log and display the output
-            if (Test-Path $stdoutFile) {
-                $output = Get-Content $stdoutFile -Raw -ErrorAction SilentlyContinue
-                if ($output) {
-                    # Display output with indentation
-                    $output -split "`r?`n" | ForEach-Object {
-                        if ($_.Trim()) {
-                            Write-LogMessage -Message "  $_" -Level "Information" -Color "DarkGray"
-                        }
-                    }
-                }
-            }
-            if (Test-Path $stderrFile) {
-                $errors = Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue
-                if ($errors) {
-                    # Display errors with indentation
-                    $errors -split "`r?`n" | ForEach-Object {
-                        if ($_.Trim()) {
-                            Write-LogMessage -Message "  $_" -Level "Warning"
-                        }
-                    }
-                }
-            }
-
-            if ($icaclsProcess.ExitCode -eq 0) {
-                Write-LogMessage -Message "  ✓ Done" -Level "Success"
-            } else {
-                Write-LogMessage -Message "  ⚠ Exit code $($icaclsProcess.ExitCode)" -Level "Warning"
-            }
-        } finally {
-            # Clean up temp files
-            if (Test-Path $stdoutFile) {
-                Remove-Item $stdoutFile -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path $stderrFile) {
-                Remove-Item $stderrFile -Force -ErrorAction SilentlyContinue
-            }
-        }
-    } catch {
-        Write-LogMessage -Message "  ⚠ Failed to reset permissions: $($_.Exception.Message)" -Level "Warning"
-    }
-    Write-Information ""
 
     # 1. Update PATH (add)
     $currentStep++
@@ -363,25 +305,16 @@ if ($Action -eq "install") {
         -Status "Updating system PATH" `
         -PercentComplete (($currentStep / $totalSteps) * 100)
     $updatePathScript = Join-Path $RootDir "scripts\update-path.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $updatePathScript `
-        -Arguments "add" `
-        -Description "Adding Sunshine directories to PATH" `
-        -Emoji "📁"
+    Invoke-DenbarSetupStep $updatePathScript add
     Write-Information ""
 
-    # 2. Migrate configuration
+    # The same cloud image and per-host management credentials serve every
+    # package format. Preserve original configuration bytes before converging.
     $currentStep++
-    Write-Progress `
-        -Activity "Installing Sunshine" `
-        -Status "Migrating configuration" `
-        -PercentComplete (($currentStep / $totalSteps) * 100)
-    $migrateConfigScript = Join-Path $RootDir "scripts\migrate-config.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $migrateConfigScript `
-        -Description "Migrating configuration files" `
-        -Emoji "⚙️"
-    Write-Information ""
+    $basePort = Initialize-DenbarInstallerImage $RootDir
+    $configRoot = Join-Path $RootDir 'config'
+    Initialize-DenbarManagementCredentials -ConfigRoot $configRoot
+    Set-DenbarWindowsProtection $configRoot $true
 
     # 3. Add firewall rules
     $currentStep++
@@ -390,11 +323,7 @@ if ($Action -eq "install") {
         -Status "Configuring firewall" `
         -PercentComplete (($currentStep / $totalSteps) * 100)
     $addFirewallScript = Join-Path $RootDir "scripts\add-firewall-rule.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $addFirewallScript `
-        -Description "Adding firewall rules" `
-        -Emoji "🛡️"
-    Write-Information ""
+    Invoke-DenbarSetupStep $addFirewallScript ([string]$basePort)
 
     # 4. Install service
     $currentStep++
@@ -403,11 +332,12 @@ if ($Action -eq "install") {
         -Status "Installing service" `
         -PercentComplete (($currentStep / $totalSteps) * 100)
     $installServiceScript = Join-Path $RootDir "scripts\install-service.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $installServiceScript `
-        -Description "Installing Windows Service" `
-        -Emoji "⚡"
-    Write-Information ""
+    try {
+        Invoke-DenbarSetupStep $installServiceScript
+    } catch {
+        if (!$installedService) { Invoke-DenbarSetupStep (Join-Path $RootDir 'scripts\delete-firewall-rule.bat') }
+        throw
+    }
 
     # 5. Configure autostart
     $currentStep++
@@ -416,10 +346,7 @@ if ($Action -eq "install") {
         -Status "Configuring autostart" `
         -PercentComplete (($currentStep / $totalSteps) * 100)
     $autostartScript = Join-Path $RootDir "scripts\autostart-service.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $autostartScript `
-        -Description "Configuring autostart" `
-        -Emoji "🚀"
+    Invoke-DenbarSetupStep $autostartScript
     Write-Information ""
 
     Write-Progress -Activity "Installing Sunshine" -Completed
@@ -458,10 +385,7 @@ if ($Action -eq "install") {
         -Status "Removing firewall rules" `
         -PercentComplete (($currentStep / $totalSteps) * 100)
     $deleteFirewallScript = Join-Path $RootDir "scripts\delete-firewall-rule.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $deleteFirewallScript `
-        -Description "Removing firewall rules" `
-        -Emoji "🛡️"
+    Invoke-DenbarSetupStep $deleteFirewallScript
     Write-Information ""
 
     # 2. Uninstall service
@@ -471,10 +395,7 @@ if ($Action -eq "install") {
         -Status "Uninstalling service" `
         -PercentComplete (($currentStep / $totalSteps) * 100)
     $uninstallServiceScript = Join-Path $RootDir "scripts\uninstall-service.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $uninstallServiceScript `
-        -Description "Removing Windows Service" `
-        -Emoji "⚡"
+    if ($installedService) { Invoke-DenbarSetupStep $uninstallServiceScript }
     Write-Information ""
 
     # 3. Restore NVIDIA preferences
@@ -496,11 +417,7 @@ if ($Action -eq "install") {
         -Status "Cleaning up system PATH" `
         -PercentComplete (($currentStep / $totalSteps) * 100)
     $updatePathScript = Join-Path $RootDir "scripts\update-path.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $updatePathScript `
-        -Arguments "remove" `
-        -Description "Removing from PATH" `
-        -Emoji "📁"
+    Invoke-DenbarSetupStep $updatePathScript remove
     Write-Information ""
 
     Write-Progress -Activity "Uninstalling Sunshine" -Completed

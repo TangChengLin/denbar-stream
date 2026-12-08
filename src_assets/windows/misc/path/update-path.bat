@@ -23,6 +23,7 @@ set "VALUE_NAME=Path"
 
 rem Get the current path
 for /f "tokens=2*" %%A in ('reg query "%KEY_NAME%" /v "%VALUE_NAME%"') do set "CURRENT_PATH=%%B"
+if not defined CURRENT_PATH exit /b 1
 echo Current path: !CURRENT_PATH!
 
 rem Check if adding to path
@@ -53,11 +54,12 @@ if /i "%~1"=="add" (
             echo Successfully added Sunshine directories to PATH
         ) else (
             echo Failed to add Sunshine directories to PATH
+            exit /b 1
         )
     ) else (
         echo No changes needed to PATH
     )
-    exit /b !ERRORLEVEL!
+    exit /b 0
 )
 
 rem Check if removing from path
@@ -103,11 +105,12 @@ if /i "%~1"=="remove" (
             echo Successfully removed Sunshine directories from PATH
         ) else (
             echo Failed to remove Sunshine directories from PATH
+            exit /b 1
         )
     ) else (
         echo No changes needed to PATH
     )
-    exit /b !ERRORLEVEL!
+    exit /b 0
 )
 
 echo Unknown parameter: %~1

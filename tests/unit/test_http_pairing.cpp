@@ -5,6 +5,7 @@
 
 // test includes
 #include "../tests_common.h"
+#include "../tests_log_checker.h"
 
 // standard includes
 #include <atomic>
@@ -510,6 +511,16 @@ namespace {
     std::chrono::milliseconds original_ping_timeout_;  ///< Configured client timeout restored after each test.
   };
 }  // namespace
+
+/**
+ * @brief Verify native pairing traces exclude handshake query values.
+ */
+TEST_F(PairingHttpHandlerTest, RequestLogOmitsSecrets) {
+  const auto response = request("/pair?uniqueid=log-check&clientchallenge=private-pair-query-value"sv);
+  ASSERT_NE(response.find("status_code="), std::string::npos);
+  EXPECT_TRUE(log_checker::line_contains("test_sunshine.log", "DESTINATION :: /pair"));
+  EXPECT_FALSE(log_checker::line_contains("test_sunshine.log", "private-pair-query-value"));
+}
 
 TEST_F(PairingHttpHandlerTest, ImmediateRequestsReturnExpectedStatus) {
   EXPECT_NE(request("/pair"sv).find("status_code=\"400\""), std::string::npos);

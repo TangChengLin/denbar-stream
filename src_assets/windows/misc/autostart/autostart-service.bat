@@ -1,4 +1,3 @@
 @echo off
-
-rem Set the service to auto-start
-sc config SunshineService start= auto
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0manage-service.ps1" -Action Verify
+exit /b %ERRORLEVEL%

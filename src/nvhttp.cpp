@@ -959,7 +959,7 @@ namespace nvhttp {
   };
 
   /**
-   * @brief Write req details to the log.
+   * @brief Trace the transport, method and route without recording pairing or stream keys.
    *
    * @param request HTTP request data from the client.
    */
@@ -969,18 +969,6 @@ namespace nvhttp {
 
     BOOST_LOG(debug) << "METHOD :: "sv << request->method;
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
-
-    for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << val;
-    }
-
-    BOOST_LOG(debug) << " [--] "sv;
-
-    for (auto &[name, val] : request->parse_query_string()) {
-      BOOST_LOG(debug) << name << " -- " << val;
-    }
-
-    BOOST_LOG(debug) << " [--] "sv;
   }
 
   /**
@@ -1350,14 +1338,27 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Find the single application whose lifecycle is managed independently of the client.
+   * @param refresh_catalog Read the configured catalog before examining the registered entry.
+   * @return Registered entry while holding the session lifecycle mutex, or null for other catalogs.
+   */
+  const proc::ctx_t *managed_app_entry(bool refresh_catalog) {
+    if (refresh_catalog) {
+      proc::refresh(config::stream.file_apps);
+    }
+    const auto &apps = proc::proc.get_apps();
+    return apps.size() == 1 && !apps.front().allow_client_quit ? &apps.front() : nullptr;
+  }
+
+  /**
    * @brief Build the GameStream application list response.
    *
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */
   void applist(resp_https_t response, req_https_t request) {
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
     print_req<SunshineHTTPS>(request);
-    proc::refresh(config::stream.file_apps);
 
     pt::ptree tree;
 
@@ -1371,6 +1372,12 @@ namespace nvhttp {
 
     auto &apps = tree.add_child("root", pt::ptree {});
 
+    const auto *managed = managed_app_entry(true);
+    if (config::stream.require_registered_app && !managed) {
+      apps.put("<xmlattr>.status_code", 503);
+      apps.put("<xmlattr>.status_message", "Managed application entry unavailable");
+      return;
+    }
     apps.put("<xmlattr>.status_code", 200);
 
     for (auto &proc : proc::proc.get_apps()) {
@@ -1483,7 +1490,18 @@ namespace nvhttp {
       return;
     }
 
-    auto appid = util::from_view(get_arg(args, "appid"));
+    const auto requested_app = get_arg(args, "appid");
+    const auto *managed = managed_app_entry(config::stream.require_registered_app);
+    if (managed || config::stream.require_registered_app) {
+      const auto parsed = denbar::protocol_integer(requested_app);
+      if (!managed || args.count("appid") != 1 || !parsed || *parsed <= 0 || managed->id != requested_app) {
+        tree.put("root.gamesession", 0);
+        tree.put("root.<xmlattr>.status_code", 404);
+        tree.put("root.<xmlattr>.status_message", "No matching managed application");
+        return;
+      }
+    }
+    const auto appid = util::from_view(requested_app);
 
     auto current_appid = proc::proc.running();
     if (current_appid > 0) {
@@ -1625,6 +1643,14 @@ namespace nvhttp {
       return;
     }
 
+    const auto *managed = managed_app_entry(config::stream.require_registered_app);
+    if ((managed || config::stream.require_registered_app) && (!managed || proc::proc.client_quit_allowed() || managed->id != std::to_string(current_appid))) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Running application does not match the managed entry");
+      return;
+    }
+
     auto args = request->parse_query_string();
     if (
       args.find("rikey"s) == std::end(args) ||
@@ -1724,7 +1750,7 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Check whether cel.
+   * @brief End the client's stream and apply the running application's quit policy.
    *
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
@@ -1761,7 +1787,7 @@ namespace nvhttp {
 
     rtsp_stream::terminate_sessions();
 
-    if (proc::proc.running() > 0) {
+    if (proc::proc.client_quit_allowed() && proc::proc.running() > 0) {
       proc::proc.terminate();
     }
 
@@ -2113,6 +2139,7 @@ namespace nvhttp {
           }
         };
         const auto host_audio = std::make_shared<bool>(false);
+        server->resource["^/applist$"]["GET"] = applist;
         server->resource["^/launch$"]["GET"] = [host_audio](auto response, auto request) {
           launch(*host_audio, response, request);
         };

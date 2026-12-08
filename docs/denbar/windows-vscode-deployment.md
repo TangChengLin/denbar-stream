@@ -78,12 +78,12 @@ manifest 记录实际编译进程序的源码、脏状态和依赖指纹，以�
 
 ## 部署到没有开发环境的 RTX 30/50 机器
 
-完整解压 Release ZIP，保留 `sunshine.exe`、`zlib1.dll`、`assets`、`tools`、`scripts`、许可证和文档。
+完整解压 Release ZIP，保留 `denbar-stream.exe`、`zlib1.dll`、`assets`、`tools`、`scripts`、许可证和文档。
 该机器无需安装 IDE、MSYS2、Qt、Node 或 Python 来运行当前一期 DDX/NVENC 路径；需要支持具体 GPU 的 Nvidia 驱动和有效 Windows 桌面。
 先在包根运行预检，`$package` 为实际解压目录，`$revision` 为该包实际的完整 40 位源码提交号（从产物指纹取得）：
 
 ```powershell
-$package = Read-Host '输入 sunshine.exe 所在的完整解压目录'
+$package = Read-Host '输入 denbar-stream.exe 所在的完整解压目录'
 $revision = Read-Host '输入随包 manifest 记录的完整 40 位 sourceCommit'
 powershell.exe -NoProfile -File .\tools\denbar\verify-install.ps1 -Mode Preflight -InstallRoot $package -PackageRevision $revision
 ```
@@ -95,40 +95,28 @@ powershell.exe -NoProfile -File .\tools\denbar\verify-install.ps1 -Mode Prefligh
 不转发自定义配置路径。主机应使用自己的账号、证书、私钥和配对状态；不要复制开发机的这些文件。
 若配置中含应用、证书或日志的绝对路径，必须调整为目标机器的实际路径。
 
-默认路径为：
-
-```text
-C:\Program Files\DenbarStream\sunshine.exe
-C:\Program Files\DenbarStream\config\sunshine.conf
-C:\Program Files\DenbarStream\config\denbar-profiles.json
-```
+受管安装默认在 `C:\Program Files\DenbarStream` 下建立独立的版本目录。`Status-Denbar.cmd` 返回当前部署记录；`denbar-stream.exe`、`tools\sunshinesvc.exe` 和本机 `config` 目录都在该版本目录内。
 
 前台命令指定其他 `sunshine.conf` 时，Denbar profile 位于那个文件的同目录；其他数据文件的默认路径并不会全部随之切换。
 主机管理入口是目标机器本地的 `https://localhost:47990`；客户端使用目标机器的局域网地址。
 
-## SYSTEM 服务的按需启动和停止
+## SYSTEM 服务的启动和停止
 
-新 ZIP 提供根目录安装、启动、停止、查询及恢复入口，完整说明见 [一键 SYSTEM 服务部署](windows-service.md)。
-新工具通过受保护的机器记录管理安装，不会自动接管本机先前手动登记的服务。
-
-需要控制管理员窗口及 UAC 安全桌面时，使用现有 `tools/sunshinesvc.exe` 服务启动器。
-服务名称固定为 `SunshineService`，设为 `Manual`（手动）时，不随 Windows 开机自动启动；
-启动后持续运行，关闭浏览器管理页面不会停止服务。
-首次部署应先备份完整配置，将完整包和配置部署到普通用户不可修改的受保护目录，再注册服务。
+受管 ZIP 将 `denbar-stream` 注册为自动启动的 LocalSystem 服务，SCM ImagePath 指向 `tools/sunshinesvc.exe`。包装器在活动控制台单独启动媒体进程 `denbar-stream.exe`。待迁移的旧版本、按局网络放行、升级与回退操作见[一键 SYSTEM 服务部署](windows-service.md)。
 
 安装完成后，在管理员 PowerShell 中按需启动、查询和停止：
 
 ```powershell
-Start-Service -Name SunshineService
-Get-Service -Name SunshineService | Select-Object Name, Status, StartType
+Start-Service -Name denbar-stream
+Get-Service -Name denbar-stream | Select-Object Name, Status, StartType
 # 先正常结束客户端串流，再停止服务。
-Stop-Service -Name SunshineService
+Stop-Service -Name denbar-stream
 ```
 
-程序还提供 `--shortcut` 入口。例如，本机批准的版本目录为：
+程序还提供 `--shortcut` 入口。可从当前受管版本目录运行：
 
 ```powershell
-& 'C:\Program Files\DenbarStream\8e0f9b4b\sunshine.exe' --shortcut
+.\denbar-stream.exe --shortcut
 ```
 
 该入口在服务未启动时请求 Windows 提权并启动服务，服务已运行时不会额外启动普通 Sunshine 实例。

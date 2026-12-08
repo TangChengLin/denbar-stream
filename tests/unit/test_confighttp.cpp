@@ -9,6 +9,7 @@
 
 // test includes
 #include "../tests_common.h"
+#include "../tests_log_checker.h"
 
 // standard includes
 #include <array>
@@ -22,6 +23,9 @@
 #include <utility>
 
 // lib includes
+#include <boost/dll/runtime_symbol_info.hpp>
+#include <boost/interprocess/sync/file_lock.hpp>
+#include <boost/interprocess/sync/scoped_lock.hpp>
 #include <Simple-Web-Server/client_https.hpp>
 #include <Simple-Web-Server/crypto.hpp>
 #include <Simple-Web-Server/server_https.hpp>
@@ -31,9 +35,11 @@
 #include <src/confighttp.h>
 #include <src/crypto.h>
 #include <src/denbar/host.h>
+#include <src/globals.h>
 #include <src/httpcommon.h>
 #include <src/network.h>
 #include <src/nvhttp.h>
+#include <src/process.h>
 #include <src/utility.h>
 
 #ifdef SUNSHINE_BUILD_PORTAL
@@ -348,6 +354,8 @@ protected:
     server->resource["^/api/denbar/profiles/apply$"]["POST"] = confighttp::applyDenbarProfile;
     server->resource["^/api/denbar/host-profile$"]["GET"] = confighttp::exportDenbarHostProfile;
     server->resource["^/api/denbar/diagnostics$"]["GET"] = confighttp::getDenbarDiagnostics;
+    server->resource["^/api/clients/unpair-all$"]["POST"] = confighttp::unpairAll;
+    server->resource["^/api/apps/close$"]["POST"] = confighttp::closeApp;
     server->resource["^/api/config$"]["POST"] = confighttp::saveConfig;
     server->resource["^/api/config$"]["GET"] = confighttp::getConfig;
     server->default_resource["GET"] = confighttp::getFallbackPage;
@@ -623,6 +631,28 @@ TEST_F(ConfigHttpTest, PairingMutationsRejectCrossOriginRestRequestsWithoutCsrfT
   EXPECT_EQ(delete_response->status_code, "400 Bad Request");
   EXPECT_TRUE(delete_response->content.string().contains("Missing CSRF token"));
   EXPECT_EQ(nvhttp::get_pending_pairings().size(), 1);
+}
+
+/**
+ * @brief Trace the management route without storing credentials or query values.
+ */
+TEST_F(ConfigHttpTest, PairingRequestLogOmitsSecrets) {
+  SimpleWeb::CaseInsensitiveMultimap headers {
+    {"Authorization", create_auth_header("testuser", "testpass")},
+    {"Content-Type", "application/json"},
+    {"X-CSRF-Token", "private-management-header-value"},
+  };
+  const auto response = client->request("GET", "/pairing-test?token=private-management-query-value", "", headers);
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_TRUE(log_checker::line_contains("test_sunshine.log", "DESTINATION :: /pairing-test"));
+  EXPECT_FALSE(log_checker::line_contains("test_sunshine.log", "private-management-header-value"));
+  EXPECT_FALSE(log_checker::line_contains("test_sunshine.log", "private-management-query-value"));
+
+  headers.erase("X-CSRF-Token");
+  headers.emplace("Referer", "https://untrusted.example/page?signature=private-referrer-query-value");
+  const auto blocked = client->request("POST", "/pairing-test", "{}", headers);
+  EXPECT_EQ(blocked->status_code, "400 Bad Request");
+  EXPECT_FALSE(log_checker::line_contains("test_sunshine.log", "private-referrer-query-value"));
 }
 
 TEST_F(ConfigHttpTest, PairingRestApiListsAuthenticatedPendingRequests) {
@@ -948,6 +978,69 @@ TEST_F(ConfigHttpTest, CheckContentTypeWithCharset) {
 
   const std::string body = response->content.string();
   ASSERT_EQ(body, "content-type-valid");
+}
+
+/**
+ * @brief Exercise the production management HTTPS routes over both loopbacks with a dedicated IPv6 media address.
+ */
+TEST_F(ConfigHttpTest, LocalManagementAcceptsBothLoopbacksWithIPv6Media) {
+  using boost::asio::ip::tcp;
+  boost::asio::io_context io;
+  boost::system::error_code ec;
+  tcp::socket ipv6_probe {io};
+  ipv6_probe.open(tcp::v6(), ec);
+  if (!ec) {
+    ipv6_probe.bind({boost::asio::ip::address_v6::loopback(), 0}, ec);
+  }
+  if (ec) {
+    GTEST_SKIP() << "IPv6 loopback unavailable: " << ec.message();
+  }
+
+  server->stop();
+  server_thread.join();
+  server.reset();
+  const auto original_sunshine = config::sunshine;
+  const auto original_nvhttp = config::nvhttp;
+  const auto original_mail = std::exchange(mail::man, std::make_shared<safe::mail_raw_t>());
+  const auto restore = util::fail_guard([&] {
+    mail::man = original_mail;
+    config::sunshine = original_sunshine;
+    config::nvhttp = original_nvhttp;
+  });
+  config::sunshine.port = port - confighttp::PORT_HTTPS;
+  config::sunshine.address_family = "both";
+  config::sunshine.bind_address = "2001:db8::1";
+  config::nvhttp.origin_web_ui_allowed = "pc";
+  config::nvhttp.cert = cert_file.string();
+  config::nvhttp.pkey = key_file.string();
+  const auto shutdown = mail::man->event<bool>(mail::shutdown);
+  std::jthread listener {confighttp::start};
+  const auto stop = util::fail_guard([&] {
+    shutdown->raise(true);
+    listener.join();
+  });
+
+  const tcp::endpoint ipv4 {boost::asio::ip::address_v4::loopback(), port};
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  do {
+    tcp::socket probe {io};
+    probe.connect(ipv4, ec);
+    if (!ec || shutdown->peek()) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  } while (std::chrono::steady_clock::now() < deadline);
+  ASSERT_FALSE(ec) << ec.message();
+
+  const SimpleWeb::CaseInsensitiveMultimap headers {{"Authorization", create_auth_header("testuser", "testpass")}};
+  for (const auto *host : {"127.0.0.1", "[::1]"}) {
+    SCOPED_TRACE(host);
+    SimpleWeb::Client<SimpleWeb::HTTPS> local_client(std::format("{}:{}", host, port), false);
+    local_client.config.timeout = 5;
+    const auto response = local_client.request("GET", "/api/csrf-token", "", headers);
+    ASSERT_EQ(response->status_code, "200 OK");
+    EXPECT_FALSE(nlohmann::json::parse(response->content.string()).at("csrf_token").get<std::string>().empty());
+  }
 }
 
 // Test: CSRF token generation
@@ -2154,6 +2247,69 @@ protected:
     return nlohmann::json {{"expectedRevision", revision}, {"profile", profile}}.dump();
   }
 };
+
+TEST_F(DenbarConfigHttpTest, RevokingAllClientsPreservesTheCloudAppUntilExplicitClose) {
+  const auto apps_file = test_web_dir / "apps.json";
+  const auto directory = test_web_dir / boost::filesystem::unique_path("game-save-%%%%-%%%%").string();
+  ASSERT_TRUE(std::filesystem::create_directory(directory));
+  const auto lock_file = (directory / "writer.lock").string();
+  ASSERT_TRUE(std::ofstream(lock_file).good());
+  boost::interprocess::file_lock lifetime(lock_file.c_str());
+  boost::interprocess::scoped_lock observer(lifetime, boost::interprocess::defer_lock);
+  const auto command = std::format("\"{}\" --denbar-game-save-fixture", boost::dll::program_location().string());
+  std::ofstream(apps_file) << nlohmann::json {
+    {"env", nlohmann::json::object()},
+    {"apps", nlohmann::json::array({{{"name", "Cloud"}, {"cmd", command}, {"working-dir", directory.string()}, {"allow-client-quit", false}, {"auto-detach", false}, {"wait-all", true}, {"exit-timeout", 0}}, {{"name", "Desktop"}}})}
+  };
+  const auto wait_for = [](auto predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!predicate()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    return true;
+  };
+  auto parsed = proc::parse(apps_file.string());
+  ASSERT_TRUE(parsed);
+  auto previous = std::move(proc::proc);
+  proc::proc = std::move(*parsed);
+  const auto old_state = config::nvhttp.file_state;
+  config::nvhttp.file_state = (test_web_dir / "state.json").string();
+  const auto restore = util::fail_guard([&] {
+    config::nvhttp.file_state = old_state;
+    proc::proc.terminate();
+    proc::proc = std::move(previous);
+  });
+  for (const auto &app : proc::proc.get_apps()) {
+    SCOPED_TRACE(app.name);
+    const int id = std::stoi(app.id);
+    ASSERT_EQ(proc::proc.execute(id, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+    if (app.name == "Cloud") {
+      ASSERT_TRUE(wait_for([&] {
+        return read_test_file(directory / "save.dat") == "started";
+      }));
+      ASSERT_FALSE(observer.try_lock());
+    }
+    const auto revoked = client->request("POST", "/api/clients/unpair-all", "", headers());
+    ASSERT_TRUE(nlohmann::json::parse(revoked->content.string()).at("status").get<bool>());
+    if (app.name == "Cloud") {
+      EXPECT_EQ(proc::proc.running(), id);
+      ASSERT_TRUE(std::ofstream(directory / "finish-save").good());
+      ASSERT_TRUE(wait_for([&] {
+        return read_test_file(directory / "save.dat") == "started-committed";
+      }));
+      ASSERT_FALSE(observer.try_lock());
+      const auto closed = client->request("POST", "/api/apps/close", "", headers());
+      ASSERT_TRUE(nlohmann::json::parse(closed->content.string()).at("status").get<bool>());
+      EXPECT_TRUE(wait_for([&] {
+        return observer.try_lock();
+      }));
+    }
+    EXPECT_EQ(proc::proc.running(), 0);
+  }
+}
 
 TEST_F(DenbarConfigHttpTest, AuthenticationAndCsrfFailuresNeverWriteOrRestart) {
   const auto before = read_test_file(profile_path);

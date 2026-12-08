@@ -1,11 +1,6 @@
 @echo off
-
-rem Get sunshine root directory
-for %%I in ("%~dp0\..") do set "ROOT_DIR=%%~fI"
-
-set RULE_NAME=Sunshine
-set PROGRAM_BIN="%ROOT_DIR%\sunshine.exe"
-
-rem Add the rule
-netsh advfirewall firewall add rule name=%RULE_NAME% dir=in action=allow protocol=tcp program=%PROGRAM_BIN% enable=yes
-netsh advfirewall firewall add rule name=%RULE_NAME% dir=in action=allow protocol=udp program=%PROGRAM_BIN% enable=yes
+setlocal
+set "port=%~1"
+if not defined port set "port=47989"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0set-firewall-rules.ps1" -Action Install -Port "%port%"
+exit /b %ERRORLEVEL%

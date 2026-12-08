@@ -1,0 +1,11 @@
+// The installer supplies the target as data. Only package-owned code is executed.
+function CheckInstallTarget() {
+    var shell = new ActiveXObject("WScript.Shell");
+    var env = shell.Environment("Process");
+    env.Item("DENBAR_MSI_INSTALL_ROOT") = Session.Property("INSTALL_ROOT");
+    var removing = Session.Property("Installed") && Session.Property("REMOVE") === "ALL" && !Session.Property("REINSTALL");
+    env.Item("DENBAR_MSI_ALLOW_RUNNING") = removing ? "1" : "0";
+    var powershell = Session.Property("System64Folder") + "WindowsPowerShell\\v1.0\\powershell.exe";
+    var result = shell.Run('"' + powershell + '" -NoProfile -NonInteractive -EncodedCommand @COMMAND@', 0, true);
+    return result === 0 ? 1 : 3;
+}

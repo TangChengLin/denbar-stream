@@ -19,66 +19,61 @@ set(WIX_BUILD_DIRECTORY "${CPACK_PACKAGE_DIRECTORY}/_CPack_Packages/win64/WIX")
 set(WIX_TOOL_PATH "${CMAKE_BINARY_DIR}/.wix")
 file(MAKE_DIRECTORY ${WIX_TOOL_PATH})
 
-# Install WiX locally using dotnet
-execute_process(
-        COMMAND ${DOTNET_EXECUTABLE} tool install --tool-path ${WIX_TOOL_PATH} wix --version ${WIX_VERSION}
-        ERROR_VARIABLE WIX_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_INSTALL_RESULT
-)
-
-if(NOT WIX_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX tools locally.
-     WiX packaging may not work correctly, error: ${WIX_INSTALL_OUTPUT}")
+# A configured build can be regenerated offline when the pinned tool is present.
+set(_wix_exe "${WIX_TOOL_PATH}/wix.exe")
+if(EXISTS "${_wix_exe}")
+    execute_process(COMMAND "${_wix_exe}" --version
+            OUTPUT_VARIABLE _wix_installed_version OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+    string(REGEX REPLACE "[+].*$" "" _wix_installed_version "${_wix_installed_version}")
+endif()
+if(NOT _wix_installed_version STREQUAL WIX_VERSION)
+    execute_process(COMMAND "${DOTNET_EXECUTABLE}" tool install --tool-path "${WIX_TOOL_PATH}"
+                    wix --version "${WIX_VERSION}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
-# Install WiX UI Extension
-execute_process(
-        COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.UI.wixext/${WIX_UI_VERSION}
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        ERROR_VARIABLE WIX_UI_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_UI_INSTALL_RESULT
-)
-
-if(NOT WIX_UI_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX UI extension, error: ${WIX_UI_INSTALL_OUTPUT}")
-endif()
-
-# Install WiX Util Extension
-execute_process(
-        COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.Util.wixext/${WIX_UI_VERSION}
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        ERROR_VARIABLE WIX_UTIL_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_UTIL_INSTALL_RESULT
-)
-
-if(NOT WIX_UTIL_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX Util extension, error: ${WIX_UTIL_INSTALL_OUTPUT}")
-endif()
+# CPack automatically enables the UI extension. Use its symbolic name here
+# too, so WiX loads each extension only once.
+set(CPACK_WIX_EXTENSIONS WixToolset.UI.wixext WixToolset.Util.wixext)
+foreach(extension IN LISTS CPACK_WIX_EXTENSIONS)
+    set(_extension_dll "${WIX_TOOL_PATH}/extensions/${extension}/${WIX_UI_VERSION}/wixext4/${extension}.dll")
+    if(NOT EXISTS "${_extension_dll}")
+        execute_process(COMMAND "${_wix_exe}" extension add "${extension}/${WIX_UI_VERSION}"
+                WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+endforeach()
 
 # Set WiX-specific variables
 set(CPACK_WIX_ROOT "${WIX_TOOL_PATH}")
-set(CPACK_WIX_UPGRADE_GUID "512A3D1B-BE16-401B-A0D1-59BBA3942FB8")
+set(CPACK_DENBAR_MANIFEST_SCRIPT "${CMAKE_BINARY_DIR}/denbar_package_manifest.cmake")
+# Keep the Denbar installer in its own MSI upgrade family.
+set(CPACK_WIX_UPGRADE_GUID "71DBC37C-6A4E-42A2-A69E-C595EC55CE3D")
 
 # Installer metadata
 set(CPACK_WIX_HELP_LINK "https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2getting__started.html")
 set(CPACK_WIX_PRODUCT_ICON "${SUNSHINE_ICON_PATH}")
 set(CPACK_WIX_PRODUCT_URL "${CMAKE_PROJECT_HOMEPAGE_URL}")
-set(CPACK_WIX_PROGRAM_MENU_FOLDER "LizardByte")
+set(CPACK_WIX_PROGRAM_MENU_FOLDER "Denbar")
 # Force package files to replace existing files when switching between release
 # and PR builds, regardless of their embedded file versions.
 # https://learn.microsoft.com/en-us/windows/win32/msi/reinstallmode
 set(CPACK_WIX_PROPERTY_REINSTALLMODE "amus")
-
-set(CPACK_WIX_EXTENSIONS
-        "WixToolset.UI.wixext"
-        "WixToolset.Util.wixext"
-)
 
 message(STATUS "cpack package directory: ${CPACK_PACKAGE_DIRECTORY}")
 
 # copy custom wxs files to the build directory
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/wix_resources/"
         DESTINATION "${WIX_BUILD_PARENT_DIRECTORY}/")
+
+set(_wix_resources "${CMAKE_CURRENT_LIST_DIR}/wix_resources")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${_wix_resources}/embed-preflight.ps1" "${_wix_resources}/install-preflight.js.in"
+        "${PROJECT_SOURCE_DIR}/src_assets/windows/misc/service/install-preflight.ps1"
+        "${PROJECT_SOURCE_DIR}/tools/denbar/service-core.ps1" "${PROJECT_SOURCE_DIR}/tools/denbar/service-runtime.ps1")
+execute_process(COMMAND "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
+        -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${_wix_resources}/embed-preflight.ps1"
+        -SourceRoot "${PROJECT_SOURCE_DIR}" -Output "${WIX_BUILD_PARENT_DIRECTORY}/install-preflight.js"
+        COMMAND_ERROR_IS_FATAL ANY)
 
 set(CPACK_WIX_EXTRA_SOURCES
         "${WIX_BUILD_PARENT_DIRECTORY}/sunshine-installer.wxs"

@@ -14,6 +14,24 @@ param(
     [string]$ConfigBackupPath
 )
 
+. (Join-Path $PSScriptRoot 'service-runtime.ps1')
+
+function Test-DenbarObservedFirewall($Inventory,[string]$TargetExecutable) {
+    <# .SYNOPSIS Match effective inbound Windows rules to the six streaming ports and loopback management policy. #>
+    $expected = Get-DenbarWindowsRuleSpecs @{schemaVersion=2;basePort=[int]$Inventory.basePort}
+    $actual = @($Inventory.firewall | Where-Object { $_.program -ieq $TargetExecutable -and $_.enabled -eq 'True' -and $_.direction -eq 'Inbound' })
+    if ($actual.Count -ne $expected.Count) { return $false }
+    foreach ($spec in $expected) {
+        $rule = @($actual | Where-Object { $_.protocol -eq $spec.Protocol -and $_.action -eq $spec.Action -and $_.profile -eq $spec.Profile })
+        if ($rule.Count -ne 1) { return $false }
+        $ports = @($rule[0].ports | ForEach-Object { [string]$_ } | Sort-Object)
+        $remote = @($rule[0].remote | Sort-Object)
+        $expectedPorts = @($spec.LocalPort | ForEach-Object { [string]$_ } | Sort-Object)
+        if (($ports -join ',') -ne ($expectedPorts -join ',') -or ($remote -join ',') -ne (($spec.RemoteAddress | Sort-Object) -join ',')) { return $false }
+    }
+    return $true
+}
+
 function Test-DenbarInventory {
     <#
     .SYNOPSIS
@@ -21,7 +39,7 @@ function Test-DenbarInventory {
     .PARAMETER Inventory
     Observed data including explicit probe errors; unknown ownership fails closed.
     .PARAMETER TargetExecutable
-    Absolute expected sunshine.exe path.
+    Absolute expected denbar-stream.exe path.
     .PARAMETER CheckMode
     Preflight rejects any existing service or occupied port; Installed checks ownership.
     #>
@@ -32,14 +50,14 @@ function Test-DenbarInventory {
     foreach ($service in @($Inventory.services)) {
         if ($CheckMode -eq 'Preflight') {
             $problems.Add(@{ code = 'existingService'; message = 'An existing Sunshine service must be handled before installation.' })
-        } elseif ($service.name -ne 'SunshineService' -or $service.executable -ine (Join-Path (Split-Path $TargetExecutable) 'tools\sunshinesvc.exe')) {
+        } elseif ($service.name -ne 'denbar-stream' -or $service.displayName -ne 'denbar-stream' -or $service.account -ne 'LocalSystem' -or $service.startMode -ne 'Auto' -or $service.executable -ine (Join-Path (Split-Path $TargetExecutable) 'tools\sunshinesvc.exe')) {
             $problems.Add(@{ code = 'foreignService'; message = 'Service ownership does not match the target package.' })
         } elseif ($service.state -ne 'Running') {
             $problems.Add(@{ code = 'serviceNotRunning'; message = 'The target service is not running.' })
         }
     }
     if ($CheckMode -eq 'Installed' -and @($Inventory.services).Count -ne 1) {
-        $problems.Add(@{ code = 'serviceCount'; message = 'Exactly one target SunshineService is required.' })
+        $problems.Add(@{ code = 'serviceCount'; message = 'Exactly one target denbar-stream service is required.' })
     }
     foreach ($listener in @($Inventory.listeners)) {
         if ($CheckMode -eq 'Preflight' -or [string]::IsNullOrEmpty($listener.executable) -or $listener.executable -ine $TargetExecutable) {
@@ -50,12 +68,15 @@ function Test-DenbarInventory {
         $problems.Add(@{ code = 'portConflict'; message = 'A required port is occupied or its owner cannot be verified.' })
     }
     if ($CheckMode -eq 'Installed') {
+        if (-not (Test-DenbarObservedFirewall $Inventory $TargetExecutable)) {
+            $problems.Add(@{ code = 'firewallPolicy'; message = 'Expected routed media allows and remote management block were not verified.' })
+        }
         $owned = @($Inventory.listeners | Where-Object { $_.executable -ieq $TargetExecutable })
         $owners = @($owned | ForEach-Object { $_.processId } | Sort-Object -Unique)
         if ($owners.Count -gt 1) {
             $problems.Add(@{ code = 'multipleServerProcesses'; message = 'Required ports belong to more than one server process.' })
         }
-        $serviceIds = @($Inventory.services | Where-Object { $_.name -eq 'SunshineService' } | ForEach-Object { $_.processId })
+        $serviceIds = @($Inventory.services | Where-Object { $_.name -eq 'denbar-stream' } | ForEach-Object { $_.processId })
         foreach ($listener in $owned) {
             if (-not $listener.processId -or -not $listener.parentProcessId -or $listener.parentProcessId -notin $serviceIds) {
                 $problems.Add(@{ code = 'serviceProcessMismatch'; message = 'The listener is not a verified child of the target service.' })
@@ -118,7 +139,7 @@ function Invoke-DenbarInstallVerification {
     $firewall = $null
     $backupInfo = $null
     $binaryHash = $null
-    $target = Join-Path ([IO.Path]::GetFullPath($Root)) 'sunshine.exe'
+    $target = Join-Path ([IO.Path]::GetFullPath($Root)) 'denbar-stream.exe'
     $tcpPorts = @(($Port - 5), $Port, ($Port + 1), ($Port + 21))
     $udpPorts = @(($Port + 9), ($Port + 10), ($Port + 11))
     try {
@@ -126,8 +147,8 @@ function Invoke-DenbarInstallVerification {
         $binaryHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
     } catch { $errorsFound.Add(@{ code = 'packageEvidence'; message = $_.Exception.Message }) }
     try {
-        $services = @(Get-CimInstance Win32_Service -Filter "Name='SunshineService' OR Name='sunshinesvc'" -ErrorAction Stop | ForEach-Object {
-            @{ name = $_.Name; state = $_.State; startMode = $_.StartMode; executable = Get-DenbarServiceExecutable $_.PathName; processId = $_.ProcessId }
+        $services = @(Get-CimInstance Win32_Service -Filter "Name='denbar-stream' OR Name='SunshineService' OR Name='sunshinesvc'" -ErrorAction Stop | ForEach-Object {
+            @{ name = $_.Name; displayName = $_.DisplayName; account = $_.StartName; state = $_.State; startMode = $_.StartMode; executable = Get-DenbarServiceExecutable $_.PathName; processId = $_.ProcessId }
         })
     } catch { $errorsFound.Add(@{ code = 'serviceProbe'; message = 'Service inventory could not be read.' }) }
     try {
@@ -152,10 +173,13 @@ function Invoke-DenbarInstallVerification {
         }
     } catch { $errorsFound.Add(@{ code = 'driverProbe'; message = 'Input driver inventory is unknown.' }) }
     try {
-        $firewall = @(Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.DisplayName -eq 'Sunshine' } | ForEach-Object {
+        $firewall = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop | Where-Object { $_.Name -like 'Denbar-*-TCP' -or $_.Name -like 'Denbar-*-UDP' -or $_.Name -like 'Denbar-*-Management' -or $_.DisplayName -in @('denbar-stream','Sunshine') } | ForEach-Object {
             $rule = $_
             Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop | ForEach-Object {
-                @{ program = $_.Program; enabled = [string]$rule.Enabled; action = [string]$rule.Action; profile = [string]$rule.Profile }
+                $ports = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+                $addresses = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+                @{ program=$_.Program; enabled=[string]$rule.Enabled; direction=[string]$rule.Direction; action=[string]$rule.Action; profile=[string]$rule.Profile;
+                   protocol=[string]$ports.Protocol; ports=@($ports.LocalPort); remote=@($addresses.RemoteAddress) }
             }
         })
     } catch { $errorsFound.Add(@{ code = 'firewallProbe'; message = 'Firewall program ownership is unknown.' }) }
@@ -164,7 +188,7 @@ function Invoke-DenbarInstallVerification {
             $backupInfo = Get-DenbarBackupEvidence $Backup
         } catch { $errorsFound.Add(@{ code = 'backupEvidence'; message = $_.Exception.Message }) }
     }
-    $inventory = @{ services = $services; listeners = @($listeners.ToArray()); requiredTcpPorts = $tcpPorts; errors = @($errorsFound.ToArray()) }
+    $inventory = @{ services = $services; firewall = $firewall; basePort = $Port; listeners = @($listeners.ToArray()); requiredTcpPorts = $tcpPorts; errors = @($errorsFound.ToArray()) }
     $evaluation = Test-DenbarInventory $inventory $target $CheckMode
     return [ordered]@{
         schemaVersion = 1; mode = $CheckMode; packageRevision = $Revision; binarySha256 = $binaryHash

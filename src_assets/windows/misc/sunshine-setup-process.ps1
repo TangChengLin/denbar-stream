@@ -86,6 +86,54 @@ function Invoke-RedirectedProcess {
     return Start-Process @startProcessParameters
 }
 
+## @brief Preserve local state while migrating a native installer to the managed image policy.
+# @param RootDir Protected directory containing the installed streaming executable.
+# @return Retained base port for the service and firewall.
+function Initialize-DenbarInstallerImage([string]$RootDir) {
+    $root = Get-DenbarPath $RootDir
+    $config = Get-DenbarPath (Join-Path $root 'config')
+    [IO.Directory]::CreateDirectory($config) | Out-Null
+    Set-DenbarWindowsProtection $config $true
+    foreach ($name in @('sunshine.conf','apps.json','sunshine_state.json','credentials','covers')) {
+        $source = Get-DenbarPath (Join-Path $root $name)
+        if (!(Test-Path -LiteralPath $source)) { continue }
+        $target = Get-DenbarPath (Join-Path $config $name)
+        Set-DenbarWindowsProtection $source $true
+        if (!(Test-Path -LiteralPath $target)) {
+            if (!(Test-DenbarWithin $source $root) -or !(Test-DenbarWithin $target $config)) { throw 'Legacy migration escaped the installation directory.' }
+            Move-Item -LiteralPath $source -Destination $target -ErrorAction Stop
+        }
+    }
+    $retained = Get-DenbarConfiguration $config -Preview
+    if (!(Test-DenbarServiceImage $config)) {
+        # These are the only files replaced by the image helper. Keep original
+        # bytes in private storage across native package upgrades.
+        $names = @('sunshine.conf','apps.json','denbar-profiles.json') | Where-Object { [IO.File]::Exists((Join-Path $config $_)) }
+        if ($names) {
+            $backups = Get-DenbarPath (Join-Path $root 'backups')
+            [IO.Directory]::CreateDirectory($backups) | Out-Null
+            Set-DenbarWindowsProtection $backups $true $false
+            $backup = Join-Path $backups ([guid]::NewGuid().ToString('N'))
+            [IO.Directory]::CreateDirectory($backup) | Out-Null
+            Set-DenbarWindowsProtection $backup $true
+            foreach ($name in $names) { [IO.File]::Copy((Join-Path $config $name),(Join-Path $backup $name)) }
+        }
+        Set-DenbarServiceImage $config
+    }
+    return $retained.port
+}
+
+## @brief Run an installed setup component and propagate any failure.
+# @param ScriptPath Installed batch file.
+# @param Arguments Arguments supplied by the installer.
+function Invoke-DenbarSetupStep([string]$ScriptPath,[string]$Arguments) {
+    if (!(Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
+        throw ('Required installer component is missing: '+$ScriptPath)
+    }
+    $status = Invoke-ScriptIfExist -ScriptPath $ScriptPath -Arguments $Arguments
+    if ($status -ne 0) { throw ('Installer component failed ('+$status+'): '+$ScriptPath) }
+}
+
 # Execute an executable if it exists and route its output through the setup logger.
 function Invoke-ExecutableIfExist {
     <#
@@ -207,7 +255,7 @@ function Invoke-ScriptIfExist {
         -FailureTarget $ScriptPath
 }
 
-# Execute sunshine.exe with arguments if it exists.
+# Execute denbar-stream.exe with arguments if it exists.
 function Invoke-SunshineIfExist {
     <#
     .SYNOPSIS
@@ -228,7 +276,7 @@ function Invoke-SunshineIfExist {
         [string]$Emoji = "🔧"
     )
 
-    $SunshinePath = Join-Path $RootDir "sunshine.exe"
+    $SunshinePath = Join-Path $RootDir "denbar-stream.exe"
     return Invoke-ExecutableIfExist `
         -ExecutablePath $SunshinePath `
         -Arguments $Arguments `

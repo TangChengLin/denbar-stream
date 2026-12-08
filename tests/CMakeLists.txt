@@ -212,6 +212,7 @@ set(INTEGRATION_TEST_FILES
     "src_assets/common/assets/web/configs/tabs/Inputs.vue"
     "src_assets/linux/misc/60-sunshine.conf"
     "src_assets/linux/misc/60-sunshine.rules"
+    "src_assets/windows/assets/apps.json"
     "tests/scripts/test_additional_install.sh"
 )
 

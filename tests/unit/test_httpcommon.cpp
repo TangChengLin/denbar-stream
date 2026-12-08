@@ -4,6 +4,10 @@
  */
 // test includes
 #include "../tests_common.h"
+#include "../tests_log_checker.h"
+
+// standard includes
+#include <filesystem>
 
 // lib includes
 #include <curl/curl.h>
@@ -46,6 +50,17 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 struct DownloadFileTest: BaseTest, testing::WithParamInterface<std::tuple<std::string, std::string>> {};
+
+/**
+ * @brief Download failures must not put a URL's signed query into support logs.
+ */
+TEST(DownloadLoggingTest, OmitsSignedUrlOnFailure) {
+  const auto path = platf::appdata() / "tests" / "denbar-download-failure.tmp";
+  EXPECT_FALSE(http::download_file("unsupported://example.invalid/file?sig=private-download-query-value", path.string()));
+  std::filesystem::remove(path);
+  EXPECT_TRUE(log_checker::line_contains("test_sunshine.log", "Couldn't download"));
+  EXPECT_FALSE(log_checker::line_contains("test_sunshine.log", "private-download-query-value"));
+}
 
 TEST_P(DownloadFileTest, Run) {
   const auto &[url, filename] = GetParam();

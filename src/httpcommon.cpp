@@ -203,7 +203,7 @@ namespace http {
   }
 
   /**
-   * @brief Send a static file response for a Web UI request.
+   * @brief Download a file and report transport errors without logging credentials in the URL.
    */
   bool download_file(const std::string &url, const std::string &file, long ssl_version) {
     CURL *curl = curl_easy_init();
@@ -232,7 +232,7 @@ namespace http {
 
     CURLcode result = curl_easy_perform(curl);
     if (result != CURLE_OK) {
-      BOOST_LOG(error) << "Couldn't download ["sv << url << ", code:" << result << ']';
+      BOOST_LOG(error) << "Couldn't download file: "sv << curl_easy_strerror(result);
     }
 
     curl_easy_cleanup(curl);

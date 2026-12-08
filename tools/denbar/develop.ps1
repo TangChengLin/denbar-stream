@@ -47,7 +47,7 @@ function Test-DenbarStage {
 
 function Assert-DenbarIdle {
     <# .SYNOPSIS Reject another host or occupied default TCP/UDP ports before local startup. #>
-    $servers = @(Get-CimInstance Win32_Process -Filter "Name = 'sunshine.exe'")
+    $servers = @(Get-CimInstance Win32_Process -Filter "Name = 'denbar-stream.exe' OR Name = 'sunshine.exe'")
     $tcp = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -in @(47984,47989,47990,48010) })
     $udp = @(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $_.LocalPort -in @(47998,47999,48000) })
     if ($servers.Count -or $tcp.Count -or $udp.Count) { throw 'A host or required TCP/UDP port is already active. Keep the current instance; stop it explicitly before starting another.' }
@@ -145,8 +145,8 @@ try {
         }
         Write-Output ('Verified local deployment: ' + $stage)
         if ($Action -eq 'Stage') { return }
-        $executables = @(Get-ChildItem -LiteralPath $stage -Filter sunshine.exe -Recurse -File)
-        if ($executables.Count -ne 1) { throw 'The staged package must contain exactly one sunshine.exe.' }
+        $executables = @(Get-ChildItem -LiteralPath $stage -Filter denbar-stream.exe -Recurse -File)
+        if ($executables.Count -ne 1) { throw 'The staged package must contain exactly one denbar-stream.exe.' }
         if (-not $ConfigPath) {
             $data = Join-Path $build 'local-runtime'
             [IO.Directory]::CreateDirectory((Join-Path $data 'credentials')) | Out-Null

@@ -1,4 +1,7 @@
 # windows specific packaging
+set(CPACK_PACKAGE_NAME "denbar-stream")
+set(CPACK_PACKAGE_FILE_NAME "denbar-stream")
+set(CPACK_PACKAGE_VENDOR "${SUNSHINE_PUBLISHER_NAME}")
 install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
 
 # Keep operational verification and public contracts with the Windows package.
@@ -81,16 +84,17 @@ set(CPACK_PACKAGE_INSTALL_DIRECTORY "${CPACK_PACKAGE_NAME}")
 set(CPACK_COMPONENT_GROUP_CORE_EXPANDED true)
 
 # sunshine binary
-set(CPACK_COMPONENT_APPLICATION_DISPLAY_NAME "${CMAKE_PROJECT_NAME}")
-set(CPACK_COMPONENT_APPLICATION_DESCRIPTION "${CMAKE_PROJECT_NAME} main application and required components.")
+set(CPACK_COMPONENT_APPLICATION_DISPLAY_NAME "${CPACK_PACKAGE_NAME}")
+set(CPACK_COMPONENT_APPLICATION_DESCRIPTION "Streaming service and desktop media process.")
 set(CPACK_COMPONENT_APPLICATION_GROUP "Core")
 set(CPACK_COMPONENT_APPLICATION_REQUIRED true)
 set(CPACK_COMPONENT_APPLICATION_DEPENDS assets)
 
 # service auto-start script
 set(CPACK_COMPONENT_AUTOSTART_DISPLAY_NAME "Launch on Startup")
-set(CPACK_COMPONENT_AUTOSTART_DESCRIPTION "If enabled, launches Sunshine automatically on system startup.")
+set(CPACK_COMPONENT_AUTOSTART_DESCRIPTION "Starts denbar-stream when Windows starts.")
 set(CPACK_COMPONENT_AUTOSTART_GROUP "Core")
+set(CPACK_COMPONENT_AUTOSTART_REQUIRED true)
 
 # assets
 set(CPACK_COMPONENT_ASSETS_DISPLAY_NAME "Required Assets")
@@ -112,6 +116,7 @@ set(CPACK_COMPONENT_DXGI_GROUP "Tools")
 set(CPACK_COMPONENT_FIREWALL_DISPLAY_NAME "Add Firewall Exclusions")
 set(CPACK_COMPONENT_FIREWALL_DESCRIPTION "Scripts to enable or disable firewall rules.")
 set(CPACK_COMPONENT_FIREWALL_GROUP "Scripts")
+set(CPACK_COMPONENT_FIREWALL_REQUIRED true)
 
 # include specific packaging
 include(${CMAKE_MODULE_PATH}/packaging/windows_nsis.cmake)

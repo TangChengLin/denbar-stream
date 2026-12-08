@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Install, start, stop, inspect or recover a managed on-demand Denbar SYSTEM service.
+Install, start, stop, inspect or recover a managed Denbar SYSTEM service.
 .DESCRIPTION
 Run from a complete extracted Windows ZIP. Unknown existing services are never adopted.
 Install supports -ConfigSource for same-machine migration and -AllowStop for a running managed upgrade.
@@ -10,10 +10,11 @@ Status and -WhatIf are read-only. No driver, profile qualification or UAC policy
 #>
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
-    [ValidateSet('Install','Start','Stop','Status','Recover')][string]$Action='Install',
+    [ValidateSet('Install','Start','Stop','Status','Recover','Uninstall','Rollback')][string]$Action='Install',
     [string]$PackageRoot,
     [string]$InstallBase,
     [string]$ConfigSource,
+    [string]$LauncherPath,
     [switch]$AllowStop,
     [switch]$NoElevation,
     [Parameter(DontShow)][string]$ExpectedManifestHash,
@@ -42,7 +43,7 @@ function Invoke-DenbarElevation($Package) {
     $acl=[Security.AccessControl.DirectorySecurity]::new();$acl.SetAccessRuleProtection($true,$false);$acl.SetOwner($identity)
     foreach($sid in @($identity.Value,'S-1-5-18','S-1-5-32-544')){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid),'FullControl','ContainerInherit,ObjectInherit','None','Allow'))}
     Set-Acl -LiteralPath $stage -AclObject $acl
-    foreach($name in @('service.ps1','service-core.ps1','service-runtime.ps1')){
+    foreach($name in @('service.ps1','service-core.ps1','service-runtime.ps1','service-image.ps1','service-credentials.ps1')){
         $entry=@($Package.files|Where-Object{$_.path -ceq ('tools/denbar/'+$name)})
         if($entry.Count -ne 1){throw 'Elevation script is absent from package inventory.'}
         $target=Join-Path $stage $name
@@ -50,7 +51,7 @@ function Invoke-DenbarElevation($Package) {
         if((Get-DenbarSha256 $target) -cne $entry[0].sha256.ToLowerInvariant()){throw 'Elevation script changed during copying.'}
     }
     $resultFile=Join-Path $stage 'result.json'
-    $arguments=[ordered]@{Action=$Action;PackageRoot=$Package.root;InstallBase=$InstallBase;ConfigSource=$ConfigSource;AllowStop=[bool]$AllowStop;NoElevation=$true;ExpectedManifestHash=$Package.manifestHash;ResultPath=$resultFile;OperatorSid=$identity.Value}
+    $arguments=[ordered]@{Action=$Action;PackageRoot=$Package.root;InstallBase=$InstallBase;ConfigSource=$ConfigSource;LauncherPath=$LauncherPath;AllowStop=[bool]$AllowStop;NoElevation=$true;ExpectedManifestHash=$Package.manifestHash;ResultPath=$resultFile;OperatorSid=$identity.Value}
     $encoded=New-DenbarElevationCommand (Join-Path $stage 'service.ps1') $arguments
     $process=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
     $response=Read-DenbarJson $resultFile
@@ -81,19 +82,25 @@ try {
     if($state){Test-DenbarWindowsProtection $statePath $true $false}
     if($journal){Test-DenbarWindowsProtection $journalPath $true $false}
     if($Action -eq 'Install' -and $journal){throw 'An interrupted transaction requires -Action Recover before installation.'}
-    $detached = $state -and $Action -in @('Install','Status') -and -not (Get-DenbarWindowsServiceRegistration)
+    $detached = $state -and $Action -in @('Install','Status','Uninstall') -and -not (Get-DenbarWindowsServiceRegistration)
     if ($detached) { Get-DenbarManagedRoot $state $InstallBase | Out-Null }
     $detachedRoot = if ($detached) { $state.installRoot } else { $journal.staleDeployment.installRoot }
     foreach($owned in $states){
         if(-not $owned){continue}
         if($owned.installRoot -ieq $detachedRoot -and -not (Test-Path -LiteralPath $owned.installRoot)){continue}
+        if ($Action -eq 'Status') {
+            # Credentials and backup directories are service-only. Status verifies public
+            # payload hashes in Assert-DenbarOwnership and needs no private config access.
+            Test-DenbarWindowsProtection $owned.installRoot $false $false
+            continue
+        }
         Test-DenbarWindowsProtection $owned.installRoot $false
         if(Test-Path -LiteralPath $owned.configRoot){Test-DenbarWindowsProtection $owned.configRoot $true}
     }
     $port = if ($Action -eq 'Install') {
         $source = Get-DenbarInstallSource $PackageRoot $state $detached $ConfigSource
         (Get-DenbarConfiguration $source -Preview).port
-    } elseif ($Action -eq 'Status' -and $state) {
+    } elseif ($Action -in @('Status','Uninstall') -and $state) {
         [int]$state.basePort
     } elseif ($Action -eq 'Recover' -and $journal.staleDeployment) {
         [int]$journal.next.basePort
@@ -113,17 +120,41 @@ try {
     $snapshot=Get-DenbarWindowsSnapshot $port
     if($Action -in @('Start','Stop')){Assert-DenbarOwnership $state $snapshot $InstallBase}
     if($Action -eq 'Install'){
-        $plan=New-DenbarServicePlan $package $state $snapshot $InstallBase $ConfigSource ([bool]$AllowStop)
+        $plan=New-DenbarServicePlan $package $state $snapshot $InstallBase $ConfigSource ([bool]$AllowStop) $LauncherPath
         if($plan.kind -ne 'unchanged' -and $plan.config.port -ne $port){throw 'The configuration changed during preflight. Run Install again.'}
         if($WhatIfPreference){Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;readOnly=$true;kind=$plan.kind;target=$plan.target;configuration=$plan.configSource}) 0}
-        if(-not $PSCmdlet.ShouldProcess($InstallBase,'Install the verified Manual LocalSystem service')){Complete-DenbarCommand @{success=$true;changed=$false} 0}
+        if(-not $PSCmdlet.ShouldProcess($InstallBase,'Install the verified automatic LocalSystem service')){Complete-DenbarCommand @{success=$true;changed=$false} 0}
         $nextWrapper=if($plan.kind -eq 'unchanged'){$state.wrapper}else{Join-Path $plan.target 'tools/sunshinesvc.exe'}
         if($plan.kind -eq 'unchanged'){$backend=New-DenbarWindowsBackend @($state) $state.basePort $OperatorSid}
         else{$backend=New-DenbarWindowsBackend @($plan.prior,@{wrapper=$nextWrapper}) $plan.config.port $OperatorSid $plan.staleDeployment}
         Initialize-DenbarWindowsRoots $InstallBase $data
         $result=Invoke-DenbarServiceInstall $plan $data $backend
         $archivedRecord = if ($plan.staleDeployment) { Join-Path $data ('history/'+$plan.transaction+'.json') }
-        Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;kind=$plan.kind;deployment=$result;archivedRecord=$archivedRecord;note='Manual startup. Verify NVIDIA encoding, audio, input and UAC with the real client; installation does not qualify a media mode.'}) 0
+        Complete-DenbarCommand ([ordered]@{success=$true;action=$Action;kind=$plan.kind;deployment=$result;archivedRecord=$archivedRecord;note='Automatic startup. Verify NVIDIA encoding, audio, input and UAC with the real client; installation does not qualify a media mode.'}) 0
+    }
+    if($Action -eq 'Rollback'){
+        if ($journal) { throw 'An interrupted transaction requires -Action Recover.' }
+        $previous = Get-DenbarRollbackSource $state $data $InstallBase $backend
+        Assert-DenbarInstallConflicts $state $snapshot $InstallBase
+        if ($snapshot.service.state -eq 'Running' -and -not $AllowStop) { throw 'A running service requires -AllowStop after draining.' }
+        if ($WhatIfPreference -or -not $PSCmdlet.ShouldProcess($InstallBase,'Restore the previously installed service package')) {
+            Complete-DenbarCommand @{success=$true;action=$Action;readOnly=$true;deployment=$previous.prior} 0
+        }
+        Test-DenbarWindowsProtection $previous.prior.installRoot $false
+        $backend = New-DenbarWindowsBackend @($state,$previous.prior) $port $OperatorSid
+        $restored = Invoke-DenbarServiceRollback $state $data $InstallBase $backend ([bool]$AllowStop)
+        Complete-DenbarCommand @{success=$true;action=$Action;deployment=$restored} 0
+    }
+    if($Action -eq 'Uninstall'){
+        if ($journal) { throw 'An interrupted transaction requires -Action Recover.' }
+        if ($snapshot.service) { Assert-DenbarInstallConflicts $state $snapshot $InstallBase }
+        else { Assert-DenbarInstallConflicts $null $snapshot $InstallBase }
+        if ($snapshot.service.state -eq 'Running' -and -not $AllowStop) { throw 'A running service requires -AllowStop after draining.' }
+        if ($WhatIfPreference -or -not $PSCmdlet.ShouldProcess($InstallBase,'Unregister the owned service and remove its firewall rules')) {
+            Complete-DenbarCommand @{success=$true;action=$Action;readOnly=$true;deployment=$state} 0
+        }
+        $retained = Invoke-DenbarServiceUninstall $state $data $InstallBase $backend ([bool]$AllowStop)
+        Complete-DenbarCommand @{success=$true;action=$Action;retainedDeployment=$retained} 0
     }
     if($Action -eq 'Recover'){
         if($WhatIfPreference){Complete-DenbarCommand @{success=$true;action=$Action;readOnly=$true;pendingRecovery=[bool]$journal} 0}
@@ -135,13 +166,17 @@ try {
     if($journal){throw 'An interrupted deployment requires -Action Recover before service control.'}
     if($WhatIfPreference){Complete-DenbarCommand @{success=$true;action=$Action;readOnly=$true;deployment=$state} 0}
     if($Action -eq 'Start' -and $port -ne $state.basePort){throw 'Configured ports changed. Run Install with -AllowStop to refresh the managed firewall rules first.'}
-    if(-not $PSCmdlet.ShouldProcess('SunshineService',$Action)){Complete-DenbarCommand @{success=$true;changed=$false} 0}
+    if(-not $PSCmdlet.ShouldProcess((Get-DenbarServiceIdentity $state).name,$Action)){Complete-DenbarCommand @{success=$true;changed=$false} 0}
     $lock=Open-DenbarDeploymentLock $data
     try{
         Assert-DenbarOwnership $state (& $backend.Snapshot) $InstallBase
         Test-DenbarWindowsProtection $state.installRoot $false
         Test-DenbarWindowsProtection $state.configRoot $true
-        if($Action -eq 'Start'){& $backend.Start $state;& $backend.Wait $state}else{& $backend.Stop $state}
+        if($Action -eq 'Start'){
+            if ($state.schemaVersion -eq 2 -and -not (Initialize-DenbarManagementCredentials -ConfigRoot $state.configRoot -CheckOnly)) {
+                throw 'Local management credentials must be provisioned before startup. Run Install to repair the image.'
+            }
+            & $backend.Start $state;& $backend.Wait $state}else{& $backend.Stop $state}
         Complete-DenbarCommand @{success=$true;action=$Action;service=(& $backend.Snapshot).service;deployment=$state} 0
     }finally{$lock.Dispose()}
 }catch{

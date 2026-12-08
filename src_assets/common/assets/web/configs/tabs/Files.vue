@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+import Checkbox from '../../Checkbox.vue'
 
 const props = defineProps({
   platform: String,
@@ -17,6 +18,13 @@ const config = ref(props.config)
       <input type="text" class="form-control" id="file_apps" placeholder="apps.json" v-model="config.file_apps" />
       <div class="form-text">{{ $t('config.file_apps_desc') }}</div>
     </div>
+
+    <Checkbox class="mb-3"
+              id="require_registered_app"
+              locale-prefix="config"
+              v-model="config.require_registered_app"
+              default="false"
+    ></Checkbox>
 
     <!-- Credentials File -->
     <div class="mb-3">

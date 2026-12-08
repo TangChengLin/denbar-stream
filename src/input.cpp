@@ -47,16 +47,6 @@ using namespace std::literals;
 namespace input {
 
   constexpr auto MAX_GAMEPADS = std::min((std::size_t) platf::MAX_GAMEPADS, sizeof(std::int16_t) * 8);  ///< Maximum gamepads representable by the active gamepad mask.
-/**
- * @def DISABLE_LEFT_BUTTON_DELAY
- * @brief Macro for DISABLE LEFT BUTTON DELAY.
- */
-#define DISABLE_LEFT_BUTTON_DELAY ((thread_pool_util::ThreadPool::task_id_t) 0x01)
-/**
- * @def ENABLE_LEFT_BUTTON_DELAY
- * @brief Macro for ENABLE LEFT BUTTON DELAY.
- */
-#define ENABLE_LEFT_BUTTON_DELAY nullptr
 
   constexpr auto VKEY_SHIFT = 0x10;  ///< Windows virtual-key code for shift.
   constexpr auto VKEY_LSHIFT = 0xA0;  ///< Windows virtual-key code for lshift.
@@ -173,7 +163,7 @@ namespace input {
   };
 
   static std::unordered_map<key_press_id_t, key_press_state_t> key_press {};
-  static std::array<std::uint8_t, 5> mouse_press {};
+  static std::array<bool, BUTTON_X2 + 1> mouse_press {};  ///< Client button states indexed by one-based Moonlight button IDs.
 
   static platf::input_t platf_input;
 #ifdef SUNSHINE_TESTS
@@ -320,7 +310,8 @@ namespace input {
     std::mutex input_queue_lock;  ///< Input queue lock.
     bool input_task_scheduled {};  ///< Whether one worker task owns packet dispatch for this stream; guarded by input_queue_lock.
 
-    thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout {};  ///< Mouse left button timeout.
+    bool delay_left_release = true;  ///< Absolute pointing delays the left release to recognize a right click.
+    thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout {};  ///< Pending release already requested by the client but not yet sent to the host.
 
     input::touch_port_t touch_port {{0, 0, 0, 0, 0, 0}, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0};  ///< Touch coordinate bounds for the current stream.
 
@@ -773,7 +764,7 @@ namespace input {
       return;
     }
 
-    input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
+    input->delay_left_release = false;
     refresh_touch_port(input);
     if (input->touch_port) {
       platf::move_mouse(
@@ -883,9 +874,7 @@ namespace input {
       return;
     }
 
-    if (input->mouse_left_button_timeout == DISABLE_LEFT_BUTTON_DELAY) {
-      input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
-    }
+    input->delay_left_release = true;
 
     float x = util::endian::big(packet->x);
     float y = util::endian::big(packet->y);
@@ -912,6 +901,28 @@ namespace input {
   }
 
   /**
+   * @brief Complete an absolute-mode release unless a newer press already reached the host.
+   * @param input Session that scheduled the release.
+   */
+  void deliver_left_release(input_t &input) {
+    input.mouse_left_button_timeout = nullptr;
+    if (!mouse_press[BUTTON_LEFT]) {
+      platf::button_mouse(platf_input, BUTTON_LEFT, true);
+    }
+  }
+
+  /**
+   * @brief Deliver an outstanding absolute-mode mouse release before a new click or disconnect.
+   * @param input Session whose pending release is being flushed on the input worker.
+   */
+  void flush_left_release(input_t &input) {
+    if (input.mouse_left_button_timeout) {
+      task_pool.cancel(input.mouse_left_button_timeout);
+      deliver_left_release(input);
+    }
+  }
+
+  /**
    * @brief Called to pass a mouse button message to the platform backend.
    *
    * @param input The input context pointer.
@@ -924,6 +935,9 @@ namespace input {
 
     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
     auto button = util::endian::big(packet->button);
+    if (button == BUTTON_LEFT && !release) {
+      flush_left_release(*input);
+    }
     if (button > 0 && button < mouse_press.size()) {
       if (mouse_press[button] != release) {
         // button state is already what we want
@@ -932,40 +946,18 @@ namespace input {
 
       mouse_press[button] = !release;
     }
-    /**
-     * When Moonlight sends mouse input through absolute coordinates,
-     * it's possible that BUTTON_RIGHT is pressed down immediately after releasing BUTTON_LEFT.
-     * As a result, Sunshine will left-click on hyperlinks in the browser before right-clicking
-     *
-     * This can be solved by delaying BUTTON_LEFT, however, any delay on input is undesirable during gaming
-     * As a compromise, Sunshine will only put delays on BUTTON_LEFT when
-     * absolute mouse coordinates have been sent.
-     *
-     * Try to make sure BUTTON_RIGHT gets called before BUTTON_LEFT is released.
-     *
-     * input->mouse_left_button_timeout can only be nullptr
-     * when the last mouse coordinates were absolute
-     */
-    if (button == BUTTON_LEFT && release && !input->mouse_left_button_timeout) {
-      auto f = [input, release]() {
-        if (auto left_released = mouse_press[BUTTON_LEFT]; left_released) {
-          // Already released left button
-          return;
-        }
-        platf::button_mouse(platf_input, BUTTON_LEFT, release);
-
-        mouse_press[BUTTON_LEFT] = false;
-        input->mouse_left_button_timeout = nullptr;
+    // Absolute pointing can send a right click immediately after a left release.
+    // Deliver the right click first so a long press does not activate a link.
+    if (button == BUTTON_LEFT && release && input->delay_left_release) {
+      auto f = [input]() {
+        deliver_left_release(*input);
       };
 
       input->mouse_left_button_timeout = task_pool.pushDelayed(std::move(f), 10ms).task_id;
 
       return;
     }
-    if (
-      button == BUTTON_RIGHT && !release &&
-      input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY
-    ) {
+    if (button == BUTTON_RIGHT && !release && input->mouse_left_button_timeout) {
       platf::button_mouse(platf_input, BUTTON_RIGHT, false);
       platf::button_mouse(platf_input, BUTTON_RIGHT, true);
 
@@ -2323,20 +2315,31 @@ namespace input {
    * @param input Retained stream input state to reset.
    */
   void reset_input_state(const std::shared_ptr<input_t> &input) {
+    task_pool.cancel(key_press_repeat_id);
+    key_press_repeat_id = nullptr;
+    flush_left_release(*input);
     reset_mouse_buttons();
     reset_keyboard_keys();
     reset_gamepads(input);
   }
 
   /**
-   * @brief Reset the object to its initial empty state.
+   * @brief Discard pending client input and finish releasing held controls before returning.
+   * @param input Retained input session whose control receiver has stopped.
    */
   void reset(std::shared_ptr<input_t> &input) {
-    task_pool.cancel(key_press_repeat_id);
-    task_pool.cancel(input->mouse_left_button_timeout);
-
-    // Ensure input is synchronous, by using the task_pool
-    task_pool.push(reset_input_state, input);
+    // The control receiver has stopped. Discard packets that would otherwise
+    // be dispatched by a later batch after we released the held buttons.
+    {
+      std::lock_guard lock {input->input_queue_lock};
+      input->input_queue.clear();
+    }
+    if (task_pool.running()) {
+      // Finish cleanup on the input worker before a resumed transport can send new presses.
+      task_pool.push(reset_input_state, input).get();
+    } else {
+      reset_input_state(input);
+    }
   }
 
   void terminate_gamepads() {

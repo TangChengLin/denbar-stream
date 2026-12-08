@@ -16,18 +16,22 @@
 class LaunchUiUrlTest: public BaseTest {
 private:
   std::string original_bind_address;
+  std::string original_origin;  ///< Management access policy restored after the test.
   std::uint16_t original_port;
 
 protected:
   void SetUp() override {
     BaseTest::SetUp();
     original_bind_address = config::sunshine.bind_address;
+    original_origin = config::nvhttp.origin_web_ui_allowed;
+    config::nvhttp.origin_web_ui_allowed = "lan";
     original_port = config::sunshine.port;
     config::sunshine.port = 47989;
   }
 
   void TearDown() override {
     config::sunshine.bind_address = original_bind_address;
+    config::nvhttp.origin_web_ui_allowed = original_origin;
     config::sunshine.port = original_port;
     BaseTest::TearDown();
   }

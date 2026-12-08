@@ -6,11 +6,12 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <thread>
 
-// lib imports
+// lib includes
 #include <boost/process/v1.hpp>
 
 // local includes
@@ -40,6 +41,27 @@ namespace proc {
 }  // namespace proc
 
 #ifdef _WIN32
+/**
+ * @brief Verify the packaged launcher name, privilege level and advertised Moonlight application ID.
+ */
+TEST(ProcessTest, WindowsImageAdvertisesOneGameLauncher) {
+  const auto parsed = proc::parse("src_assets/windows/assets/apps.json");
+  ASSERT_TRUE(parsed.has_value());
+  const auto &apps = parsed->get_apps();
+  ASSERT_EQ(apps.size(), 1U);
+  EXPECT_EQ(apps.front().name, "云游戏");
+  EXPECT_EQ(apps.front().id, "1811640719");
+  const auto *program_files = std::getenv("ProgramFiles");
+  ASSERT_NE(program_files, nullptr);
+  EXPECT_EQ(apps.front().cmd, std::string {"\""} + program_files + "\\denbar-instance\\denbar-launcher.exe\"");
+  EXPECT_FALSE(apps.front().elevated);
+  EXPECT_FALSE(apps.front().auto_detach);
+  EXPECT_FALSE(apps.front().allow_client_quit);
+  EXPECT_TRUE(apps.front().wait_all);
+  EXPECT_TRUE(apps.front().prep_cmds.empty());
+  EXPECT_TRUE(apps.front().detached.empty());
+}
+
 TEST(ProcessTest, ExpandsEnvironmentNamesWithoutChangingTheirCase) {
   auto env = boost::this_process::environment();
   const std::string key = "SUNSHINE_RANGE_SEARCH_REGRESSION";
@@ -445,6 +467,12 @@ protected:
     return proc::proc_t(std::move(env2), std::move(apps_new));
   }
 };
+
+TEST_F(ProcessRefreshTest, RejectsMalformedClientQuitPolicy) {
+  const auto apps_file = test_dir / "quit-policy.json";
+  std::ofstream(apps_file) << R"({"env":{},"apps":[{"name":"Cloud","allow-client-quit":"invalid"}]})";
+  EXPECT_FALSE(proc::parse(apps_file.string()));
+}
 
 TEST_F(ProcessRefreshTest, UpdateAppsAndEnv_UpdatesAppsList) {
   // Build an initial proc_t with one app

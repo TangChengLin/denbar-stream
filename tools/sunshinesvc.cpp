@@ -1,6 +1,6 @@
 /**
  * @file tools/sunshinesvc.cpp
- * @brief Handles launching Sunshine.exe into user sessions as SYSTEM
+ * @brief Handles launching denbar-stream.exe into user sessions as SYSTEM
  */
 #define WIN32_LEAN_AND_MEAN
 #include <array>
@@ -10,6 +10,7 @@
 #include <WtsApi32.h>
 
 // local includes
+#include "src/denbar/windows_identity.h"
 #include "src/logging.h"
 
 // PROC_THREAD_ATTRIBUTE_JOB_LIST is currently missing from MinGW headers
@@ -21,8 +22,6 @@ SERVICE_STATUS_HANDLE service_status_handle;
 SERVICE_STATUS service_status;
 HANDLE stop_event;
 HANDLE session_change_event;
-
-constexpr auto SERVICE_NAME = "SunshineService";
 
 /**
  * @brief Handle service control and console-session events from the Windows service manager.
@@ -71,11 +70,11 @@ HANDLE CreateJobObjectForChildProcess() {
 
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limit_info = {};
 
-  // Kill Sunshine.exe when the final job object handle is closed (which will happen if we terminate unexpectedly).
-  // This ensures we don't leave an orphaned Sunshine.exe running with an inherited handle to our log file.
+  // Kill denbar-stream.exe when the final job object handle is closed (which will happen if we terminate unexpectedly).
+  // This ensures we don't leave an orphaned denbar-stream.exe running with an inherited handle to our log file.
   job_limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
-  // Allow Sunshine.exe to use CREATE_BREAKAWAY_FROM_JOB when spawning processes to ensure they can to live beyond
+  // Allow denbar-stream.exe to use CREATE_BREAKAWAY_FROM_JOB when spawning processes to ensure they can to live beyond
   // the lifetime of SunshineSvc.exe. This avoids unexpected user data loss if we crash or are killed.
   job_limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 
@@ -198,7 +197,7 @@ void TerminateSunshine(HANDLE console_token, const PROCESS_INFORMATION &process_
  * @details The service manager's argument count and argument vector are unused; the native signature is retained.
  */
 VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
-  service_status_handle = RegisterServiceCtrlHandlerEx(SERVICE_NAME, HandlerEx, nullptr);
+  service_status_handle = RegisterServiceCtrlHandlerEx(denbar::windows_service_name, HandlerEx, nullptr);
   if (service_status_handle == nullptr) {
     // Nothing we can really do here but terminate ourselves
     ExitProcess(GetLastError());
@@ -263,7 +262,7 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
     return;
   }
 
-  // Only allow Sunshine.exe to inherit the log file handle, not all inheritable handles
+  // Only allow denbar-stream.exe to inherit the log file handle, not all inheritable handles
   UpdateProcThreadAttribute(startup_info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &log_file_handle, sizeof(log_file_handle), nullptr, nullptr);
 
   // Tell SCM we're running (and stoppable now)
@@ -271,7 +270,7 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
   service_status.dwCurrentState = SERVICE_RUNNING;
   SetServiceStatus(service_status_handle, &service_status);
 
-  // Loop every 3 seconds until the stop event is set or Sunshine.exe is running
+  // Loop every 3 seconds until the stop event is set or denbar-stream.exe is running
   while (WaitForSingleObject(stop_event, 3000) != WAIT_OBJECT_0) {
     auto console_session_id = WTSGetActiveConsoleSessionId();
     if (console_session_id == 0xFFFFFFFF) {
@@ -291,11 +290,11 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
       continue;
     }
 
-    // Start Sunshine.exe inside our job object
+    // Start denbar-stream.exe inside our job object
     UpdateProcThreadAttribute(startup_info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_handle, sizeof(job_handle), nullptr, nullptr);
 
     PROCESS_INFORMATION process_info;
-    if (!CreateProcessAsUserW(console_token, L"Sunshine.exe", nullptr, nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, (LPSTARTUPINFOW) &startup_info, &process_info)) {
+    if (!CreateProcessAsUserW(console_token, denbar::windows_media_filename, nullptr, nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, (LPSTARTUPINFOW) &startup_info, &process_info)) {
       CloseHandle(console_token);
       CloseHandle(job_handle);
       continue;
@@ -303,7 +302,7 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
 
     bool still_running;
     do {
-      // Wait for the stop event to be set, Sunshine.exe to terminate, or the console session to change
+      // Wait for the stop event to be set, denbar-stream.exe to terminate, or the console session to change
       const std::array<HANDLE, 3> wait_objects = {stop_event, process_info.hProcess, session_change_event};
       switch (WaitForMultipleObjects(wait_objects.size(), wait_objects.data(), FALSE, INFINITE)) {
         case WAIT_OBJECT_0 + 2:
@@ -312,9 +311,9 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
             still_running = true;
             continue;
           }
-          // Fall-through to terminate Sunshine.exe and start it again.
+          // Fall-through to terminate denbar-stream.exe and start it again.
         case WAIT_OBJECT_0:
-          // The service is shutting down, so try to gracefully terminate Sunshine.exe.
+          // The service is shutting down, so try to gracefully terminate denbar-stream.exe.
           TerminateSunshine(console_token, process_info);
           still_running = false;
           break;
@@ -369,13 +368,13 @@ int DoGracefulTermination(DWORD pid) {
 }
 
 int main(int argc, char *argv[]) {
-  // Check if this is a reinvocation of ourselves to send Ctrl-C to Sunshine.exe
+  // Check if this is a reinvocation of ourselves to send Ctrl-C to denbar-stream.exe
   if (argc == 3 && strcmp(argv[1], "--terminate") == 0) {
     return DoGracefulTermination(atol(argv[2]));
   }
 
   // By default, services have their current directory set to %SYSTEMROOT%\System32.
-  // We want to use the directory where Sunshine.exe is located instead of system32.
+  // We want to use the directory where denbar-stream.exe is located instead of system32.
   // This requires stripping off 2 path components: the file name and the last folder
   std::array<WCHAR, MAX_PATH> module_path;
   GetModuleFileNameW(nullptr, module_path.data(), module_path.size());
@@ -390,7 +389,7 @@ int main(int argc, char *argv[]) {
   }
 
   // Trigger our ServiceMain()
-  std::string service_name {SERVICE_NAME};
+  std::string service_name {denbar::windows_service_name};
   const std::array<SERVICE_TABLE_ENTRY, 2> service_table = {{{service_name.data(), ServiceMain}, {nullptr, nullptr}}};
   return StartServiceCtrlDispatcher(service_table.data());
 }

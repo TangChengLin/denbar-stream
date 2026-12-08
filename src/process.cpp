@@ -419,6 +419,10 @@ namespace proc {
     return _app.name;
   }
 
+  bool proc_t::client_quit_allowed() const {
+    return _app.allow_client_quit;
+  }
+
   void proc_t::update_apps_and_env(proc_t &&other) {
     if (_app_id > 0 || placebo) {
       // Preserve session-specific environment variables for the running app
@@ -805,6 +809,9 @@ namespace proc {
         ctx.auto_detach = auto_detach.value_or(true);
         ctx.wait_all = wait_all.value_or(true);
         ctx.exit_timeout = std::chrono::seconds {exit_timeout.value_or(5)};
+        if (const auto quit_policy = app_node.get_child_optional("allow-client-quit"s)) {
+          ctx.allow_client_quit = quit_policy->get_value<bool>();
+        }
 
         auto possible_ids = calculate_app_id(name, ctx.image_path, i++);
         if (ids.count(std::get<0>(possible_ids)) == 0) {
@@ -840,6 +847,8 @@ namespace proc {
    * This function compares the current last modified time of the file to the time it was last parsed.
    * If the file has been modified since it was last parsed (or if it has never been parsed),
    * it will be re-parsed to update the app list.
+   * Managed images reread their launch policy even if its timestamp was preserved during replacement.
+   * An unreadable catalog revokes access to the old entries while keeping the running process alive.
    *
    * An optional is used rather than a bare file_time_type because value-initialized
    * file_time_type{} is not a reliable "never parsed" sentinel. On some toolchains
@@ -857,7 +866,7 @@ namespace proc {
     auto current_time = std::filesystem::last_write_time(file_name, ec);
 
     // Only skip parsing when we have a known-good timestamp and the file hasn't changed
-    if (last_apps_file_update && !ec && current_time == *last_apps_file_update) {
+    if (!config::stream.require_registered_app && last_apps_file_update && !ec && current_time == *last_apps_file_update) {
       return;
     }
 
@@ -866,6 +875,9 @@ namespace proc {
     if (proc_opt) {
       proc.update_apps_and_env(std::move(*proc_opt));
       last_apps_file_update = current_time;
+    } else if (config::stream.require_registered_app) {
+      proc.get_apps().clear();
+      last_apps_file_update.reset();
     }
   }
 }  // namespace proc

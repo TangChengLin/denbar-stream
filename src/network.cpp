@@ -156,6 +156,16 @@ namespace net {
     return std::string(af_to_any_address_string(af));
   }
 
+  std::vector<std::string> get_web_ui_bind_addresses(const af_e af) {
+    if (config::nvhttp.origin_web_ui_allowed == "pc") {
+      if (get_effective_address_family(af) == BOTH) {
+        return {"127.0.0.1", "::1"};
+      }
+      return {"127.0.0.1"};
+    }
+    return {get_bind_address(af)};
+  }
+
   boost::asio::ip::address normalize_address(boost::asio::ip::address address) {
     // Convert IPv6-mapped IPv4 addresses into regular IPv4 addresses
     if (address.is_v6()) {
@@ -184,7 +194,7 @@ namespace net {
   }
 
   std::string get_bind_address_url_host() {
-    if (config::sunshine.bind_address.empty()) {
+    if (config::nvhttp.origin_web_ui_allowed == "pc" || config::sunshine.bind_address.empty()) {
       return "localhost";
     }
 

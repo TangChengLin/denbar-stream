@@ -221,8 +221,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DSUNSHINE_ASSETS_DIR=assets \
             -DSUNSHINE_PUBLISHER_NAME="${GITHUB_REPOSITORY_OWNER}" \
-            -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev" \
-            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://app.lizardbyte.dev/support"
+            -DSUNSHINE_PUBLISHER_WEBSITE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/issues"
           echo "::add-matcher::.github/matchers/gcc.json"
           ninja -C build
           echo "::remove-matcher owner=gcc::"
@@ -233,7 +233,7 @@ jobs:
           set -euo pipefail
 
           binaries=(
-            build/sunshine.exe
+            build/denbar-stream.exe
             build/tools/audio-info.exe
             build/tools/dxgi-info.exe
             build/tools/sunshinesvc.exe
@@ -271,6 +271,19 @@ jobs:
             exit 1
           fi
 
+      - name: Test Windows instance deployment
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          for suite in service service-image service-credentials verify-install backup-acl installer-image; do
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests/denbar/$suite.Tests.ps1"
+          done
+
+      - name: Require signing for published Windows x64 packages
+        if: inputs.publish_release == 'true' && matrix.name == 'Windows-AMD64' && inputs.azure_signing_account == ''
+        shell: pwsh
+        run: throw 'Publishing the Windows x64 installer requires a signing account.'
+
       - name: Sign Windows executables
         # ARM64 is not currently supported, see https://github.com/Azure/artifact-signing-action/issues/92
         if: inputs.publish_release == 'true' && inputs.azure_signing_account != '' && matrix.name != 'Windows-ARM64'
@@ -282,7 +295,7 @@ jobs:
           certificate-profile-name: ${{ inputs.azure_signing_cert_profile }}
           endpoint: ${{ inputs.azure_signing_endpoint }}
           files: |
-            ${{ github.workspace }}/build/sunshine.exe
+            ${{ github.workspace }}/build/denbar-stream.exe
             ${{ github.workspace }}/build/tools/audio-info.exe
             ${{ github.workspace }}/build/tools/dxgi-info.exe
             ${{ github.workspace }}/build/tools/sunshinesvc.exe
@@ -293,17 +306,25 @@ jobs:
 
       - name: Package Windows
         shell: msys2 {0}
+        env:
+          SIGNED_PAYLOAD: ${{ inputs.publish_release == 'true' && inputs.azure_signing_account != '' && matrix.name != 'Windows-ARM64' }}
         run: |
+          set -euo pipefail
           mkdir -p artifacts
           cd build
 
           # package
-          cpack -G WIX
-          cpack -G ZIP
+          # Stripping a PE after signing invalidates its Authenticode signature.
+          package_options=()
+          if [[ "$SIGNED_PAYLOAD" == "true" ]]; then
+            package_options+=(-D CPACK_STRIP_FILES=OFF)
+          fi
+          cpack -G WIX "${package_options[@]}"
+          cpack -G ZIP "${package_options[@]}"
 
           # move
-          mv ./cpack_artifacts/Sunshine.msi ../artifacts/Sunshine-${{ matrix.name }}-installer.msi
-          mv ./cpack_artifacts/Sunshine.zip ../artifacts/Sunshine-${{ matrix.name }}-lite.zip
+          mv ./cpack_artifacts/denbar-stream.msi ../artifacts/denbar-stream-${{ matrix.name }}-installer.msi
+          mv ./cpack_artifacts/denbar-stream.zip ../artifacts/denbar-stream-${{ matrix.name }}-lite.zip
 
       - name: Sign Windows installers
         # ARM64 is not currently supported, see https://github.com/Azure/artifact-signing-action/issues/92
@@ -319,6 +340,31 @@ jobs:
           files-folder-filter: msi
           files-folder-recurse: false
           signing-account-name: ${{ inputs.azure_signing_account }}
+
+      - name: Verify release signatures and record Windows package hashes
+        shell: pwsh
+        env:
+          SIGNED_PAYLOAD: ${{ inputs.publish_release == 'true' && inputs.azure_signing_account != '' && matrix.name != 'Windows-ARM64' }}
+        run: |
+          $msi = Get-Item "artifacts/denbar-stream-${{ matrix.name }}-installer.msi" -ErrorAction Stop
+          $zip = Get-Item "artifacts/denbar-stream-${{ matrix.name }}-lite.zip" -ErrorAction Stop
+          if ($env:SIGNED_PAYLOAD -eq 'true') {
+            $extracted = Join-Path $env:RUNNER_TEMP 'denbar-signature-check'
+            Expand-Archive $zip.FullName $extracted
+            foreach ($name in @('denbar-stream.exe','sunshinesvc.exe')) {
+              $binary = @(Get-ChildItem $extracted -Filter $name -File -Recurse)
+              if ($binary.Count -ne 1 -or (Get-AuthenticodeSignature $binary[0].FullName).Status -ne 'Valid') {
+                throw "Invalid or missing signature for $name in the packaged ZIP."
+              }
+            }
+            if ((Get-AuthenticodeSignature $msi.FullName).Status -ne 'Valid') {
+              throw 'Invalid installer signature.'
+            }
+          }
+          foreach ($package in @($msi,$zip)) {
+            $digest = (Get-FileHash $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$digest  $($package.Name)" | Set-Content -Encoding ascii "$($package.FullName).sha256"
+          }
 
       - name: Debug wix
         if: always()
@@ -396,7 +442,7 @@ jobs:
           7z -r `
             "-xr!CMakeFiles" `
             "-xr!cpack_artifacts" `
-            a "../artifacts/Sunshine-${{ matrix.name }}-debuginfo.7z" "*.dbg"
+            a "../artifacts/denbar-stream-${{ matrix.name }}-debuginfo.7z" "*.dbg"
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

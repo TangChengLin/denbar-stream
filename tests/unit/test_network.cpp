@@ -59,16 +59,20 @@ INSTANTIATE_TEST_SUITE_P(
 class BindAddressTest: public BaseTest {
 protected:
   std::string original_bind_address;
+  std::string original_origin;  ///< Policy restored after exercising Web UI and media binding.
 
   void SetUp() override {
     BaseTest::SetUp();
     // Save the original bind_address config
     original_bind_address = config::sunshine.bind_address;
+    original_origin = config::nvhttp.origin_web_ui_allowed;
+    config::nvhttp.origin_web_ui_allowed = "lan";
   }
 
   void TearDown() override {
     // Restore the original bind_address config
     config::sunshine.bind_address = original_bind_address;
+    config::nvhttp.origin_web_ui_allowed = original_origin;
     BaseTest::TearDown();
   }
 };
@@ -150,6 +154,26 @@ TEST_F(BindAddressTest, AddressFormatsAsUrlHost) {
 
   config::sunshine.bind_address = "not-an-address";
   EXPECT_EQ(net::get_bind_address_url_host(), "not-an-address");
+}
+
+/**
+ * @brief The local management endpoint stays on loopback with a dedicated media address.
+ */
+TEST_F(BindAddressTest, LocalManagementUsesLoopbackIndependentlyOfMedia) {
+  config::nvhttp.origin_web_ui_allowed = "pc";
+  config::sunshine.bind_address = "192.0.2.1";
+  const std::vector<std::string> ipv4_loopback {"127.0.0.1"};
+  const std::vector<std::string> dual_loopback {"127.0.0.1", "::1"};
+  EXPECT_EQ(net::get_web_ui_bind_addresses(net::IPV4), ipv4_loopback);
+  EXPECT_EQ(net::get_web_ui_bind_addresses(net::BOTH), ipv4_loopback);
+  EXPECT_EQ(net::get_bind_address(net::IPV4), "192.0.2.1");
+  EXPECT_EQ(net::get_bind_address_url_host(), "localhost");
+  config::sunshine.bind_address.clear();
+  EXPECT_EQ(net::get_web_ui_bind_addresses(net::BOTH), dual_loopback);
+  config::sunshine.bind_address = "2001:db8::1";
+  EXPECT_EQ(net::get_web_ui_bind_addresses(net::BOTH), dual_loopback);
+  config::nvhttp.origin_web_ui_allowed = "lan";
+  EXPECT_EQ(net::get_web_ui_bind_addresses(net::BOTH), std::vector<std::string> {"2001:db8::1"});
 }
 
 /**

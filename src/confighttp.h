@@ -34,6 +34,18 @@ namespace confighttp {
   using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
 
   void restart(const resp_https_t &response, const req_https_t &request);
+  /**
+   * @brief Close the current application on an authenticated management request.
+   * @param response HTTP response.
+   * @param request Management request with CSRF protection.
+   */
+  void closeApp(const resp_https_t &response, const req_https_t &request);
+  /**
+   * @brief Revoke all client certificates and stop their media sessions.
+   * @param response HTTP response.
+   * @param request Management request with CSRF protection.
+   */
+  void unpairAll(const resp_https_t &response, const req_https_t &request);
 
   // Main server start function
   void start();

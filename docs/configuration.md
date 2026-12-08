@@ -1609,7 +1609,8 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td colspan="2">
             Set the IP address to bind Sunshine to. This is useful when you have multiple network interfaces
             and want to restrict Sunshine to a specific one. If not set, Sunshine will bind to all available
-            interfaces (0.0.0.0 for IPv4 or :: for IPv6).
+            interfaces (0.0.0.0 for IPv4 or :: for IPv6). With
+            <code>origin_web_ui_allowed = pc</code>, the management listener binds to loopback independently.
             <br><br>
             <strong>Note:</strong> The address must exist on the host and be compatible with address_family.
             An IPv4 address works with either "ipv4" or "both"; when used with "both", Sunshine listens only
@@ -1694,7 +1695,9 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td rowspan="3">Choices</td>
         <td>pc</td>
-        <td>Only localhost may access the web ui</td>
+        <td>Use 127.0.0.1 for local HTTPS management. With <code>address_family = both</code> and an empty
+            or IPv6 <code>bind_address</code>, the same management port also accepts connections on ::1.
+            The streaming ports keep their configured bind address.</td>
     </tr>
     <tr>
         <td>lan</td>
@@ -1936,6 +1939,34 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Example</td>
         <td colspan="2">@code{}
             file_apps = apps.json
+            @endcode</td>
+    </tr>
+</table>
+
+### require_registered_app
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Denbar Windows images enable this setting to require one managed entry in [file_apps](#file_apps).
+            Set the entry's <code>allow-client-quit</code> property to <code>false</code>.
+            Moonlight must launch the advertised application ID. Resume requires that same application to be running.
+            Launch and resume reread the catalog. An absent, unreadable or incompatible catalog prevents new connections
+            and leaves the running application available for orderly shutdown. A catalog containing a single managed application
+            also enforces its application ID when this option is disabled.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            require_registered_app = enabled
             @endcode</td>
     </tr>
 </table>

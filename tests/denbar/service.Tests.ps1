@@ -16,9 +16,11 @@ Assert ([bool](Get-Command Get-DenbarPackage -ErrorAction SilentlyContinue)) 'Se
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('denbar service & fixture-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($fixture) | Out-Null
 $utf8 = [Text.UTF8Encoding]::new($false)
-function Package([string]$Name,[string]$Payload='first') {
+function Package([string]$Name,[string]$Payload='first',[switch]$Legacy) {
     $root = Join-Path $fixture $Name
-    $names = @('sunshine.exe','zlib1.dll','tools/sunshinesvc.exe','assets/web/index.html','tools/denbar/service.ps1','tools/denbar/service-core.ps1','tools/denbar/service-runtime.ps1','Install-Denbar.cmd')
+    $media = if ($Legacy) { 'sunshine.exe' } else { 'denbar-stream.exe' }
+    $names = @($media,'zlib1.dll','tools/sunshinesvc.exe','assets/web/index.html','tools/denbar/service.ps1','tools/denbar/service-core.ps1','tools/denbar/service-runtime.ps1','Install-Denbar.cmd')
+    if (-not $Legacy) { $names += @('tools/denbar/service-image.ps1','tools/denbar/service-credentials.ps1','Uninstall-Denbar.cmd','Rollback-Denbar.cmd') }
     $files = @(foreach ($name in $names) {
         $path = Join-Path $root $name
         [IO.Directory]::CreateDirectory((Split-Path $path)) | Out-Null
@@ -27,6 +29,13 @@ function Package([string]$Name,[string]$Payload='first') {
     })
     [IO.File]::WriteAllText((Join-Path $root 'denbar-package.json'),(@{schemaVersion=1;build=@{sourceCommit=('a'*40);sourceDirty=$false};files=$files}|ConvertTo-Json -Depth 5),$utf8)
     return $root
+}
+function Test-DenbarWindowsAncestors {}
+function Set-TestPairingProgress($State,[string]$Value) {
+    $path = Join-Path $State.configRoot 'sunshine_state.json'
+    $pairing = Read-DenbarJson $path
+    $pairing | Add-Member -NotePropertyName progress -NotePropertyValue $Value -Force
+    [IO.File]::WriteAllText($path,($pairing | ConvertTo-Json -Depth 12),$utf8)
 }
 function Model {
     $script:model = @{service=$null;processes=@();listeners=@();legacy=@();events=[Collections.Generic.List[string]]::new();protectedPaths=[Collections.Generic.List[string]]::new();fail='';failedOnce=$false}
@@ -46,7 +55,7 @@ function Model {
         }
         ValidatePrivate = { param($Path) }
         Stop = { param($State) $script:model.events.Add('stop'); if($script:model.fail -eq 'stop' -and -not $script:model.failedOnce){$script:model.failedOnce=$true;throw 'Injected stop failure.'}; $script:model.service.state='Stopped' }
-        Configure = { param($State) $script:model.events.Add('configure'); if($script:model.service -and $script:model.service.state -ne 'Stopped'){throw 'Cannot reconfigure a running service.'}; $script:model.service=@{path=('"'+$State.wrapper+'"');state='Stopped';account='LocalSystem';mode='Manual';pid=10} }
+        Configure = { param($State) $script:model.events.Add('configure'); if($script:model.service -and ($script:model.service.state -ne 'Stopped' -or $script:model.service.name -ne (Get-DenbarServiceIdentity $State).name)){throw 'Cannot reconfigure a running service.'}; $script:model.service=@{path=('"'+$State.wrapper+'"');name=(Get-DenbarServiceIdentity $State).name;display=(Get-DenbarServiceIdentity $State).display;state='Stopped';account='LocalSystem';mode=(Get-DenbarServiceIdentity $State).mode;pid=10} }
         Start = { param($State) $script:model.events.Add('start'); $script:model.service.state='Running' }
         Wait = { param($State)
             $script:model.events.Add('wait')
@@ -62,7 +71,7 @@ function Model {
 try {
     $root = Package 'source package'
     $package = Get-DenbarPackage $root
-    Assert ($package.files.Count -eq 8) 'Manifest must cover the complete fixture.'
+    Assert ($package.files.Count -eq 12) 'Manifest must cover the complete fixture.'
     $previewScript=Join-Path $fixture 'preview.ps1'
     [IO.File]::WriteAllText($previewScript,'[CmdletBinding(SupportsShouldProcess=$true)]param([string]$Root,[string]$Core)'+"`r`n"+'. $Core; $ErrorActionPreference=''Stop''; Get-DenbarPackage $Root | Out-Null',$utf8)
     $previewOutput=& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $previewScript -Root $root -Core $core -WhatIf 2>&1
@@ -83,8 +92,8 @@ try {
     [IO.File]::WriteAllText($manifestPath,$savedManifest,$utf8)
     $config = Join-Path $root 'config'
     [IO.Directory]::CreateDirectory((Join-Path $config 'credentials')) | Out-Null
-    foreach ($name in @('sunshine.conf','credentials/cakey.pem','credentials/cacert.pem','sunshine_state.json','denbar-profiles.json.journal')) {
-        [IO.File]::WriteAllText((Join-Path $config $name),$(if($name -eq 'sunshine.conf'){''}else{'retained-'+$name}),$utf8)
+    foreach ($name in @('sunshine.conf','credentials/cakey.pem','credentials/cacert.pem','sunshine_state.json','denbar-profiles.previous.json')) {
+        [IO.File]::WriteAllText((Join-Path $config $name),$(if($name -eq 'sunshine.conf'){''}elseif($name -eq 'sunshine_state.json'){'{}'}else{'retained-'+$name}),$utf8)
     }
     (Get-Item -LiteralPath (Join-Path $config 'credentials/cakey.pem')).Attributes = [IO.FileAttributes]::Hidden
     $configInfo = Get-DenbarConfiguration $config
@@ -117,7 +126,8 @@ try {
     $installed = Invoke-DenbarServiceInstall $plan $data $backend
     Assert ($script:model.service.state -eq 'Running') 'Fresh installation must start the service once.'
     Assert (Test-Path -LiteralPath (Join-Path $installed.installRoot 'config/credentials/cakey.pem')) 'Hidden private key must be retained.'
-    Assert ((Get-Item -LiteralPath (Join-Path $installed.installRoot 'config/sunshine.conf')).Length -eq 0) 'Empty config must stay empty.'
+    Assert (Test-DenbarServiceImage $installed.configRoot) 'New service image must be configured.'
+    Assert ($script:model.service.name -eq 'denbar-stream' -and $script:model.service.mode -eq 'Auto') 'Cold boot requires the denbar-stream automatic service.'
     $state = Read-DenbarJson (Join-Path $data 'deployment.json')
     $snapshot = & $backend.Snapshot
     $same = New-DenbarServicePlan $package $state $snapshot $base '' $false
@@ -136,11 +146,11 @@ try {
     $script:model.fail='';$state=Read-DenbarJson (Join-Path $data 'deployment.json')
     $savedPortJournal=@(Get-ChildItem -LiteralPath (Join-Path $data 'history') -File|ForEach-Object{Read-DenbarJson $_.FullName}|Where-Object{$_.next.installRoot -eq $portPlan.target})[0]
     $savedPortJournal.id=[guid]::NewGuid().ToString('N');$savedPortJournal.phase='rollingBack'
-    [IO.File]::WriteAllText((Join-Path $state.configRoot 'sunshine_state.json'),'pairing after port rollback',$utf8)
+    Set-TestPairingProgress $state 'pairing after port rollback'
     Write-DenbarJson $savedPortJournal (Join-Path $data 'transaction.json') $backend
     Invoke-DenbarServiceRecovery $data $backend $base|Out-Null
     Assert ((Read-DenbarJson (Join-Path $data 'deployment.json')).basePort -eq 50000 -and $script:model.syncedPort -eq 50000) 'Repeated port recovery must keep readiness and owned rules on the actual retained port.'
-    Assert ([IO.File]::ReadAllText((Join-Path $state.configRoot 'sunshine_state.json')) -ceq 'pairing after port rollback') 'Repeated port recovery must preserve post-rollback pairing progress.'
+    Assert ((Read-DenbarJson (Join-Path $state.configRoot 'sunshine_state.json')).progress -ceq 'pairing after port rollback') 'Repeated port recovery must preserve post-rollback pairing progress.'
     [IO.File]::WriteAllText((Join-Path $state.configRoot 'sunshine.conf'),'',$utf8)
     $state.basePort=47989;Write-DenbarJson $state (Join-Path $data 'deployment.json') $backend
     $snapshot=& $backend.Snapshot
@@ -153,26 +163,26 @@ try {
     Reject { Invoke-DenbarServiceInstall $upgrade $data $backend } 'Injected readiness failure must surface.'
     Assert ($script:model.service.path -eq ('"'+$state.wrapper+'"') -and $script:model.service.state -eq 'Running') 'Failure must restore the old service and running state.'
     Assert ((Read-DenbarJson (Join-Path $data 'deployment.json')).installRoot -eq $state.installRoot) 'Failure must retain old ownership ledger.'
-    Assert (Test-Path -LiteralPath (Join-Path $state.installRoot 'config/denbar-profiles.json.journal')) 'Profile recovery metadata must not be deleted.'
+    Assert (Test-Path -LiteralPath (Join-Path $state.installRoot 'config/denbar-profiles.previous.json')) 'Profile recovery metadata must not be deleted.'
     $script:model.fail=''
     $next = Invoke-DenbarServiceInstall (New-DenbarServicePlan $second $state (& $backend.Snapshot) $base '' $true) $data $backend
     Assert ($next.packageId -eq $second.id) 'Managed upgrade must commit the new version.'
     Assert (Test-Path -LiteralPath $state.installRoot) 'Upgrade must retain the old version.'
     Assert ([bool](Get-Command Invoke-DenbarServiceRecovery -ErrorAction SilentlyContinue)) 'Crash recovery API is not implemented.'
     $pending=[pscustomobject]@{schemaVersion=1;id=[guid]::NewGuid().ToString('N');phase='switching';prior=$state;priorRunning=$true;next=$next;backup=$next.backup;started=$true}
-    [IO.File]::WriteAllText((Join-Path $next.configRoot 'sunshine_state.json'),'new pairing progress',$utf8)
+    Set-TestPairingProgress $next 'new pairing progress'
     Write-DenbarJson $pending (Join-Path $data 'transaction.json') $backend
     Invoke-DenbarServiceRecovery $data $backend $base | Out-Null
     Assert ((Read-DenbarJson (Join-Path $data 'deployment.json')).installRoot -eq $state.installRoot) 'Crash recovery must restore old ownership.'
-    Assert ([IO.File]::ReadAllText((Join-Path $state.configRoot 'sunshine_state.json')) -ceq 'new pairing progress') 'Rollback must retain new pairings accepted by the candidate.'
+    Assert ((Read-DenbarJson (Join-Path $state.configRoot 'sunshine_state.json')).progress -ceq 'new pairing progress') 'Rollback must retain new pairings accepted by the candidate.'
     Assert (-not(Test-Path -LiteralPath (Join-Path $data 'transaction.json'))) 'Completed recovery must archive its journal.'
-    [IO.File]::WriteAllText((Join-Path $state.configRoot 'sunshine_state.json'),'pairing after prior restart',$utf8)
-    [IO.File]::WriteAllText((Join-Path $next.configRoot 'sunshine_state.json'),'stale candidate data',$utf8)
+    Set-TestPairingProgress $state 'pairing after prior restart'
+    Set-TestPairingProgress $next 'stale candidate data'
     $pending.id=[guid]::NewGuid().ToString('N')
     $backend.trustedOperators=@('S-1-5-21-1-2-3-1001')
     Write-DenbarJson $pending (Join-Path $data 'transaction.json') $backend
     Invoke-DenbarServiceRecovery $data $backend $base | Out-Null
-    Assert ([IO.File]::ReadAllText((Join-Path $state.configRoot 'sunshine_state.json')) -ceq 'pairing after prior restart') 'Repeated rollback must never overwrite pairings accepted after the prior service resumed.'
+    Assert ((Read-DenbarJson (Join-Path $state.configRoot 'sunshine_state.json')).progress -ceq 'pairing after prior restart') 'Repeated rollback must never overwrite pairings accepted after the prior service resumed.'
     Assert ((Read-DenbarJson (Join-Path $data 'deployment.json')).operators -contains 'S-1-5-21-1-2-3-1001') 'Recovered metadata must retain trusted readers introduced by another operator.'
     $script:model.fail='stop';$script:model.failedOnce=$false
     Reject { Invoke-DenbarServiceInstall (New-DenbarServicePlan $second $state (& $backend.Snapshot) $base '' $true) $data $backend } 'Stop failure must not be hidden.'
@@ -232,8 +242,57 @@ try {
     Assert (-not (Test-Path -LiteralPath $reinstallJournal)) 'Completed detached recovery must archive its transaction.'
     Assert (Test-Path -LiteralPath (Join-Path $replacement.configRoot 'sunshine_state.json')) 'Detached recovery must retain the candidate config.'
 
+    # Build an actual V1 ledger and package; legacy binaries never qualify as new media.
+    $legacyBase = Join-Path $fixture 'legacy-base'
+    $legacyData = Join-Path $fixture 'legacy-data'
+    $legacyRoot = Package 'legacy-base/old' 'legacy' -Legacy
+    $legacyPackage = Get-DenbarPackage $legacyRoot 1
+    Reject { Get-DenbarPackage $legacyRoot } 'Legacy packages must not install as the new release.'
+    $legacy = [pscustomobject]@{schemaVersion=1;packageId=$legacyPackage.id;manifestHash=$legacyPackage.manifestHash;installRoot=$legacyRoot;configRoot=(Join-Path $legacyRoot 'config');wrapper=(Join-Path $legacyRoot 'tools/sunshinesvc.exe');basePort=47989;rules=@('oldtcp','oldudp')}
+    [IO.Directory]::CreateDirectory($legacy.configRoot) | Out-Null
+    [IO.Directory]::CreateDirectory($legacyData) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $legacy.configRoot 'sunshine.conf'),'# old image',$utf8)
+    [IO.File]::WriteAllText((Join-Path $legacy.configRoot 'apps.json'),'{"apps":[],"env":{}}',$utf8)
+    $legacyBackend = Model
+    & $legacyBackend.Configure $legacy
+    & $legacyBackend.Start $legacy
+    Write-DenbarJson $legacy (Join-Path $legacyData 'deployment.json') $legacyBackend
+    $unexpected = & $legacyBackend.Snapshot
+    $unexpected.service.name = 'foreign'
+    Reject { New-DenbarServicePlan $package $legacy $unexpected $legacyBase '' $true } 'Matching paths alone do not authorize renaming a foreign SCM service.'
+    $unexpected.service.name = 'SunshineService'
+    $script:model.fail='wait'
+    $migration = New-DenbarServicePlan $package $legacy (& $legacyBackend.Snapshot) $legacyBase '' $true
+    Reject { Invoke-DenbarServiceInstall $migration $legacyData $legacyBackend } 'A failed migration must surface.'
+    Assert ($script:model.service.name -eq 'SunshineService' -and $script:model.service.state -eq 'Running' -and $script:model.service.mode -eq 'Manual') 'Migration rollback must restore the V1 service identity and startup mode.'
+    Assert ([IO.File]::ReadAllText((Join-Path $legacy.configRoot 'sunshine.conf')) -ceq '# old image') 'Rollback must restore the old image settings.'
+    Assert ([IO.File]::ReadAllText((Join-Path $legacy.configRoot 'apps.json')) -ceq '{"apps":[],"env":{}}') 'Rollback must preserve the old app catalog.'
+    $migration = New-DenbarServicePlan $package (Read-DenbarJson (Join-Path $legacyData 'deployment.json')) (& $legacyBackend.Snapshot) $legacyBase '' $true
+    $migrated = Invoke-DenbarServiceInstall $migration $legacyData $legacyBackend
+    Assert ($migrated.schemaVersion -eq 2 -and $script:model.service.name -eq 'denbar-stream' -and $script:model.service.display -eq 'denbar-stream') 'Successful migration must commit the new service registration and ledger.'
+    Assert ($script:model.service.mode -eq 'Auto' -and $script:model.service.state -eq 'Running') 'Migrated running services must restart automatically.'
+    Reject { Invoke-DenbarServiceRollback $migrated $legacyData $legacyBase $legacyBackend $false } 'Planned rollback must not interrupt an undrained running service.'
+    $oldService = Invoke-DenbarServiceRollback $migrated $legacyData $legacyBase $legacyBackend $true
+    Assert ($oldService.schemaVersion -eq 1 -and $script:model.service.name -eq 'SunshineService') 'Planned rollback must restore the archived legacy identity.'
+    $migration = New-DenbarServicePlan $package $oldService (& $legacyBackend.Snapshot) $legacyBase '' $true
+    $migrated = Invoke-DenbarServiceInstall $migration $legacyData $legacyBackend
+    Reject { Invoke-DenbarServiceUninstall $migrated $legacyData $legacyBase $legacyBackend $false } 'Uninstall must require explicit permission to interrupt a running service.'
+    Assert ($script:model.service.state -eq 'Running') 'Rejected uninstall must leave the running installation intact.'
+    $savedRemove = $legacyBackend.Remove
+    $legacyBackend.Remove = { throw 'Injected interrupted removal.' }
+    Reject { Invoke-DenbarServiceUninstall $migrated $legacyData $legacyBase $legacyBackend $true } 'Interrupted uninstall must be reported.'
+    Assert ((Read-DenbarJson (Join-Path $legacyData 'transaction.json')).operation -eq 'uninstall') 'Interrupted uninstall must remain recoverable.'
+    $legacyBackend.Remove = $savedRemove
+    Invoke-DenbarServiceRecovery $legacyData $legacyBackend $legacyBase | Out-Null
+    Assert (-not $script:model.service -and (Test-Path -LiteralPath $migrated.configRoot)) 'Recovery must complete uninstall and retain private configuration.'
+    $eventsBefore = $script:model.events.Count
+    Invoke-DenbarServiceUninstall $migrated $legacyData $legacyBase $legacyBackend $true | Out-Null
+    Assert ($script:model.events.Count -eq $eventsBefore) 'Repeating a completed uninstall must have no side effects.'
+    $backend = Model
+
     $entry = Package 'detached entry point' 'entry'
     $entryTools = Join-Path $entry 'tools/denbar'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../tools/denbar/service-image.ps1'),(Join-Path $PSScriptRoot '../../tools/denbar/service-credentials.ps1') -Destination $entryTools
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../tools/denbar/service.ps1'),$core -Destination $entryTools
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../scripts/denbar/Install-Denbar.cmd') -Destination $entry
     $mockRuntime = @'
@@ -284,6 +343,30 @@ function Get-DenbarWindowsSnapshot { return @{service=$null;legacy=@();processes
     }
     $runtime=Join-Path $PSScriptRoot '../../tools/denbar/service-runtime.ps1'
     if(Test-Path -LiteralPath $runtime){. $runtime}
+    $script:DenbarTrustedOperators = @('S-1-5-21-1-2-3-1001')
+    Assert (@(Get-DenbarPrivateReaders 'C:\Program Files\DenbarStream\version\config\credentials\key.pem').Count -eq 0) 'A deployment operator must not be granted access to service secrets.'
+    Assert (@(Get-DenbarPrivateReaders 'C:\ProgramData\DenbarStream\backups\version\config-inventory.json').Count -eq 0) 'Backups must stay restricted to the service and administrators.'
+    Assert (@(Get-DenbarPrivateReaders 'C:\ProgramData\DenbarStream\deployment.json') -contains $script:DenbarTrustedOperators[0]) 'Deployment metadata must remain readable to the recorded operator.'
+    $instanceSid = 'S-1-5-80-1271156088-381130952-427989999-1908317318-240213649'
+    Assert ((@(Get-DenbarPrivateReaders 'C:/Program Files/DenbarStream/host/config/denbar-management.json') -join ',') -ceq $instanceSid) 'Only the external instance service may read the runtime management handoff.'
+    Assert (@(Get-DenbarPrivateReaders 'C:/ProgramData/DenbarStream/backups/version/config/denbar-management.json').Count -eq 0) 'Historical passwords must never be exposed through the archive.'
+    $script:capturedRules = @()
+    function Get-NetFirewallRule {}
+    function New-NetFirewallRule {
+        param($Name,$DisplayName,$Enabled,$Direction,$Program,$Protocol,$LocalPort,$Profile,$RemoteAddress,$Action)
+        $script:capturedRules += [pscustomobject]@{name=$Name;program=$Program;ports=$LocalPort;action=$Action;profile=$Profile;remote=$RemoteAddress;protocol=$Protocol}
+    }
+    Set-DenbarWindowsRules $migrated $false
+    $tcpRule = $script:capturedRules[0]
+    $blockRule = $script:capturedRules[2]
+    Assert ($tcpRule.program -ieq (Join-Path $migrated.installRoot 'denbar-stream.exe') -and $tcpRule.ports -notcontains 47990 -and $tcpRule.ports -contains 47984) 'Media access must only permit the renamed media image and streaming ports.'
+    Assert ($tcpRule.action -eq 'Allow' -and $tcpRule.remote -eq 'Any' -and $tcpRule.profile -eq 'Any' -and ($tcpRule.ports -join ',') -eq '47984,47989,48010') 'The edge ACL must be able to authorize routed clients on exactly the media TCP ports.'
+    $udpRule = $script:capturedRules[1]
+    Assert ($udpRule.protocol -eq 'UDP' -and $udpRule.remote -eq 'Any' -and ($udpRule.ports -join ',') -eq '47998,47999,48000') 'Routed UDP media must use only the three stream ports.'
+    $script:capturedRules = @()
+    Set-DenbarWindowsRules $legacy $false
+    Assert ($script:capturedRules.Count -eq 2 -and $script:capturedRules[0].remote -eq 'LocalSubnet' -and $script:capturedRules[0].profile -eq 'Private') 'Legacy rollback must preserve the original network scope.'
+    Assert ($blockRule.action -eq 'Block' -and $blockRule.ports -eq 47990 -and $blockRule.profile -eq 'Any' -and $blockRule.remote.Count -eq 3) 'Remote management must have an explicit block rule that preserves loopback.'
     Assert ([bool](Get-Command ConvertTo-DenbarPowerShellLiteral -ErrorAction SilentlyContinue)) 'UAC serialization API is not implemented.'
     foreach($value in @('space path','single''quote & (group)!',('unicode-'+[char]0x4e2d+[char]0x6587),'$literal`backtick')){
         $roundtrip=& ([scriptblock]::Create((ConvertTo-DenbarPowerShellLiteral $value)))
@@ -301,7 +384,7 @@ function Get-DenbarWindowsSnapshot { return @{service=$null;legacy=@();processes
     Reject { Assert-DenbarAccessPolicy $safeAcl $true @('S-1-5-32-545') $false } 'Broad groups must never become private readers through metadata.'
     Reject { New-DenbarWindowsBackend @(@{operatorSid='S-1-5-11'}) } 'Unsafe operator groups must be rejected before setting any ACL.'
     $launchers=Join-Path $PSScriptRoot '../../scripts/denbar'
-    foreach($name in @('Install','Start','Stop','Status','Recover')){Assert (Test-Path -LiteralPath (Join-Path $launchers ($name+'-Denbar.cmd'))) 'ZIP root launcher is not implemented.'}
+    foreach($name in @('Install','Start','Stop','Status','Recover','Uninstall','Rollback')){Assert (Test-Path -LiteralPath (Join-Path $launchers ($name+'-Denbar.cmd'))) 'ZIP root launcher is not implemented.'}
     $cli=Join-Path $fixture ('cli & ('+[char]0x4e2d+[char]0x6587+')!')
     [IO.Directory]::CreateDirectory((Join-Path $cli 'tools/denbar'))|Out-Null
     Copy-Item -LiteralPath (Join-Path $launchers 'Status-Denbar.cmd') -Destination $cli

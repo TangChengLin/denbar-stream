@@ -17,6 +17,7 @@ param(
     [string]$LauncherPath,
     [switch]$AllowStop,
     [switch]$NoElevation,
+    [Parameter(DontShow)][switch]$FromSingleFileInstaller,
     [Parameter(DontShow)][string]$ExpectedManifestHash,
     [Parameter(DontShow)][string]$ResultPath,
     [Parameter(DontShow)][string]$OperatorSid
@@ -61,6 +62,7 @@ function Invoke-DenbarElevation($Package) {
 }
 try {
     if($env:OS -ne 'Windows_NT'){throw 'These deployment commands require Windows.'}
+    if($FromSingleFileInstaller){$script:DenbarInstallerProcessId=Get-DenbarInstallerParentId}
     if(-not $PackageRoot){$PackageRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))}
     if(-not $InstallBase){$InstallBase=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'DenbarStream'}
     $InstallBase=Get-DenbarPath $InstallBase

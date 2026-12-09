@@ -275,7 +275,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          for suite in service service-image service-credentials verify-install backup-acl installer-image; do
+          for suite in service service-image service-credentials verify-install backup-acl installer-image single-file; do
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests/denbar/$suite.Tests.ps1"
           done
 
@@ -325,6 +325,10 @@ jobs:
           # move
           mv ./cpack_artifacts/denbar-stream.msi ../artifacts/denbar-stream-${{ matrix.name }}-installer.msi
           mv ./cpack_artifacts/denbar-stream.zip ../artifacts/denbar-stream-${{ matrix.name }}-lite.zip
+          if [[ "${{ matrix.name }}" == "Windows-AMD64" ]]; then
+            cmake "-DPACKAGE_ZIP=../artifacts/denbar-stream-${{ matrix.name }}-lite.zip" -DOUTPUT_DIR=../artifacts \
+              -P ../cmake/packaging/managed_installer/package.cmake
+          fi
 
       - name: Sign Windows installers
         # ARM64 is not currently supported, see https://github.com/Azure/artifact-signing-action/issues/92
@@ -337,7 +341,7 @@ jobs:
           certificate-profile-name: ${{ inputs.azure_signing_cert_profile }}
           endpoint: ${{ inputs.azure_signing_endpoint }}
           files-folder: artifacts
-          files-folder-filter: msi
+          files-folder-filter: msi,exe
           files-folder-recurse: false
           signing-account-name: ${{ inputs.azure_signing_account }}
 
@@ -348,6 +352,11 @@ jobs:
         run: |
           $msi = Get-Item "artifacts/denbar-stream-${{ matrix.name }}-installer.msi" -ErrorAction Stop
           $zip = Get-Item "artifacts/denbar-stream-${{ matrix.name }}-lite.zip" -ErrorAction Stop
+          $packages = @($msi,$zip)
+          if ('${{ matrix.name }}' -eq 'Windows-AMD64') {
+            $managed = Get-Item 'artifacts/denbar-stream.exe' -ErrorAction Stop
+            $packages += $managed
+          }
           if ($env:SIGNED_PAYLOAD -eq 'true') {
             $extracted = Join-Path $env:RUNNER_TEMP 'denbar-signature-check'
             Expand-Archive $zip.FullName $extracted
@@ -357,11 +366,13 @@ jobs:
                 throw "Invalid or missing signature for $name in the packaged ZIP."
               }
             }
-            if ((Get-AuthenticodeSignature $msi.FullName).Status -ne 'Valid') {
-              throw 'Invalid installer signature.'
+            foreach ($installer in ($packages | Where-Object Extension -in '.exe','.msi')) {
+              if ((Get-AuthenticodeSignature $installer.FullName).Status -ne 'Valid') {
+                throw "Invalid installer signature on $($installer.Name)."
+              }
             }
           }
-          foreach ($package in @($msi,$zip)) {
+          foreach ($package in $packages) {
             $digest = (Get-FileHash $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$digest  $($package.Name)" | Set-Content -Encoding ascii "$($package.FullName).sha256"
           }

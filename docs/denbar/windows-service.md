@@ -1,4 +1,18 @@
-# Windows ZIP 一键 SYSTEM 服务
+# Windows 受管串流服务
+
+## 单文件安装
+
+Windows x64 主机只需接收发行目录中的 `denbar-stream.exe`。双击并确认 UAC 后，安装器校验内嵌 ZIP，把媒体程序、服务包装器和配置部署到受保护的版本目录，注册自动启动的 `denbar-stream` 服务，并在验证媒体进程和监听端口后报告成功。目标主机应已有活动桌面和 NVIDIA 驱动。
+
+再次运行相同安装包时，健康且配置一致的运行中服务继续串流。新版本沿用受管配置和配对；运行中的服务需要先在业务侧排空，随后执行 `.\denbar-stream.exe /AllowStop`。排空并停止的服务可直接双击升级。回退到本机上一受管版本用 `/Rollback`，运行中回退同样需要 `/AllowStop`。恢复中断事务用 `/Recover`。使用 `/S` 可静默执行，运维脚本应等待进程退出并检查退出码。
+
+若运维已手动停止服务，重复运行相同安装包或升级会保留停服状态。维护完成后，使用管理员 PowerShell 执行 `Start-Service denbar-stream`。
+
+受管 ZIP 与单文件安装共享部署记录。原生 MSI、旧 NSIS 或上游 Sunshine 注册的服务需要按下文迁移，先备份、排空并通过其原安装器注销，随后用 `.\denbar-stream.exe '/ConfigSource=D:\备份\config'` 导入保留的同机配置。
+
+开发机运行 `tools\denbar\develop.ps1 -Action Installer` 构建单文件，输出路径为 `cmake-build-denbar-release/dist/managed/<提交及包指纹>/denbar-stream.exe`。Windows AMD64 发布任务把外壳与内层媒体文件一并按现有发布流程签名，再生成最终 SHA-256。
+
+## ZIP 安装
 
 完整解压新 ZIP 到普通工作目录。目标 RTX 30/50 主机需要 Windows、适配显卡的 Nvidia 驱动和有效桌面，
 不需要 IDE、MSYS2、Python 或 Node。工具使用 Windows 自带 PowerShell 5.1，也支持 PowerShell 7。
@@ -6,13 +20,17 @@
 
 ## 首次安装
 
-双击 ZIP 根目录的 Install-Denbar.cmd，在目标机器确认 Windows UAC。脚本会：
+首次部署前，先用普通游戏账号登录目标 Windows 的本地控制台，确认可见桌面且显示设备可用。在这个会话中双击单文件安装器，或运行 ZIP 根目录的 `Install-Denbar.cmd`，再通过 UAC 授权安装。安装过程如下。
 
 1. 校验完整发行文件，检查同名服务、前台实例、端口和目录权限。
 2. 将完整包复制到 Program Files 下的独立版本目录，并保护文件权限。
 3. 备份同机完整配置，在受保护的候选配置目录生成服务镜像。私钥、凭据、已有配对和备份仅供 SYSTEM 与管理员读取。
 4. 将 `tools/sunshinesvc.exe` 注册为 `denbar-stream`，显示名为 `denbar-stream`，使用 LocalSystem 账号，随 Windows 自动启动。
 5. 由包装器在活动控制台启动 `denbar-stream.exe`，校验实际媒体 PID、父 PID、SYSTEM 令牌、控制台会话和监听端口，再提交受管部署记录。
+
+若 Windows 尚无活动控制台，安装验证立即报告 `Log in to an interactive Windows desktop before starting capture.`，安装器进入事务回退。若已有控制台但媒体子进程或端口未就绪，验证最多等待 60 秒。登录控制台并排除显示或驱动问题后重试安装。若上次事务中断，先运行 `Recover-Denbar.cmd` 或单文件安装器的 `/Recover`。
+
+已安装的服务随系统启动。包装器会先向 SCM 报告 Running，找不到活动控制台或无法取得会话令牌时，每三秒重试。包装器本身不会登录游戏账号。控制台可能仍停在 Windows 登录屏幕，另一个 RDP 会话也可能显示不同的桌面。接单前应确认游戏账号所在的控制台桌面可捕获、输入可用，并用盒子验收首帧。
 
 新主机首次安装会在媒体进程启动前离线生成本机 HTTPS 管理账号和随机口令，关闭通过欢迎页抢先设置账号的窗口。媒体进程按机生成主机证书。
 从同机便携实例迁移时，先正常结束它，再从该目录运行安装入口；包旁已有 config 会被保留。
@@ -22,9 +40,16 @@
 .\tools\denbar\service.ps1 -Action Install -ConfigSource 'D:\OldDenbar\config'
 ```
 
-唯一的“云游戏”入口调用 `%ProgramFiles%\denbar-instance\denbar-launcher.exe`，并显式设置 `elevated=false`。若独立的启动器包安装在另一受保护目录，使用 `-LauncherPath` 指定完整路径。升级会沿用上次登记的路径。镜像启用 DDX、NVENC 和 LAN/WAN 强制加密，关闭 UPnP，由实例服务管理显示模式。
+镜像启用 `require_registered_app = enabled`，在受管应用目录中安装下列两项。实例服务按独占租约选择其中一项，已配对盒子的 `/applist` 只列出这一项。
 
-镜像使用 `require_registered_app = enabled`，盒子须通过应用列表里的“云游戏”编号发起会话。该入口设置 `allow-client-quit=false`，盒子退出和管理端批量撤权都会断开媒体连接并保留启动器与游戏。实例服务确认存档安全后，通过本机 `POST /api/apps/close` 结束应用。
+| 租约 entryType | 入口 | Moonlight 应用 ID | Windows 行为 |
+| --- | --- | --- | --- |
+| `game` | 云游戏 | `1811640719` | 以游戏用户身份运行 `%ProgramFiles%\denbar-instance\denbar-launcher.exe`，由启动器启动本局游戏。 |
+| `desktop` | 云桌面 | `7608024` | 直接串流已登录的 Windows 控制台桌面。入口没有启动命令，也不执行全局准备命令。 |
+
+**本次先交付云桌面。** 全新主机即使尚未安装游戏启动器，也可以接受桌面租约。实例控制服务应显式发送 `"entryType":"desktop"`。申请游戏租约而启动器缺失时，开窗接口返回 HTTP 503 和 `game_launcher_unavailable`。将实际游戏启动器安装到已登记路径后，下一次游戏租约会重新检查，无需重装串流服务。
+
+两个入口均设置 `elevated=false` 和 `allow-client-quit=false`。若独立启动器位于另一受保护目录，用 `-LauncherPath` 指定完整路径，升级会沿用该路径。盒子退出时断开串流，已启动的游戏或桌面入口继续保留，供同局同角色恢复。收局后由实例服务调用本机 `POST /api/apps/close` 关闭入口，游戏局应先完成存档，关闭桌面入口不会注销 Windows 用户。镜像启用 DDX、NVENC 和 LAN/WAN 强制加密，关闭 UPnP，由实例服务管理显示模式。
 
 若旧配置的 `display_device.state` 仍含待恢复的桌面布局，安装会保留该文件并停止。请在主机排空后用原媒体服务完成显示恢复，再由实例服务接管显示模式。
 
@@ -53,6 +78,21 @@ Get-DenbarHostCertificateFingerprint -ConfigRoot $record.configRoot
 命令读取 `sunshine.conf` 中的 `cert`，缺省为 `credentials/cacert.pem`，并计算完整 DER 证书的 SHA-256。将输出的 64 位十六进制值随主机标识录入实例服务的受保护信任配置。适配器在发送 HTTPS Basic 凭据前，必须比对服务端实际叶证书的 DER SHA-256。无需导出私钥或开放媒体配置目录。
 
 换证时排空主机，保留受保护的旧证书及密钥，记录旧指纹。停止媒体服务，由管理员安装新证书与匹配密钥，或在维护流程内重新初始化该机身份。重新启动后，从同机受保护文件重新计算指纹，在实例服务更新该主机的固定值，验证旧指纹被拒绝、新指纹可以完成本机管理请求，再恢复调度。回退时同时恢复旧证书、密钥及对应的固定值。
+
+## RK3576 免网页配对
+
+盒子启动器为本局生成四位 PIN，保留前导零，通过已认证的控制通道把 PIN 交给 `denbar-instance`。实例服务核验独占租约和盒子来源地址后，通过本机 HTTPS 操作配对窗口。管理凭据只保存在 Windows 主机。
+
+1. 实例服务校验证书指纹，带 Basic 凭据读取 `GET /api/csrf-token`。随后在 `X-CSRF-Token` 请求头发送令牌，使用 `Content-Type: application/json`。
+2. 向 `POST /api/denbar/pairing-window` 提交本局参数。例如桌面局的请求体为 `{"sessionId":"lease-42","address":"192.0.2.20","pin":"<PIN>","ttlSeconds":60,"entryType":"desktop"}`。将示例地址换为主机实际看到的盒子来源 IP，将 `<PIN>` 换成本局四位字符串。游戏局使用 `"entryType":"game"`，旧调用省略该字段时也授权游戏。有效期为 1 至 120 秒，截止时间须在租约内。收到 HTTP 201 后通知盒子向分配的媒体地址发起原生 Moonlight 配对。
+3. 使用 `GET /api/denbar/pairing-window?sessionId=<本局编号>` 查询，核对返回的 `entryType`。状态为 `paired` 后把 `clientUuid` 与角色一起记入租约，并用 `GET /api/clients/list` 复核 `named_certs` 中同一 `uuid` 的 `enabled=true` 和 `entryType`。实例服务重启后也按已记录的 UUID 和角色对账。已关闭或随媒体重启消失的窗口返回 404，已持久化的配对仍可查客户列表。角色或 UUID 不匹配时停止调度。没有角色字段的旧配对不能作为本次受管配对的回执。
+4. 盒子用本局证书请求 `/applist`，仅可启动所列的应用 ID。同局重连使用原证书，只能恢复该角色正在运行的入口。更换角色需要结束原租约、完成撤权和入口清理，再创建新窗口。`DELETE /api/denbar/pairing-window` 仅接收 `{"sessionId":"<本局编号>"}`，用于关闭窗口，已获授权的证书仍需单独撤权。
+
+窗口 `failed`、`expired` 或开窗返回 HTTP 409 时，核对当前租约、运行中的入口、待配对项和客户信任记录。以临时状态参数 `-1` 启动的媒体进程会拒绝受管窗口并返回 HTTP 409。排空主机后，使用可写、持久的本机状态文件正常启动，再恢复调度。
+
+收局时撤销边界 ACL，并向 `POST /api/clients/unpair` 提交 `{"uuid":"<本局 clientUuid>"}`。若持久化失败，接口返回 HTTP 503 和 `status:false`，本进程已禁用该证书并请求终止其串流，但磁盘可能仍保留旧授权。保持主机排空和边界封禁，修复状态文件的可写性及存储，使用**原 UUID** 重试。收到 `status:true` 后，复核客户列表中 UUID 已消失、原证书不能重连、串流已结束，再恢复调度。回退或恢复到旧备份前同样先排空，恢复后重新对账，防止旧配对再次生效。
+
+现有盒子在屏幕生成并显示 PIN。要实现首次免人工连接，盒子应先通过认证通道上报这次 PIN，待主机开窗后再发起 Moonlight 握手。完成握手还需证明持有相应证书私钥。[RK3576 盒子端修改交接](rk3576-client-handoff.md)
 
 ## 按需启停和查询
 
@@ -111,7 +151,7 @@ Get-DenbarHostCertificateFingerprint -ConfigRoot $record.configRoot
    Write-DenbarJson $evidence (Join-Path $vault 'migration.json') $permissions
    ```
 
-3. 使用 Windows“已安装的应用”中对应版本的 Sunshine 原卸载入口。核对 `Get-Service SunshineService,sunshinesvc -ErrorAction SilentlyContinue` 没有遗留注册，并检查原程序路径的防火墙规则已清理。执行 `.\Install-Denbar.cmd -ConfigSource (Join-Path $vault 'import\config')`。核对新服务、媒体父子 PID、唯一应用编号、管理证书固定值、媒体连通及旧配对处置结果，验收前保持排空。
+3. 使用 Windows“已安装的应用”中对应版本的 Sunshine 原卸载入口。核对 `Get-Service SunshineService,sunshinesvc -ErrorAction SilentlyContinue` 没有遗留注册，并检查原程序路径的防火墙规则已清理。执行 `.\Install-Denbar.cmd -ConfigSource (Join-Path $vault 'import\config')`。核对新服务、媒体父子 PID、管理证书固定值、媒体连通及旧配对处置结果。分别以游戏局和桌面局验收各自唯一可见的应用 ID，完成一局的清理后再测试下一局。验收前保持排空。
 
 4. 若验收失败，完成在途 Denbar 安装事务的恢复，再运行 `.\Uninstall-Denbar.cmd -AllowStop` 撤回已注册的候选服务。用已留存的原版包安装到原路径，停止原服务。将本次重装生成的配置另存到受保护的维护目录，再将 `original\config` 的完整副本放回原配置路径并核对备份清单。按已记录的启动方式、运行状态、旧版防火墙规则和证书固定值恢复服务。若验收期间产生了新配对，先与实例服务核对并处置这些变化，再恢复调度。
 

@@ -15,6 +15,7 @@
 #include <boost/process/v1.hpp>
 
 // local includes
+#include <src/config.h>
 #include <src/process.h>
 #include <src/utility.h>
 
@@ -42,13 +43,18 @@ namespace proc {
 
 #ifdef _WIN32
 /**
- * @brief Verify the packaged launcher name, privilege level and advertised Moonlight application ID.
+ * @brief Verify both managed Moonlight IDs and prevent the desktop entry from running external commands.
  */
-TEST(ProcessTest, WindowsImageAdvertisesOneGameLauncher) {
+TEST(ProcessTest, WindowsImageContainsGameLauncherAndCommandlessDesktop) {
+  auto previous_prep = std::move(config::sunshine.prep_cmds);
+  const auto restore = util::fail_guard([&] {
+    config::sunshine.prep_cmds = std::move(previous_prep);
+  });
+  config::sunshine.prep_cmds.emplace_back("unused-test-command", "unused-test-cleanup", true);
   const auto parsed = proc::parse("src_assets/windows/assets/apps.json");
   ASSERT_TRUE(parsed.has_value());
   const auto &apps = parsed->get_apps();
-  ASSERT_EQ(apps.size(), 1U);
+  ASSERT_EQ(apps.size(), 2U);
   EXPECT_EQ(apps.front().name, "云游戏");
   EXPECT_EQ(apps.front().id, "1811640719");
   const auto *program_files = std::getenv("ProgramFiles");
@@ -60,6 +66,15 @@ TEST(ProcessTest, WindowsImageAdvertisesOneGameLauncher) {
   EXPECT_TRUE(apps.front().wait_all);
   EXPECT_TRUE(apps.front().prep_cmds.empty());
   EXPECT_TRUE(apps.front().detached.empty());
+  const auto &desktop = apps.at(1);
+  EXPECT_EQ(desktop.name, "云桌面");
+  EXPECT_EQ(desktop.id, "7608024");
+  EXPECT_TRUE(desktop.cmd.empty());
+  EXPECT_TRUE(desktop.prep_cmds.empty());
+  EXPECT_TRUE(desktop.detached.empty());
+  EXPECT_FALSE(desktop.elevated);
+  EXPECT_FALSE(desktop.auto_detach);
+  EXPECT_FALSE(desktop.allow_client_quit);
 }
 
 TEST(ProcessTest, ExpandsEnvironmentNamesWithoutChangingTheirCase) {

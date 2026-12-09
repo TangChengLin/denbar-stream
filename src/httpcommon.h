@@ -4,6 +4,9 @@
  */
 #pragma once
 
+// standard includes
+#include <mutex>
+
 // lib includes
 #include <curl/curl.h>
 
@@ -12,6 +15,11 @@
 #include "thread_safe.h"
 
 namespace http {
+  /**
+   * @brief Serialize reads and read-modify-write transactions on the state file shared by credentials and client trust.
+   * @return File mutex acquired after the paired-client mutex whenever both are required.
+   */
+  std::mutex &state_file_mutex();
 
   /**
    * @brief Initialize shared HTTP client state.

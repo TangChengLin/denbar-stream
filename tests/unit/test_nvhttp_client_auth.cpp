@@ -10,6 +10,7 @@
 // standard includes
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -144,6 +145,34 @@ TEST_F(ClientAuthorizationTest, DuplicateCertificateIdentityFailsClosed) {
   ASSERT_TRUE(nvhttp::test_support::duplicate_client(uuid));
 
   EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+}
+
+TEST_F(ClientAuthorizationTest, PersistedEntryRolesRetainLegacyCompatibilityAndRejectMalformedPolicies) {
+  const auto identity = crypto::gen_creds("lease-role-fixture", 2048);
+  const auto uuid = nvhttp::test_support::add_client("lease", identity.x509, true);
+  ASSERT_FALSE(uuid.empty());
+  const auto original = nlohmann::json::parse(std::ifstream(config::nvhttp.file_state));
+  EXPECT_FALSE(nvhttp::get_all_clients().at(0).contains("entryType"));
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(identity.x509));
+  for (const auto &value : nlohmann::json::array({"game", "desktop", "Desktop", "", nullptr, nlohmann::json::array({"desktop"})})) {
+    SCOPED_TRACE(value.dump());
+    auto state = original;
+    state["root"]["named_devices"][0]["entryType"] = value;
+    std::ofstream(config::nvhttp.file_state) << state;
+    nvhttp::test_support::reload_client_state();
+    const bool valid = value == "game" || value == "desktop";
+    EXPECT_EQ(nvhttp::test_support::authorize_client_certificate(identity.x509), valid);
+    EXPECT_EQ(nvhttp::set_client_enabled(uuid, true), valid);
+    if (valid) {
+      EXPECT_EQ(nvhttp::get_all_clients().at(0).at("entryType"), value);
+      EXPECT_EQ(nlohmann::json::parse(std::ifstream(config::nvhttp.file_state)).at("root").at("named_devices").at(0).at("entryType"), value);
+    } else {
+      ASSERT_TRUE(nvhttp::set_client_enabled(uuid, false));
+      nvhttp::test_support::reload_client_state();
+      EXPECT_FALSE(nvhttp::set_client_enabled(uuid, true));
+      EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(identity.x509));
+    }
+  }
 }
 
 TEST_F(ClientAuthorizationTest, RePairingReplacesDuplicateCertificateIdentity) {

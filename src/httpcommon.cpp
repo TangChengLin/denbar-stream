@@ -49,6 +49,11 @@ namespace http {
   std::string unique_id;  ///< Unique ID.
   net::net_e origin_web_ui_allowed;  ///< Origin web ui allowed.
 
+  std::mutex &state_file_mutex() {
+    static std::mutex mutex;
+    return mutex;
+  }
+
   /**
    * @brief Load persisted HTTP credentials and initialize shared request state.
    */
@@ -84,6 +89,7 @@ namespace http {
    * @return 0 on success, non-zero on failure.
    */
   int save_user_creds(const std::string &file, const std::string &username, const std::string &password, bool run_our_mouth) {
+    std::lock_guard file_lock {state_file_mutex()};
     pt::ptree outputTree;
 
     if (fs::exists(file)) {
@@ -114,6 +120,7 @@ namespace http {
    * @brief Check whether the Web UI credentials file exists and is readable.
    */
   bool user_creds_exist(const std::string &file) {
+    std::lock_guard file_lock {state_file_mutex()};
     if (!fs::exists(file)) {
       return false;
     }
@@ -135,6 +142,7 @@ namespace http {
    * @brief Reload the Web UI credentials from disk.
    */
   int reload_user_creds(const std::string &file) {
+    std::lock_guard file_lock {state_file_mutex()};
     pt::ptree inputTree;
     try {
       pt::read_json(file, inputTree);

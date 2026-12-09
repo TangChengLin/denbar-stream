@@ -64,7 +64,7 @@ case "$action" in
         export PYTHONPATH="$repo_native/third-party/dockle/src"
         configure
         cmake --build "$build" --target docs --parallel 1 ;;
-    Package)
+    Package|Installer)
         build=cmake-build-denbar-release; build_type=Release; tests=OFF
         configure
         cmake --build "$build" --parallel 2
@@ -74,6 +74,16 @@ case "$action" in
             revision="$revision-dirty"
         fi
         name="denbar-stream-$revision-win64-dev"
+        if [[ "$action" == Installer ]]; then
+            # Keep intermediate ZIPs and previous deliveries separate.
+            cpack -G ZIP --config "$build/CPackConfig.cmake" -B "$build/managed-work" \
+                "-DCPACK_PACKAGE_FILE_NAME=$name" -DCPACK_PACKAGE_VENDOR=Denbar
+            zip="$build/managed-work/$name.zip"
+            digest="$(sha256sum "$zip" | cut -c1-12)"
+            cmake "-DPACKAGE_ZIP=$zip" "-DOUTPUT_DIR=$build/dist/managed/$revision-$digest" \
+                -P cmake/packaging/managed_installer/package.cmake
+            exit 0
+        fi
         cpack -G ZIP --config "$build/CPackConfig.cmake" -B "$build/dist" \
             "-DCPACK_PACKAGE_FILE_NAME=$name" -DCPACK_PACKAGE_VENDOR=Denbar
         (cd "$build/dist" && sha256sum "$name.zip" > "$name.zip.sha256")

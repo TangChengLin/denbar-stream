@@ -354,6 +354,9 @@ protected:
     server->resource["^/api/denbar/profiles/apply$"]["POST"] = confighttp::applyDenbarProfile;
     server->resource["^/api/denbar/host-profile$"]["GET"] = confighttp::exportDenbarHostProfile;
     server->resource["^/api/denbar/diagnostics$"]["GET"] = confighttp::getDenbarDiagnostics;
+    for (const auto method : {"POST", "GET", "DELETE"}) {
+      server->resource["^/api/denbar/pairing-window$"][method] = confighttp::pairingWindow;
+    }
     server->resource["^/api/clients/unpair-all$"]["POST"] = confighttp::unpairAll;
     server->resource["^/api/apps/close$"]["POST"] = confighttp::closeApp;
     server->resource["^/api/config$"]["POST"] = confighttp::saveConfig;
@@ -2324,6 +2327,47 @@ TEST_F(DenbarConfigHttpTest, AuthenticationAndCsrfFailuresNeverWriteOrRestart) {
   EXPECT_EQ(read_test_file(profile_path), before);
   EXPECT_EQ(restarts, 0);
   EXPECT_FALSE(std::filesystem::exists(profile_path.string() + ".journal"));
+}
+
+TEST_F(DenbarConfigHttpTest, PairingWindowRequiresAuthenticationAndValidatesTheLeaseBeforeOpening) {
+  const std::string route = "/api/denbar/pairing-window";
+  nlohmann::json grant {{"sessionId", "test-lease-7"}, {"address", "192.0.2.10"}, {"pin", "0387"}, {"ttlSeconds", 30}, {"entryType", "desktop"}};
+  EXPECT_EQ(client->request("GET", route + "?sessionId=test-lease-7")->status_code, "401 Unauthorized");
+  auto auth = headers();
+  EXPECT_EQ(client->request("POST", route, grant.dump(), auth)->status_code, "400 Bad Request");
+  const auto token = nlohmann::json::parse(client->request("GET", "/csrf-token-test", "", auth)->content.string()).at("csrf_token").get<std::string>();
+  EXPECT_EQ(client->request("POST", route + "?csrf_token=" + token, grant.dump(), auth)->status_code, "400 Bad Request");
+  auto wrong_token = auth;
+  wrong_token.emplace("X-CSRF-Token", "invalid");
+  EXPECT_EQ(client->request("POST", route, grant.dump(), wrong_token)->status_code, "400 Bad Request");
+  auth.emplace("X-CSRF-Token", token);
+  auto wrong_type = auth;
+  wrong_type.erase("Content-Type");
+  wrong_type.emplace("Content-Type", "text/plain");
+  EXPECT_EQ(client->request("POST", route, grant.dump(), wrong_type)->status_code, "400 Bad Request");
+  EXPECT_EQ(client->request("POST", route + "?unused=1", grant.dump(), auth)->status_code, "400 Bad Request");
+  EXPECT_EQ(client->request("POST", route, std::string(1025, ' '), auth)->status_code, "400 Bad Request");
+  for (const auto &change : std::vector<nlohmann::json> {{{"pin", 387}}, {{"pin", "12a4"}}, {{"address", "localhost"}}, {{"address", "0.0.0.0"}}, {{"address", "224.0.0.1"}}, {{"address", "255.255.255.255"}}, {{"ttlSeconds", 0}}, {{"ttlSeconds", 121}}, {{"ttlSeconds", 4294967326ULL}}, {{"sessionId", ""}}, {{"another", true}}, {{"entryType", "both"}}, {{"entryType", nullptr}}}) {
+    auto invalid = grant;
+    invalid.update(change);
+    EXPECT_EQ(client->request("POST", route, invalid.dump(), auth)->status_code, "400 Bad Request");
+  }
+  EXPECT_EQ(client->request("POST", route, "{malformed", auth)->status_code, "400 Bad Request");
+  EXPECT_EQ(client->request("POST", route, R"({"sessionId":"a","sessionId":"b","address":"192.0.2.10","ttlSeconds":30,"pin":"0387"})", auth)->status_code, "400 Bad Request");
+  EXPECT_EQ(client->request("GET", route + "?sessionId=a&sessionId=b", "", auth)->status_code, "400 Bad Request");
+  EXPECT_EQ(client->request("GET", route + "?sessionId=test-lease-7", "", auth)->status_code, "404 Not Found");
+  const auto opened = client->request("POST", route, grant.dump(), auth);
+  ASSERT_EQ(opened->status_code, "201 Created");
+  const auto close = util::fail_guard([&] {
+    nvhttp::close_pairing_window("test-lease-7");
+  });
+  EXPECT_EQ(nlohmann::json::parse(opened->content.string()).at("status"), "waiting");
+  const auto status = client->request("GET", route + "?sessionId=test-lease-7", "", auth);
+  EXPECT_EQ(nlohmann::json::parse(status->content.string()), (nlohmann::json {{"status", "waiting"}, {"entryType", "desktop"}}));
+  EXPECT_EQ(client->request("POST", route, grant.dump(), auth)->status_code, "409 Conflict");
+  EXPECT_EQ(client->request("DELETE", route, grant.dump(), auth)->status_code, "400 Bad Request");
+  EXPECT_EQ(client->request("DELETE", route, R"({"sessionId":"another"})", auth)->status_code, "404 Not Found");
+  EXPECT_EQ(client->request("DELETE", route, R"({"sessionId":"test-lease-7"})", auth)->status_code, "200 OK");
 }
 
 TEST_F(DenbarConfigHttpTest, OrdinaryRestartCannotInterruptOrRaceAStream) {

@@ -11,7 +11,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <sstream>
@@ -421,8 +423,16 @@ namespace {
       original_pin_stdin_ = config::sunshine.flags[config::flag::PIN_STDIN];
       original_ping_timeout_ = config::stream.ping_timeout;
       config::sunshine.flags[config::flag::PIN_STDIN] = false;
+      ASSERT_TRUE(std::filesystem::create_directory(catalog_dir_));
+      const auto launcher = catalog_dir_ / "denbar-launcher.exe";
+      ASSERT_TRUE(std::ofstream(launcher).good());
+      auto catalog = nlohmann::json::parse(R"({"env":{},"apps":[{"name":"云游戏","allow-client-quit":false}]})");
+      catalog["apps"][0]["cmd"] = '"' + launcher.generic_string() + '"';
+      config::stream.file_apps = (catalog_dir_ / "apps.json").string();
+      std::ofstream(config::stream.file_apps) << catalog;
 
       server_ = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTP>>();
+      server_->config.address = "127.0.0.1";
       server_->config.port = 0;
       server_->config.reuse_address = true;
       server_->config.timeout_request = 5;
@@ -439,7 +449,7 @@ namespace {
       }
       ASSERT_NE(port_, 0) << "Pairing test server failed to start";
 
-      client_ = std::make_unique<SimpleWeb::Client<SimpleWeb::HTTP>>(std::format("localhost:{}", port_.load()));
+      client_ = std::make_unique<SimpleWeb::Client<SimpleWeb::HTTP>>(std::format("127.0.0.1:{}", port_.load()));
       client_->config.timeout = 5;
     }
 
@@ -458,6 +468,10 @@ namespace {
       server_.reset();
       config::sunshine.flags[config::flag::PIN_STDIN] = original_pin_stdin_;
       config::stream.ping_timeout = original_ping_timeout_;
+      config::stream.file_apps = original_catalog_;
+      std::filesystem::remove(catalog_dir_ / "apps.json");
+      std::filesystem::remove(catalog_dir_ / "denbar-launcher.exe");
+      std::filesystem::remove(catalog_dir_);
       BaseTest::TearDown();
     }
 
@@ -509,6 +523,8 @@ namespace {
     std::atomic<unsigned short> port_ {0};  ///< Ephemeral port assigned to the local server.
     bool original_pin_stdin_;  ///< Console-PIN flag restored after each test.
     std::chrono::milliseconds original_ping_timeout_;  ///< Configured client timeout restored after each test.
+    const std::string original_catalog_ = config::stream.file_apps;  ///< Application configuration to restore after the isolated test.
+    const std::filesystem::path catalog_dir_ = std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / ("pairing-catalog-" + crypto::rand_alphabet(32, "0123456789abcdef"));  ///< Unique directory for the inert registered launcher.
   };
 }  // namespace
 
@@ -558,6 +574,105 @@ TEST_F(PairingHttpHandlerTest, WebApprovalRequestRemainsPendingUntilCancelled) {
   ASSERT_FALSE(pairing_id.empty());
   EXPECT_TRUE(cancel_pairing(pairing_id));
   EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+}
+
+TEST_F(PairingHttpHandlerTest, WindowRejectsExistingTrustPendingRequestsAndOverlappingLeases) {
+  using namespace std::chrono_literals;
+  nvhttp::test_support::reset_client_state();
+  const auto old_state = config::nvhttp.file_state;
+  const auto state = std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / std::format("window-{}.json", crypto::rand_alphabet(16, "0123456789abcdef"));
+  config::nvhttp.file_state = state.string();
+  const auto cleanup = util::fail_guard([&] {
+    close_pairing_window("lease");
+    close_pairing_window("new-lease");
+    nvhttp::test_support::reset_client_state();
+    config::nvhttp.file_state = old_state;
+    std::filesystem::remove(state);
+  });
+  ASSERT_FALSE(nvhttp::test_support::add_client("prior", PUBLIC_CERT, false).empty());
+  EXPECT_FALSE(open_pairing_window("lease", "127.0.0.1", "0123", 10s));
+  nvhttp::test_support::reset_client_state();
+  std::string id;
+  ASSERT_EQ(insert_pair_session(pending_session("prior", "Prior", "127.0.0.1"), id), pair_session_insert_e::ADDED);
+  EXPECT_FALSE(open_pairing_window("lease", "127.0.0.1", "0123", 10s));
+  ASSERT_TRUE(cancel_pairing(id));
+  ASSERT_TRUE(open_pairing_window("lease", "::ffff:127.0.0.1", "0123", 10s));
+  EXPECT_EQ(pairing_window_status("lease"), nlohmann::json({{"status", "waiting"}, {"entryType", "game"}}));
+  EXPECT_TRUE(pairing_window_status("foreign").empty());
+  EXPECT_FALSE(close_pairing_window("foreign"));
+  EXPECT_FALSE(open_pairing_window("lease", "127.0.0.1", "9999", 100s));
+  EXPECT_FALSE(open_pairing_window("foreign", "127.0.0.1", "9999", 100s));
+  EXPECT_NE(request(server_certificate_target("first")).find("<paired>1</paired>"), std::string::npos);
+  EXPECT_EQ(pairing_window_status("lease"), nlohmann::json({{"status", "pairing"}, {"entryType", "game"}}));
+  EXPECT_TRUE(get_pending_pairings().empty());
+  EXPECT_NE(request(server_certificate_target("second")).find("<paired>0</paired>"), std::string::npos);
+  EXPECT_EQ(pairing_window_status("lease"), nlohmann::json({{"status", "failed"}, {"entryType", "game"}}));
+  EXPECT_NE(request("/pair?uniqueid=first&clientchallenge=00").find("Invalid uniqueid"), std::string::npos);
+  EXPECT_TRUE(get_all_clients().empty());
+  EXPECT_FALSE(open_pairing_window("lease", "127.0.0.1", "0123", 10s));
+  ASSERT_TRUE(open_pairing_window("new-lease", "127.0.0.1", "3456", 10s, pairing_entry_e::desktop));
+  ASSERT_NE(request(server_certificate_target("revoked")).find("<paired>1</paired>"), std::string::npos);
+  erase_all_clients();
+  EXPECT_EQ(pairing_window_status("new-lease"), nlohmann::json({{"status", "failed"}, {"entryType", "desktop"}}));
+  EXPECT_NE(request("/pair?uniqueid=revoked&clientchallenge=00").find("Invalid uniqueid"), std::string::npos);
+  EXPECT_TRUE(close_pairing_window("new-lease"));
+  ASSERT_TRUE(open_pairing_window("lease", "127.0.0.1", "0123", 10s));
+  erase_all_clients();
+  EXPECT_FALSE(nvhttp::test_support::window_holds_pin());
+  EXPECT_EQ(pairing_window_status("lease"), nlohmann::json({{"status", "failed"}, {"entryType", "game"}}));
+}
+
+TEST_F(PairingHttpHandlerTest, WindowWipesIdlePinAtDeadlineWithoutTraffic) {
+  using namespace std::chrono_literals;
+  nvhttp::test_support::reset_client_state();
+  const auto cleanup = util::fail_guard([] {
+    close_pairing_window("idle");
+  });
+  EXPECT_FALSE(open_pairing_window("bad id", "127.0.0.1", "0123", 1s));
+  EXPECT_FALSE(open_pairing_window("idle", "localhost", "0123", 1s));
+  EXPECT_FALSE(open_pairing_window("idle", "127.0.0.1", "12", 1s));
+  EXPECT_FALSE(open_pairing_window("idle", "127.0.0.1", "0123", 121s));
+  ASSERT_TRUE(open_pairing_window("idle", "127.0.0.1", "0123", 1s));
+  ASSERT_TRUE(nvhttp::test_support::window_holds_pin());
+  const auto wait_deadline = std::chrono::steady_clock::now() + 5s;
+  while (nvhttp::test_support::window_holds_pin() && std::chrono::steady_clock::now() < wait_deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_FALSE(nvhttp::test_support::window_holds_pin());
+  EXPECT_EQ(pairing_window_status("idle"), nlohmann::json({{"status", "expired"}, {"entryType", "game"}}));
+  EXPECT_TRUE(close_pairing_window("idle"));
+  EXPECT_FALSE(nvhttp::test_support::window_owns_timer());
+  ASSERT_TRUE(open_pairing_window("idle", "127.0.0.1", "0123", 120s));
+  EXPECT_TRUE(nvhttp::test_support::window_owns_timer());
+  EXPECT_TRUE(close_pairing_window("idle"));
+  EXPECT_FALSE(nvhttp::test_support::window_owns_timer());
+}
+
+TEST_F(PairingHttpHandlerTest, WindowRejectsForeignPeersAndDiscardsExpiredOrCancelledHandshakes) {
+  using namespace std::chrono_literals;
+  nvhttp::test_support::reset_client_state();
+  const auto cleanup = util::fail_guard([] {
+    close_pairing_window("window");
+  });
+  ASSERT_TRUE(open_pairing_window("window", "192.0.2.8", "0123", 5s));
+  EXPECT_NE(request(server_certificate_target("other")).find("<paired>0</paired>"), std::string::npos);
+  EXPECT_EQ(pairing_window_status("window").at("status"), "waiting");
+  EXPECT_TRUE(close_pairing_window("window"));
+  for (bool cancel : {false, true}) {
+    ASSERT_TRUE(open_pairing_window("window", "127.0.0.1", "0123", 5s));
+    ASSERT_NE(request(server_certificate_target("box")).find("<paired>1</paired>"), std::string::npos);
+    if (cancel) {
+      EXPECT_TRUE(close_pairing_window("window"));
+    } else {
+      expire_pair_sessions(std::chrono::steady_clock::now() + 6s);
+      EXPECT_EQ(pairing_window_status("window"), nlohmann::json({{"status", "expired"}, {"entryType", "game"}}));
+    }
+    EXPECT_NE(request("/pair?uniqueid=box&clientchallenge=00").find("Invalid uniqueid"), std::string::npos);
+    EXPECT_TRUE(get_all_clients().empty());
+    if (!cancel) {
+      EXPECT_TRUE(close_pairing_window("window"));
+    }
+  }
 }
 
 TEST_F(PairingHttpHandlerTest, PinReturnsCompletedHandshakeResult) {

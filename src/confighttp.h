@@ -56,6 +56,12 @@ namespace confighttp {
   void applyDenbarProfile(const resp_https_t &response, const req_https_t &request);
   void exportDenbarHostProfile(const resp_https_t &response, const req_https_t &request);
   void getDenbarDiagnostics(const resp_https_t &response, const req_https_t &request);
+  /**
+   * @brief Open, inspect or close a one-use Moonlight pairing window for a local instance controller.
+   * @param response HTTPS response.
+   * @param request Authenticated loopback management request.
+   */
+  void pairingWindow(const resp_https_t &response, const req_https_t &request);
   void getConfig(const resp_https_t &response, const req_https_t &request);
   void saveConfig(const resp_https_t &response, const req_https_t &request);
   void send_unauthorized(const resp_https_t &response, const req_https_t &request);

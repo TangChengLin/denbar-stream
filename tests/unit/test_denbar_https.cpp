@@ -264,6 +264,15 @@ TEST_F(DenbarHttps, RegisteredEntryIsRequiredForCloudLaunchAndResume) {
   config::apply_config_for_test("require_registered_app = disabled\n");
   auto legacy = connect("legacy");
   EXPECT_NE(request(*legacy, launch + "0").find("status_code=\"409\""), std::string::npos);
+  // An ordinary user can choose the same display name without registering a Denbar game launcher.
+  std::ofstream(apps_file) << R"({"env":{},"apps":[{"name":"云游戏","cmd":"custom-game","allow-client-quit":false}]})";
+  auto custom = proc::parse(apps_file.string());
+  ASSERT_TRUE(custom);
+  proc::proc = std::move(*custom);
+  auto custom_client = connect("custom-catalog");
+  EXPECT_NE(request(*custom_client, "/applist").find("<ID>1811640719</ID>"), std::string::npos);
+  auto custom_launch = connect("custom-launch");
+  EXPECT_NE(request(*custom_launch, launch + "1811640719").find("status_code=\"409\""), std::string::npos);
 }
 
 TEST_F(DenbarHttps, Experimental1440p560LaunchPassesMediaValidationBeforeTheConfigurationGate) {

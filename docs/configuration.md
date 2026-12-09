@@ -1949,12 +1949,14 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Denbar Windows images enable this setting to require one managed entry in [file_apps](#file_apps).
-            Set the entry's <code>allow-client-quit</code> property to <code>false</code>.
-            Moonlight must launch the advertised application ID. Resume requires that same application to be running.
-            Launch and resume reread the catalog. An absent, unreadable or incompatible catalog prevents new connections
-            and leaves the running application available for orderly shutdown. A catalog containing a single managed application
-            also enforces its application ID when this option is disabled.
+            Denbar Windows images enable this setting and install two entries in [file_apps](#file_apps).
+            The client's pairing role selects the single entry it can discover and launch. The game role selects
+            云游戏 (ID <code>1811640719</code>) and the desktop role selects 云桌面 (ID <code>7608024</code>).
+            Both entries set <code>allow-client-quit</code> to <code>false</code>. Resume requires the entry
+            authorized for that client to be running. Launch and resume reread the catalog. An absent, unreadable
+            or incompatible catalog prevents new connections and leaves the running entry available for orderly
+            shutdown. Existing single-entry catalogs with <code>allow-client-quit=false</code> also enforce their
+            application ID when this option is disabled.
         </td>
     </tr>
     <tr>

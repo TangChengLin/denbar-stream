@@ -1,0 +1,576 @@
+/**
+ * @file tests/unit/test_denbar_pairing_window.cpp
+ * @brief Exercise lease-scoped pairing over the production management and GameStream sockets.
+ */
+// test includes
+#include "../tests_common.h"
+
+// standard includes
+#include <barrier>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <thread>
+
+// lib includes
+#include <boost/property_tree/xml_parser.hpp>
+#include <Simple-Web-Server/client_https.hpp>
+#include <Simple-Web-Server/crypto.hpp>
+
+#ifdef _WIN32
+  // lib includes
+  #include <windows.h>
+#endif
+
+// local includes
+#include <src/config.h>
+#include <src/confighttp.h>
+#include <src/crypto.h>
+#include <src/denbar/session_policy.h>
+#include <src/globals.h>
+#include <src/httpcommon.h>
+#include <src/network.h>
+#include <src/nvhttp.h>
+#include <src/process.h>
+#include <src/rtsp.h>
+#include <src/uuid.h>
+
+namespace {
+  using namespace std::chrono_literals;
+  using tcp = boost::asio::ip::tcp;
+  using json = nlohmann::json;
+  constexpr auto window_path = "/api/denbar/pairing-window";  ///< Instance adapter's local pairing endpoint.
+
+  /**
+   * @brief Find an ephemeral base whose two production HTTPS port offsets are also free on loopback.
+   * @return Base for the three fixture listeners.
+   */
+  unsigned short available_base_port() {
+    const auto loopback = boost::asio::ip::address_v4::loopback();
+    boost::asio::io_context io;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      try {
+        tcp::acceptor http(io, {loopback, 0});
+        const auto base = http.local_endpoint().port();
+        if (base <= 1024 - nvhttp::PORT_HTTPS || base >= 65535) {
+          continue;
+        }
+        tcp::acceptor https(io, {loopback, static_cast<unsigned short>(base + nvhttp::PORT_HTTPS)});
+        tcp::acceptor management(io, {loopback, static_cast<unsigned short>(base + confighttp::PORT_HTTPS)});
+        return base;
+      } catch (const boost::system::system_error &e) {
+        // Windows also reports WSAEACCES for offsets inside excluded port ranges.
+        if (e.code() != boost::asio::error::address_in_use && e.code() != boost::asio::error::access_denied) {
+          throw;
+        }
+      }
+    }
+    throw std::runtime_error("No free GameStream test port range");
+  }
+
+  /**
+   * @brief Decode a GameStream response's XML root without logging request secrets.
+   * @param body Complete HTTP response body.
+   * @return Root node containing the native pairing result.
+   */
+  boost::property_tree::ptree parse_root(const std::string &body) {
+    boost::property_tree::ptree xml;
+    std::istringstream input(body);
+    boost::property_tree::read_xml(input, xml);
+    return xml.get_child("root");
+  }
+
+  /** @brief Two production listener threads and fresh, test-owned host and box identities. */
+  class DenbarPairingWindowWire: public BaseTest {
+  protected:
+    const config::sunshine_t saved_sunshine {config::sunshine};  ///< Restore the caller's process configuration.
+    const config::nvhttp_t saved_nvhttp {config::nvhttp};  ///< Restore the caller's certificate and state paths.
+    const config::stream_t saved_stream {config::stream};  ///< Restore the caller's catalog configuration.
+    const std::string saved_host_id {http::unique_id};  ///< Host identity restored after private state loading.
+    std::optional<proc::proc_t> saved_catalog;  ///< Process manager restored after the discovery request.
+    const safe::mail_t saved_mail {mail::man};  ///< Restore the caller's shutdown channel.
+    const std::string session_id = uuid_util::uuid_t::generate().string();  ///< Synthetic lease used by the adapter.
+    const std::string next_session_id = uuid_util::uuid_t::generate().string();  ///< Fresh lease for the revocation scenario.
+    const std::filesystem::path directory = std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / ("pairing-window-" + session_id);  ///< Unique directory for generated identities.
+    const std::filesystem::path launcher = directory / "game package" / "denbar-launcher.exe";  ///< Inert marker for the separately installed game launcher.
+    const std::filesystem::path box_image = std::filesystem::path(SUNSHINE_SOURCE_DIR) / "src_assets/common/assets/box.png";  ///< Known PNG for checking multi-packet application artwork.
+    bool owns_directory {};  ///< Remove only the generated identities created by this fixture.
+    const crypto::creds_t box = crypto::gen_creds("pairing-window-box", 2048);  ///< Generated Moonlight credentials.
+    std::jthread management_thread;  ///< Production loopback administration listener.
+    std::jthread protocol_thread;  ///< Production HTTP pairing and certificate-protected HTTPS listeners.
+    std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTPS>> management;  ///< Authenticated local adapter.
+    SimpleWeb::CaseInsensitiveMultimap headers;  ///< Per-fixture Basic and CSRF credentials.
+
+    /** @brief Install temporary identities, start only the networking subsystems and authenticate the adapter. */
+    void SetUp() override {
+      BaseTest::SetUp();
+      owns_directory = std::filesystem::create_directory(directory);
+      ASSERT_TRUE(owns_directory);
+      const auto host = crypto::gen_creds("localhost", 2048);
+      config::nvhttp.cert = (directory / "host.pem").string();
+      config::nvhttp.pkey = (directory / "host-key.pem").string();
+      config::nvhttp.file_state = (directory / "state.json").string();
+      config::nvhttp.origin_web_ui_allowed = "pc";
+      config::nvhttp.sunshine_name = "云游戏 & " + std::string(2048, 'x');
+      std::ofstream(config::nvhttp.cert) << host.x509;
+      std::ofstream(config::nvhttp.pkey) << host.pkey;
+      std::ofstream(directory / "box.pem") << box.x509;
+      std::ofstream(directory / "box-key.pem") << box.pkey;
+      config::sunshine.port = available_base_port();
+      config::sunshine.address_family = "ipv4";
+      config::sunshine.bind_address = "127.0.0.1";
+      config::sunshine.flags.reset(config::flag::FRESH_STATE);
+      config::sunshine.flags.reset(config::flag::PIN_STDIN);
+      config::sunshine.username = "adapter";
+      const auto password = crypto::rand_alphabet(32);
+      config::sunshine.salt = crypto::rand_alphabet(16);
+      config::sunshine.password = util::hex(crypto::hash(password + config::sunshine.salt)).to_string();
+      config::stream.require_registered_app = true;
+      config::stream.file_apps = (directory / "apps.json").string();
+      ASSERT_TRUE(std::filesystem::create_directory(launcher.parent_path()));
+      ASSERT_TRUE(std::ofstream(launcher).good());
+      auto catalog = json::parse(R"({"env":{},"apps":[{"name":"云游戏","allow-client-quit":false},{"name":"云桌面","allow-client-quit":false}]})");
+      catalog["apps"][0]["cmd"] = '"' + launcher.generic_string() + '"';
+      std::ofstream(config::stream.file_apps) << catalog;
+      auto parsed = proc::parse(config::stream.file_apps);
+      ASSERT_TRUE(parsed);
+      saved_catalog.emplace(std::move(proc::proc));
+      proc::proc = std::move(*parsed);
+      nvhttp::test_support::reset_client_state();
+      mail::man = std::make_shared<safe::mail_raw_t>();
+      const auto shutdown = mail::man->event<bool>(mail::shutdown);
+      protocol_thread = std::jthread(nvhttp::start);
+      management_thread = std::jthread(confighttp::start);
+      boost::asio::io_context io;
+      for (const int offset : {nvhttp::PORT_HTTP, nvhttp::PORT_HTTPS, confighttp::PORT_HTTPS}) {
+        boost::system::error_code ec;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        do {
+          tcp::socket probe(io);
+          probe.connect({boost::asio::ip::address_v4::loopback(), net::map_port(offset)}, ec);
+          if (!ec || shutdown->peek()) {
+            break;
+          }
+          std::this_thread::sleep_for(10ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        ASSERT_FALSE(ec) << ec.message();
+      }
+      management = std::make_unique<SimpleWeb::Client<SimpleWeb::HTTPS>>(destination(confighttp::PORT_HTTPS), true, "", "", config::nvhttp.cert);
+      management->config.timeout = 5;
+      headers.emplace("Authorization", "Basic " + SimpleWeb::Crypto::Base64::encode(config::sunshine.username + ":" + password));
+      headers.emplace("Content-Type", "application/json");
+      const auto response = management->request("GET", "/api/csrf-token", "", headers);
+      ASSERT_EQ(response->status_code, "200 OK");
+      headers.emplace("X-CSRF-Token", json::parse(response->content.string()).at("csrf_token").get<std::string>());
+    }
+
+    /** @brief Remove the test window, release all sockets, forget generated trusts and restore global state. */
+    void TearDown() override {
+      if (protocol_thread.joinable() || management_thread.joinable()) {
+        mail::man->event<bool>(mail::shutdown)->raise(true);
+      }
+      if (protocol_thread.joinable()) {
+        protocol_thread.join();
+      }
+      if (management_thread.joinable()) {
+        management_thread.join();
+      }
+      nvhttp::close_pairing_window(session_id);
+      nvhttp::close_pairing_window(next_session_id);
+      nvhttp::expire_pair_sessions(std::chrono::steady_clock::time_point::max());
+      nvhttp::test_support::reset_client_state();
+      if (saved_catalog) {
+        proc::proc = std::move(*saved_catalog);
+      }
+      config::stream = saved_stream;
+      http::unique_id = saved_host_id;
+      mail::man = saved_mail;
+      config::sunshine = saved_sunshine;
+      config::nvhttp = saved_nvhttp;
+      if (owns_directory) {
+        std::filesystem::remove(launcher);
+        std::filesystem::remove(launcher.parent_path());
+        for (const auto *name : {"host.pem", "host-key.pem", "box.pem", "box-key.pem", "state.json", "apps.json"}) {
+          std::filesystem::remove(directory / name);
+        }
+        std::filesystem::remove(directory);
+      }
+      BaseTest::TearDown();
+    }
+
+    /**
+     * @brief Construct the local endpoint for a native or management request.
+     * @param offset Offset from the allocated GameStream base.
+     * @return Hostname from the generated host certificate and the mapped port.
+     */
+    static std::string destination(int offset) {
+      return std::format("localhost:{}", net::map_port(offset));
+    }
+
+    /**
+     * @brief Exercise the four native phases as a box, including the host signature and PIN proof.
+     * @param pin PIN used by the box's key derivation.
+     * @param matches True when the instance supplied the same PIN through its management API.
+     * @param trusted True when the completed proof should create a durable client record.
+     */
+    void exchange(const std::string &pin, bool matches, bool trusted) {
+      SimpleWeb::Client<SimpleWeb::HTTP> native(std::format("127.0.0.1:{}", net::map_port(nvhttp::PORT_HTTP)));
+      native.config.timeout = 5;
+      const auto pair = [&](const std::string &query) {
+        return parse_root(native.request("GET", "/pair?uniqueid=fixture-box&" + query)->content.string());
+      };
+      const auto salt = util::from_hex<std::array<std::uint8_t, 16>>(crypto::rand_alphabet(32, "0123456789abcdef"), true);
+      auto reply = pair("phrase=getservercert&devicename=fixture-box&salt=" + util::hex_vec(salt, true) + "&clientcert=" + util::hex_vec(box.x509, true));
+      ASSERT_EQ(reply.get<int>("paired"), 1);
+      const auto host_cert = crypto::x509(util::from_hex_vec(reply.get<std::string>("plaincert"), true));
+      ASSERT_TRUE(host_cert);
+      crypto::cipher::ecb_t cipher(crypto::gen_aes_key(salt, pin), false);
+      const auto challenge = crypto::rand(16);
+      std::vector<std::uint8_t> ciphertext;
+      ASSERT_EQ(cipher.encrypt(challenge, ciphertext), 0);
+      reply = pair("clientchallenge=" + util::hex_vec(ciphertext, true));
+      ASSERT_EQ(reply.get<int>("paired"), 1);
+      std::vector<std::uint8_t> proof;
+      ASSERT_EQ(cipher.decrypt(util::from_hex_vec(reply.get<std::string>("challengeresponse"), true), proof), 0);
+      ASSERT_EQ(proof.size(), 48u);
+
+      const auto secret = crypto::rand(16);
+      std::string client_proof(proof.begin() + 32, proof.end());
+      client_proof += crypto::signature(crypto::x509(box.x509));
+      client_proof += secret;
+      const auto digest = crypto::hash(client_proof);
+      ASSERT_EQ(cipher.encrypt(std::string(digest.begin(), digest.end()), ciphertext), 0);
+      reply = pair("serverchallengeresp=" + util::hex_vec(ciphertext, true));
+      ASSERT_EQ(reply.get<int>("paired"), 1);
+      const auto server_secret = util::from_hex_vec(reply.get<std::string>("pairingsecret"), true);
+      ASSERT_GT(server_secret.size(), 16u);
+      ASSERT_TRUE(crypto::verify256(host_cert, server_secret.substr(0, 16), server_secret.substr(16)));
+      const auto server_proof = crypto::hash(challenge + std::string(crypto::signature(host_cert)) + server_secret.substr(0, 16));
+      EXPECT_EQ(std::equal(server_proof.begin(), server_proof.end(), proof.begin()), matches);
+
+      const auto signature = crypto::sign256(crypto::pkey(box.pkey), secret);
+      reply = pair("clientpairingsecret=" + util::hex_vec(secret, true) + util::hex_vec(signature, true));
+      EXPECT_EQ(reply.get<int>("paired"), trusted ? 1 : 0);
+    }
+
+    /** @brief Wire-level outcomes exercised by the instance adapter. */
+    enum class scenario_e {
+      paired,  ///< A correct PIN creates a durable identity.
+      wrong_pin,  ///< The box cannot prove the PIN.
+      persistence_failure,  ///< The correct proof cannot be committed to host state.
+      revoke_and_replace,  ///< A new lease follows the revocation of an accepted certificate.
+    };
+
+    /**
+     * @brief Open a management pairing window and run the protocol through its reconciled outcome.
+     * @param scenario Expected protocol and storage behavior.
+     * @param desktop Request the interactive desktop through the trusted management adapter.
+     */
+    void run_window(scenario_e scenario, bool desktop = false) {
+      const bool matches = scenario != scenario_e::wrong_pin;
+      const bool accepted = matches && scenario != scenario_e::persistence_failure;
+      if (scenario == scenario_e::persistence_failure) {
+        ASSERT_TRUE(std::filesystem::create_directory(config::nvhttp.file_state));
+      } else if (scenario == scenario_e::paired) {
+        std::ofstream(config::nvhttp.file_state) << R"({"fixture_marker":"preserve"})";
+      }
+      const auto baseline = management->request("GET", "/api/clients/list", "", headers);
+      ASSERT_TRUE(json::parse(baseline->content.string()).at("named_certs").empty());
+      const auto pin = crypto::rand_alphabet(4, "0123456789");
+      auto typed_pin = pin;
+      if (!matches) {
+        typed_pin[0] = pin[0] == '0' ? '1' : '0';
+      }
+      json open {{"sessionId", session_id}, {"address", "127.0.0.1"}, {"pin", pin}, {"ttlSeconds", 30}};
+      if (desktop) {
+        open["entryType"] = "desktop";
+      }
+      const auto opened = management->request("POST", window_path, open.dump(), headers);
+      ASSERT_TRUE(opened->status_code == "200 OK" || opened->status_code == "201 Created") << opened->status_code;
+      ASSERT_NO_FATAL_FAILURE(exchange(typed_pin, matches, accepted));
+      const auto status = management->request("GET", std::string(window_path) + "?sessionId=" + session_id, "", headers);
+      ASSERT_EQ(status->status_code, "200 OK");
+      const auto result = json::parse(status->content.string());
+      ASSERT_EQ(result.at("status"), accepted ? "paired" : "failed");
+      EXPECT_EQ(result.at("entryType"), desktop ? "desktop" : "game");
+      const auto clients = management->request("GET", "/api/clients/list", "", headers);
+      const auto trusted = json::parse(clients->content.string()).at("named_certs");
+      if (accepted) {
+        ASSERT_EQ(trusted.size(), 1u);
+        EXPECT_FALSE(result.at("clientUuid").get<std::string>().empty());
+        EXPECT_EQ(trusted.at(0).at("uuid"), result.at("clientUuid"));
+        EXPECT_EQ(trusted.at(0).at("entryType"), result.at("entryType"));
+        if (scenario == scenario_e::paired) {
+          std::ifstream state(config::nvhttp.file_state);
+          const auto saved = json::parse(state);
+          EXPECT_EQ(saved.at("fixture_marker"), "preserve");
+          EXPECT_EQ(saved.at("root").at("named_devices").at(0).at("uuid"), result.at("clientUuid"));
+          EXPECT_EQ(saved.at("root").at("named_devices").at(0).at("entryType"), result.at("entryType"));
+        }
+      } else {
+        EXPECT_TRUE(trusted.empty());
+        EXPECT_FALSE(result.contains("clientUuid"));
+      }
+
+      if (scenario == scenario_e::revoke_and_replace) {
+        // Keep the original terminal window in place while revoking only its issued certificate.
+        const auto removed = management->request("POST", "/api/clients/unpair", json {{"uuid", result.at("clientUuid")}}.dump(), headers);
+        ASSERT_TRUE(json::parse(removed->content.string()).at("status").get<bool>());
+        json next = open;
+        next["sessionId"] = next_session_id;
+        next["pin"] = crypto::rand_alphabet(4, "0123456789");
+        const auto replacement = management->request("POST", window_path, next.dump(), headers);
+        ASSERT_TRUE(replacement->status_code.starts_with("2")) << replacement->status_code;
+        EXPECT_EQ(json::parse(replacement->content.string()).at("status"), "waiting");
+      } else {
+        const auto closed = management->request("DELETE", window_path, json {{"sessionId", session_id}}.dump(), headers);
+        ASSERT_TRUE(closed->status_code.starts_with("2")) << closed->status_code;
+      }
+      // The new TLS connection must authenticate with only the previously presented box certificate.
+      if (scenario == scenario_e::paired) {
+        nvhttp::test_support::reset_client_state();
+        nvhttp::test_support::reload_client_state();
+      }
+      SimpleWeb::Client<SimpleWeb::HTTPS> reconnect(destination(nvhttp::PORT_HTTPS), true, (directory / "box.pem").string(), (directory / "box-key.pem").string(), config::nvhttp.cert);
+      reconnect.config.timeout = 5;
+      const auto again = parse_root(reconnect.request("GET", "/pair?uniqueid=fixture-box&phrase=pairchallenge")->content.string());
+      const bool may_discover = scenario == scenario_e::paired;
+      EXPECT_EQ(again.get<int>("<xmlattr>.status_code"), may_discover ? 200 : 401);
+      EXPECT_EQ(again.get<int>("paired", 0), may_discover ? 1 : 0);
+      if (may_discover) {
+        const auto apps = parse_root(reconnect.request("GET", "/applist?uniqueid=fixture-box")->content.string());
+        ASSERT_EQ(apps.get<int>("<xmlattr>.status_code"), 200);
+        ASSERT_EQ(apps.count("App"), 1u);
+        const std::string allowed = desktop ? "7608024" : "1811640719";
+        const std::string other = desktop ? "1811640719" : "7608024";
+        EXPECT_EQ(apps.get<std::string>("App.AppTitle"), desktop ? "云桌面" : "云游戏");
+        EXPECT_EQ(apps.get<std::string>("App.ID"), allowed);
+        auto &gate = denbar::session_gate();
+        const auto token = gate.begin_config_update();
+        ASSERT_TRUE(token);
+        const auto unlock = util::fail_guard([&] {
+          gate.end_config_update(*token);
+        });
+        const auto status_code = [&](const std::string &path) {
+          return parse_root(reconnect.request("GET", path)->content.string()).get<int>("<xmlattr>.status_code");
+        };
+        const std::string params = "?rikey=00000000000000000000000000000000&rikeyid=1&localAudioPlayMode=0&appid=";
+        EXPECT_EQ(status_code("/launch" + params + other), 404);
+        EXPECT_EQ(status_code("/launch" + params + allowed), 409);  // Authorized, then blocked by the held gate.
+        const auto denied_asset = reconnect.request("GET", "/appasset?appid=" + other);
+        EXPECT_EQ(denied_asset->status_code, "404 Not Found");
+        const auto denied_length = denied_asset->header.find("Content-Length");
+        ASSERT_NE(denied_length, denied_asset->header.end());
+        EXPECT_EQ(denied_length->second, "0");
+        if (!desktop) {
+          ASSERT_TRUE(std::filesystem::remove(launcher));
+          const auto missing = parse_root(reconnect.request("GET", "/applist")->content.string());
+          EXPECT_EQ(missing.get<int>("<xmlattr>.status_code"), 503);
+          EXPECT_EQ(missing.count("App"), 0u);
+          EXPECT_EQ(status_code("/launch" + params + allowed), 503);
+          EXPECT_EQ(status_code("/launch" + params + other), 404);
+
+          // Model an already-running game without executing a program or touching the registered catalog on disk.
+          proc::proc.get_apps().front().cmd.clear();
+          ASSERT_EQ(proc::proc.execute(1811640719, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+          const auto end_game = util::fail_guard([] {
+            proc::proc.terminate();
+          });
+          const auto resumable = parse_root(reconnect.request("GET", "/applist")->content.string());
+          EXPECT_EQ(resumable.get<int>("<xmlattr>.status_code"), 200);
+          ASSERT_EQ(resumable.count("App"), 1u);
+          EXPECT_EQ(resumable.get<std::string>("App.ID"), allowed);
+          EXPECT_EQ(status_code("/resume" + params + allowed), 409);
+        }
+        ASSERT_EQ(proc::proc.execute(7608024, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+        const auto end_desktop = util::fail_guard([] {
+          proc::proc.terminate();
+        });
+        const auto discovery = reconnect.request("GET", "/serverinfo?uniqueid=fixture-box");
+        const auto body = discovery->content.string();
+        const auto length = discovery->header.find("Content-Length");
+        ASSERT_NE(length, discovery->header.end()) << "/serverinfo received " << body.size() << " bytes, closing tag present: " << (body.find("</root>") != std::string::npos);
+        EXPECT_EQ(length->second, std::to_string(body.size()));
+        const auto connection = discovery->header.find("Connection");
+        ASSERT_NE(connection, discovery->header.end());
+        EXPECT_EQ(connection->second, "close");
+        const auto info = parse_root(body);
+        EXPECT_EQ(info.get<std::string>("hostname"), config::nvhttp.sunshine_name);
+        EXPECT_EQ(info.get<int>("currentgame"), desktop ? 7608024 : 0);
+        EXPECT_EQ(status_code("/resume" + params + other), 403);
+        EXPECT_EQ(status_code("/resume" + params + allowed), desktop ? 409 : 403);
+        EXPECT_EQ(status_code("/cancel"), desktop ? 409 : 403);
+      }
+    }
+  };
+
+  /** @brief The instance receives the new UUID after native proof and the original box can reconnect. */
+  TEST_F(DenbarPairingWindowWire, ApprovedBoxGetsOneUuidAndReconnectsWithItsCertificate) {
+    run_window(scenario_e::paired);
+  }
+
+  /** @brief A desktop lease can discover and resume the desktop and cannot select the game launcher. */
+  TEST_F(DenbarPairingWindowWire, DesktopLeaseOnlySeesAndUsesTheDesktop) {
+    ASSERT_TRUE(std::filesystem::remove(launcher));
+    run_window(scenario_e::paired, true);
+  }
+
+  /** @brief A paired box receives the complete PNG when its body exceeds the first HTTP read. */
+  TEST_F(DenbarPairingWindowWire, RegisteredArtworkIsReturnedByteForByte) {
+    auto catalog = json::parse(std::ifstream(config::stream.file_apps));
+    catalog["apps"][0]["image-path"] = box_image.string();
+    std::ofstream(config::stream.file_apps) << catalog;
+    ASSERT_FALSE(nvhttp::test_support::add_client("fixture-box", box.x509, true).empty());
+    SimpleWeb::Client<SimpleWeb::HTTPS> client(destination(nvhttp::PORT_HTTPS), true, (directory / "box.pem").string(), (directory / "box-key.pem").string(), config::nvhttp.cert);
+    client.config.timeout = 5;
+    const auto apps = parse_root(client.request("GET", "/applist")->content.string());
+    ASSERT_EQ(apps.get<int>("<xmlattr>.status_code"), 200);
+    const auto artwork = client.request("GET", "/appasset?appid=" + apps.get<std::string>("App.ID"));
+    ASSERT_EQ(artwork->status_code, "200 OK");
+    std::ifstream image_input(box_image, std::ios::binary);
+    const std::string expected_image {std::istreambuf_iterator<char>(image_input), {}};
+    ASSERT_GT(expected_image.size(), 512u);
+    EXPECT_EQ(artwork->content.string(), expected_image);
+  }
+
+  /** @brief Desktop admission works before launcher installation, and game admission observes later changes without a restart. */
+  TEST_F(DenbarPairingWindowWire, LauncherCanBeInstalledAfterDesktopOnlyRollout) {
+    const json open {{"sessionId", session_id}, {"address", "127.0.0.1"}, {"pin", "0123"}, {"ttlSeconds", 30}};
+    const auto post = [&](const json &body) {
+      return management->request("POST", window_path, body.dump(), headers);
+    };
+    ASSERT_TRUE(std::filesystem::remove(launcher));
+    const auto missing = post(open);
+    ASSERT_EQ(missing->status_code, "503 Service Unavailable");
+    EXPECT_EQ(json::parse(missing->content.string()).at("error"), "game_launcher_unavailable");
+    EXPECT_TRUE(nvhttp::pairing_window_status(session_id).empty());
+    ASSERT_TRUE(std::filesystem::create_directory(launcher));
+    EXPECT_EQ(post(open)->status_code, "503 Service Unavailable");
+    ASSERT_TRUE(std::filesystem::remove(launcher));
+
+    json desktop = open;
+    desktop["entryType"] = "desktop";
+    ASSERT_EQ(post(desktop)->status_code, "201 Created");
+    EXPECT_EQ(post(open)->status_code, "409 Conflict");
+    ASSERT_TRUE(nvhttp::close_pairing_window(session_id));
+    ASSERT_TRUE(std::ofstream(launcher).good());
+    const auto catalog = json::parse(std::ifstream(config::stream.file_apps));
+    for (const auto &invalid : {std::string {"denbar-launcher.exe"}, '"' + (directory / "box.pem").generic_string() + '"', '"' + launcher.generic_string() + "\" --run-other"}) {
+      auto edited = catalog;
+      edited["apps"][0]["cmd"] = invalid;
+      std::ofstream(config::stream.file_apps) << edited;
+      EXPECT_EQ(post(open)->status_code, "503 Service Unavailable");
+    }
+    std::ofstream(config::stream.file_apps) << catalog;
+    ASSERT_EQ(post(open)->status_code, "201 Created");
+    EXPECT_EQ(nvhttp::pairing_window_status(session_id).at("entryType"), "game");
+  }
+
+  /** @brief A complete exchange using a different PIN leaves no trust and denies the box's certificate. */
+  TEST_F(DenbarPairingWindowWire, WrongPinDoesNotCreateTrustOrAllowCertificateReconnect) {
+    run_window(scenario_e::wrong_pin);
+  }
+
+  /** @brief A successful cryptographic exchange cannot grant trust when its state file is unwritable. */
+  TEST_F(DenbarPairingWindowWire, UnwritableStateRejectsAnOtherwiseValidBox) {
+    run_window(scenario_e::persistence_failure);
+  }
+
+  /** @brief Explicitly revoking the UUID allows a different lease to open and denies the former certificate. */
+  TEST_F(DenbarPairingWindowWire, RevokeByUuidAllowsTheNextLeaseToReplaceTheTerminalWindow) {
+    run_window(scenario_e::revoke_and_replace);
+  }
+
+  /** @brief A host configured to discard state must decline a durable lease grant. */
+  TEST_F(DenbarPairingWindowWire, FreshStateCannotOpenManagedWindow) {
+    config::sunshine.flags.set(config::flag::FRESH_STATE);
+    const json open {{"sessionId", session_id}, {"address", "127.0.0.1"}, {"pin", "0123"}, {"ttlSeconds", 30}};
+    EXPECT_EQ(management->request("POST", window_path, open.dump(), headers)->status_code, "409 Conflict");
+    EXPECT_TRUE(nvhttp::pairing_window_status(session_id).empty());
+  }
+
+  /** @brief Revocation denies TLS and cancels pending RTSP immediately, and the same UUID can retry persistence. */
+  TEST_F(DenbarPairingWindowWire, FailedRevocationCanRetryWithoutAuthorizingTheBox) {
+    const auto uuid = nvhttp::test_support::add_client("fixture-box", box.x509, true);
+    ASSERT_FALSE(uuid.empty());
+    const auto persisted = [&] {
+      std::ifstream state(config::nvhttp.file_state);
+      return json::parse(state);
+    }();
+    ASSERT_EQ(persisted.at("root").at("named_devices").at(0).at("uuid"), uuid);
+    std::ofstream(config::nvhttp.file_state) << "unreadable state";
+
+    auto pending = std::make_shared<rtsp_stream::launch_session_t>();
+    pending->id = 9187;
+    pending->client_cert = box.x509;
+    ASSERT_TRUE(rtsp_stream::launch_session_raise(pending));
+    const auto clear = util::fail_guard([&] {
+      rtsp_stream::launch_session_clear(pending->id);
+    });
+    const auto unpair = [&] {
+      return management->request("POST", "/api/clients/unpair", json {{"uuid", uuid}}.dump(), headers);
+    };
+    const auto failed = unpair();
+    EXPECT_EQ(failed->status_code, "503 Service Unavailable");
+    EXPECT_FALSE(json::parse(failed->content.string()).at("status").get<bool>());
+    EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(box.x509));
+    EXPECT_TRUE(rtsp_stream::launch_session_raise(pending));
+    const auto disabled = nvhttp::get_all_clients();
+    ASSERT_EQ(disabled.size(), 1u);
+    EXPECT_EQ(disabled.at(0).at("uuid"), uuid);
+    EXPECT_EQ(disabled.at(0).at("enabled"), false);
+
+    std::ofstream(config::nvhttp.file_state) << persisted;
+#ifdef _WIN32
+    {
+      // Allow the normal read but retain the original file across a failed atomic replacement.
+      const auto original = CreateFileW((directory / "state.json").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      ASSERT_NE(original, INVALID_HANDLE_VALUE);
+      const auto unlock = util::fail_guard([&] {
+        CloseHandle(original);
+      });
+      const auto locked = unpair();
+      EXPECT_EQ(locked->status_code, "503 Service Unavailable");
+      EXPECT_FALSE(json::parse(locked->content.string()).at("status").get<bool>());
+      std::ifstream state(config::nvhttp.file_state);
+      EXPECT_EQ(json::parse(state), persisted);
+    }
+#endif
+    const auto retried = unpair();
+    EXPECT_EQ(retried->status_code, "200 OK");
+    EXPECT_TRUE(json::parse(retried->content.string()).at("status").get<bool>());
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    EXPECT_TRUE(nvhttp::get_all_clients().empty());
+    EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(box.x509));
+  }
+
+  /** @brief Concurrent credential rotation and client revocation must preserve both commits in the shared JSON file. */
+  TEST_F(DenbarPairingWindowWire, RotatingManagementCredentialsCannotRestoreARevokedClient) {
+    const auto &path = config::nvhttp.file_state;
+    std::ofstream(path) << json {{"retained", std::string(64 * 1024, 'x')}};
+    for (int iteration = 0; iteration < 8; ++iteration) {
+      const auto uuid = nvhttp::test_support::add_client("fixture-box", box.x509, true);
+      ASSERT_FALSE(uuid.empty());
+      const auto username = std::format("controller-{}", iteration);
+      std::barrier ready {2};
+      int rotation_result = -1;
+      std::jthread rotate([&] {
+        ready.arrive_and_wait();
+        rotation_result = http::save_user_creds(path, username, "rotated-password");
+      });
+      ready.arrive_and_wait();
+      const auto revoked = nvhttp::unpair_client(uuid);
+      rotate.join();
+      ASSERT_TRUE(revoked);
+      ASSERT_EQ(rotation_result, 0);
+      std::ifstream state(path);
+      ASSERT_EQ(json::parse(state).at("username"), username);
+      nvhttp::test_support::reset_client_state();
+      nvhttp::test_support::reload_client_state();
+      ASSERT_TRUE(nvhttp::get_all_clients().empty());
+    }
+  }
+}  // namespace

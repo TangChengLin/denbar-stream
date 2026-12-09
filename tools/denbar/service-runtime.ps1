@@ -69,6 +69,17 @@ public static class DenbarServiceNative {
 function Get-DenbarWindowsServiceRegistration {
     Get-CimInstance Win32_Service -Filter "Name='denbar-stream' OR Name='SunshineService' OR Name='sunshinesvc'" -ErrorAction Stop
 }
+function Get-DenbarInstallerParentId {
+    # The distributable and the media executable deliberately have the same
+    # filename. Only NSIS's direct ExecWait parent can be the installer.
+    $child = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+    $parent = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$child.ParentProcessId) -ErrorAction Stop
+    if (!$parent.ExecutablePath -or !$parent.CreationDate -or !$child.CreationDate -or $parent.CreationDate -gt $child.CreationDate -or
+        (Get-Item -LiteralPath $parent.ExecutablePath -ErrorAction Stop).VersionInfo.InternalName -cne 'DenbarManagedInstaller') {
+        throw 'The managed installer must directly launch its service operation.'
+    }
+    return [int]$parent.ProcessId
+}
 function Get-DenbarWindowsSnapshot([int]$Port=47989) {
     $registrations = @(Get-DenbarWindowsServiceRegistration)
     $candidates = @($registrations | Where-Object { $_.Name -in @('denbar-stream','SunshineService') })
@@ -77,7 +88,7 @@ function Get-DenbarWindowsSnapshot([int]$Port=47989) {
         [pscustomobject]@{name=$service.Name;display=$service.DisplayName;path=$service.PathName;state=$service.State;account=$service.StartName;mode=$service.StartMode;pid=$service.ProcessId}
     }
     $processes = @(Get-CimInstance Win32_Process -Filter "Name='denbar-stream.exe' OR Name='sunshine.exe' OR Name='sunshinesvc.exe'" -ErrorAction Stop |
-        Where-Object { -not $service -or $_.ProcessId -ne $service.ProcessId } |
+        Where-Object { $_.ProcessId -ne $script:DenbarInstallerProcessId -and (-not $service -or $_.ProcessId -ne $service.ProcessId) } |
         ForEach-Object { [pscustomobject]@{path=$_.ExecutablePath;parent=$_.ParentProcessId;pid=$_.ProcessId;session=$_.SessionId} })
     $listeners = @()
     foreach ($entry in @((Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(($Port-5),$Port,($Port+1),($Port+21))})) + @((Get-NetUDPEndpoint -ErrorAction Stop | Where-Object {$_.LocalPort -in @(($Port+9),($Port+10),($Port+11))}))) {

@@ -7,7 +7,7 @@ Run stages a full ZIP in a hash-specific directory and never installs a service.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Environment','Configure','Build','Test','WebTest','Docs','Package','Stage','Run')][string]$Action = 'Build',
+    [ValidateSet('Environment','Configure','Build','Test','WebTest','Docs','Package','Installer','Stage','Run')][string]$Action = 'Build',
     [ValidateSet('Release','Tests')][string]$Variant = 'Release',
     [string]$ConfigPath
 )

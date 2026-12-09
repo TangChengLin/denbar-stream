@@ -588,6 +588,21 @@ namespace confighttp {
   }
 
   /**
+   * @brief Send a non-cacheable Denbar management response through existing HTTPS.
+   * @param response Response stream.
+   * @param code HTTP result.
+   * @param json Serialized, credential-free response body.
+   * @param download Whether to download the public host capability manifest.
+   */
+  void send_denbar_response(const resp_https_t &response, SimpleWeb::StatusCode code, const std::string &json, bool download = false) {
+    SimpleWeb::CaseInsensitiveMultimap headers {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}, {"X-Frame-Options", "DENY"}, {"Content-Security-Policy", "frame-ancestors 'none';"}};
+    if (download) {
+      headers.emplace("Content-Disposition", "attachment; filename=host-profile.json");
+    }
+    response->write(code, json, headers);
+  }
+
+  /**
    * @brief Send a 401 Unauthorized response.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1429,12 +1444,17 @@ namespace confighttp {
       const nlohmann::json input_tree = nlohmann::json::parse(ss);
       const std::string uuid = input_tree.value("uuid", "");
       std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
-      const auto cert = nvhttp::get_cert_by_uuid(uuid);
-      const bool removed = nvhttp::unpair_client(uuid);
+      std::string cert;
+      const bool removed = nvhttp::unpair_client(uuid, cert);
       output_tree["status"] = removed;
 
-      if (removed && !cert.empty()) {
+      if (!cert.empty()) {
         rtsp_stream::terminate_sessions_by_cert(cert);
+        if (!removed) {
+          output_tree["error"] = "Client access disabled in memory. Retry this UUID to persist revocation.";
+          send_denbar_response(response, SimpleWeb::StatusCode::server_error_service_unavailable, output_tree.dump());
+          return;
+        }
       }
 
       send_response(response, output_tree);
@@ -1527,21 +1547,6 @@ namespace confighttp {
   }
 
   /**
-   * @brief Send a non-cacheable Denbar management response through existing HTTPS.
-   * @param response Response stream.
-   * @param code HTTP result.
-   * @param json Serialized, credential-free response body.
-   * @param download Whether to download the public host capability manifest.
-   */
-  void send_denbar_response(const resp_https_t &response, SimpleWeb::StatusCode code, const std::string &json, bool download = false) {
-    SimpleWeb::CaseInsensitiveMultimap headers {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}, {"X-Frame-Options", "DENY"}, {"Content-Security-Policy", "frame-ancestors 'none';"}};
-    if (download) {
-      headers.emplace("Content-Disposition", "attachment; filename=host-profile.json");
-    }
-    response->write(code, json, headers);
-  }
-
-  /**
    * @brief Return profile, busy state and actual observations using existing administrator authentication.
    * @param response Response stream.
    * @param request Authenticated request.
@@ -1557,6 +1562,114 @@ namespace confighttp {
       return;
     }
     send_denbar_response(response, SimpleWeb::StatusCode::success_ok, host->management_json());
+  }
+
+  /**
+   * @brief Handle one exclusive instance lease over the host's management loopback.
+   * @param response HTTPS response. The PIN is never included in a response.
+   * @param request A status query or an authenticated, CSRF-protected JSON mutation.
+   * @api_examples{/api/denbar/pairing-window?sessionId=example|:| GET|:| null}
+   */
+  void pairingWindow(const resp_https_t &response, const req_https_t &request) {
+    if (!net::normalize_address(request->remote_endpoint().address()).is_loopback()) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+    if (request->method == "GET") {
+      const auto query = request->parse_query_string();
+      const auto id = query.find("sessionId");
+      if (query.size() != 1 || id == query.end() || !nvhttp::is_valid_pairing_session_id(id->second)) {
+        bad_request(response, "expected one sessionId");
+        return;
+      }
+      const auto state = nvhttp::pairing_window_status(id->second);
+      if (state.empty()) {
+        not_found(response, "pairing window not found");
+        return;
+      }
+      send_denbar_response(response, SimpleWeb::StatusCode::success_ok, state.dump());
+      return;
+    }
+
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    const auto token = request->header.find("X-CSRF-Token");
+    if (token == request->header.end()) {
+      bad_request(response, "missing CSRF token header");
+      return;
+    }
+    if (!validate_stored_csrf_token(response, request, get_client_id(request), token->second)) {
+      return;
+    }
+    if (!request->query_string.empty() || request->content.size() > 1024) {
+      bad_request(response, "expected a small JSON request body");
+      return;
+    }
+    try {
+      std::set<std::string> keys;
+      const auto body = nlohmann::json::parse(request->content.string(), [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value) {
+        if (depth > 1 || (event == nlohmann::json::parse_event_t::key && !keys.emplace(value.get<std::string>()).second)) {
+          throw std::invalid_argument("expected unique scalar fields");
+        }
+        return true;
+      });
+      const auto id = body.at("sessionId").get<std::string>();
+      if (!nvhttp::is_valid_pairing_session_id(id)) {
+        bad_request(response, "invalid sessionId");
+        return;
+      }
+      if (request->method == "DELETE") {
+        if (body.size() != 1) {
+          bad_request(response, "expected only sessionId");
+        } else if (!nvhttp::close_pairing_window(id)) {
+          not_found(response, "pairing window not found");
+        } else {
+          send_denbar_response(response, SimpleWeb::StatusCode::success_ok, R"({"status":"closed"})");
+        }
+        return;
+      }
+
+      const auto &pin = body.at("pin").get_ref<const std::string &>();
+      const auto &ttl = body.at("ttlSeconds");
+      const auto &peer = body.at("address").get_ref<const std::string &>();
+      const bool has_entry = body.contains("entryType");
+      const auto entry_type = body.value("entryType", std::string("game"));
+      if (entry_type != "game" && entry_type != "desktop") {
+        bad_request(response, "entryType must be game or desktop");
+        return;
+      }
+      boost::system::error_code ec;
+      const auto address = net::normalize_address(boost::asio::ip::make_address(peer, ec));
+      const bool valid_ttl = ttl.is_number_unsigned() && ttl >= 1 && ttl <= nvhttp::PAIRING_WINDOW_MAX_TTL.count();
+      const bool valid_peer = !ec && peer.find('\0') == std::string::npos && !address.is_unspecified() && !address.is_multicast() && address != boost::asio::ip::address_v4::broadcast();
+      if (body.size() != (has_entry ? 5u : 4u) || !valid_ttl || !valid_peer || !nvhttp::is_valid_pairing_pin(pin)) {
+        bad_request(response, "expected a literal peer IP, four PIN digits and ttlSeconds in the supported range");
+        return;
+      }
+      const auto entry = entry_type == "desktop" ? nvhttp::pairing_entry_e::desktop : nvhttp::pairing_entry_e::game;
+      std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+      const auto opened = proc::proc.running() > 0 || denbar::session_gate().state() != denbar::admission_state_e::idle ?
+                            std::unexpected(nvhttp::pairing_window_error_e::conflict) :
+                            nvhttp::open_pairing_window(id, address.to_string(), pin, std::chrono::seconds {ttl.get<int>()}, entry);
+      if (!opened) {
+        if (opened.error() == nvhttp::pairing_window_error_e::game_launcher_unavailable) {
+          send_denbar_response(response, SimpleWeb::StatusCode::server_error_service_unavailable, R"({"error":"game_launcher_unavailable"})");
+          return;
+        }
+        send_denbar_response(response, SimpleWeb::StatusCode::client_error_conflict, R"({"error":"persistent state required, or a pairing window, pending request or existing trust conflicts with lease"})");
+        return;
+      }
+      send_denbar_response(response, SimpleWeb::StatusCode::success_created, R"({"status":"waiting"})");
+    } catch (const nlohmann::json::exception &) {
+      // JSON parser and type errors can contain input fragments, including a PIN.
+      bad_request(response, "invalid pairing window request");
+    } catch (const std::invalid_argument &) {
+      bad_request(response, "expected unique scalar fields");
+    }
   }
 
   /**
@@ -2727,6 +2840,9 @@ namespace confighttp {
     server.resource["^/api/denbar/profiles/apply$"]["POST"] = applyDenbarProfile;
     server.resource["^/api/denbar/host-profile$"]["GET"] = exportDenbarHostProfile;
     server.resource["^/api/denbar/diagnostics$"]["GET"] = getDenbarDiagnostics;
+    for (const auto method : {"GET", "POST", "DELETE"}) {
+      server.resource["^/api/denbar/pairing-window$"][method] = pairingWindow;
+    }
     server.resource["^/api/config$"]["POST"] = saveConfig;
     server.resource["^/api/configLocale$"]["GET"] = getLocale;
     server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;

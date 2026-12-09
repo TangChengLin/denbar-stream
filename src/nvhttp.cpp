@@ -16,6 +16,7 @@
 #include <utility>
 
 // lib includes
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -27,6 +28,7 @@
 #include "config.h"
 #include "denbar/host.h"
 #include "denbar/listener.h"
+#include "denbar/profile_store.h"
 #include "denbar/protocol.h"
 #include "display_device.h"
 #include "file_handler.h"
@@ -43,6 +45,11 @@
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
+
+#ifdef _WIN32
+  // lib includes
+  #include <windows.h>
+#endif
 
 using namespace std::literals;
 
@@ -69,6 +76,7 @@ namespace nvhttp {
   struct request_identity_t {
     std::string certificate;  ///< Canonical certificate proven by this TLS connection.
     std::string name;  ///< Current paired-client display name.
+    std::optional<pairing_entry_e> entry;  ///< Trusted lease entry, or no restriction field for legacy certificates.
   };
 
   using identity_request_t = SimpleWeb::ServerBase<SunshineHTTPS>::Request;  ///< HTTPS request ownership key.
@@ -211,7 +219,26 @@ namespace nvhttp {
     std::string uuid;  ///< Persistent Moonlight client UUID associated with the certificate.
     std::string cert;  ///< Certificate PEM string or path.
     bool enabled = true;  ///< Whether this persisted client entry may connect.
+    std::optional<std::string> entry_type;  ///< Persisted entry token, absent for manual pairings. Malformed values block authorization.
   };
+
+  /**
+   * @brief Return the persisted access policy token for a trusted lease.
+   * @param entry Entry approved by the instance service.
+   * @return Canonical on-disk and management API token.
+   */
+  std::string_view entry_name(pairing_entry_e entry) {
+    return entry == pairing_entry_e::desktop ? "desktop"sv : "game"sv;
+  }
+
+  /**
+   * @brief Check that a paired record either predates role restrictions or holds an explicitly supported role.
+   * @param record Persisted client entry.
+   * @return True for the legacy representation or a recognized explicit token.
+   */
+  bool valid_client_entry(const named_cert_t &record) {
+    return !record.entry_type || *record.entry_type == "game" || *record.entry_type == "desktop";
+  }
 
   /**
    * @brief Persisted pairing data for one Moonlight client.
@@ -222,6 +249,27 @@ namespace nvhttp {
 
   // uniqueID, session
   std::unordered_map<std::string, pair_session_t, util::transparent_string_hash, std::equal_to<>> map_id_sess;  ///< Pairing sessions keyed by temporary unique ID.
+
+  /** @brief Lease-owned one-time approval, guarded by the pairing-session mutex. */
+  struct pairing_window_t {
+    std::string session_id;  ///< Trusted identifier supplied by the instance service.
+    std::string address;  ///< Expected canonical numeric peer address.
+    std::string pin;  ///< Wiped on consumption, expiry or close.
+    std::chrono::system_clock::time_point opened;  ///< Earliest accepted HTTP header timestamp.
+    std::chrono::steady_clock::time_point deadline;  ///< Latest time at which trust can be granted.
+    std::string_view status = "waiting";  ///< Waiting, pairing or a terminal result.
+    std::string candidate;  ///< Unique ID of the sole handshake that consumed the PIN.
+    std::string client_uuid;  ///< Persistent identity returned by the successful trust grant.
+    pairing_entry_e entry = pairing_entry_e::game;  ///< Role approved before the first pairing request.
+
+    /** @brief Remove the PIN bytes before releasing their storage. */
+    void clear_pin() {
+      OPENSSL_cleanse(pin.data(), pin.size());
+      pin.clear();
+    }
+  };
+
+  std::optional<pairing_window_t> pairing_window;  ///< At most one instance lease may authorize pairing.
 
   /**
    * @brief Get the mutex protecting pairing-session state.
@@ -288,17 +336,78 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Persist the current state to its backing store.
+   * @brief Atomically publish a trust change without truncating the existing credentials.
+   * @param path Destination inside the protected service configuration.
+   * @param exists Whether state was present when read.
+   * @param root State document with its unrelated top-level fields preserved.
+   * @param deadline Monotonic grant deadline checked after flushing the staged bytes, or the maximum time for revocation.
+   * @return True after replacing the destination.
    */
-  void save_state() {
+  bool commit_client_state(const fs::path &path, bool exists, const pt::ptree &root, std::chrono::steady_clock::time_point deadline) {
+    auto staged = path;
+    staged += ".pairing-" + uuid_util::uuid_t::generate().string();
+    auto cleanup = util::fail_guard([&] {
+      std::error_code ignored;
+      fs::remove(staged, ignored);
+    });
+    std::ostringstream bytes;
+    pt::write_json(bytes, root);
+    if (!denbar::write_profile_file(staged, std::move(bytes).str()) || std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+#ifdef _WIN32
+    // ReplaceFile preserves the existing state's access-control list and other file attributes.
+    return exists ? ReplaceFileW(path.c_str(), staged.c_str(), nullptr, 0, nullptr, nullptr) :
+                    MoveFileExW(staged.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
+#else
+    std::error_code error;
+    if (exists) {
+      const auto permissions = fs::status(path, error).permissions();
+      if (error) {
+        return false;
+      }
+      fs::permissions(staged, permissions, error);
+      if (error) {
+        return false;
+      }
+      fs::rename(staged, path, error);
+    } else {
+      fs::create_hard_link(staged, path, error);
+    }
+    return !error;
+#endif
+  }
+
+  /**
+   * @brief Persist the current state to its backing store.
+   * @param grant_deadline When set, atomically publish a new managed trust record before this deadline.
+   * @param revoked_uuid When set, atomically remove this identity while retaining other clients and credentials.
+   * @return True when the trust document was saved.
+   */
+  bool save_state(std::optional<std::chrono::steady_clock::time_point> grant_deadline = std::nullopt, std::optional<std::string_view> revoked_uuid = std::nullopt) {
+    std::lock_guard file_lock {http::state_file_mutex()};
     pt::ptree root;
 
-    if (fs::exists(config::nvhttp.file_state)) {
+    std::error_code ec;
+    const auto exists = fs::exists(config::nvhttp.file_state, ec);
+    if (ec) {
+      return false;
+    }
+    if (exists) {
       try {
         pt::read_json(config::nvhttp.file_state, root);
       } catch (std::exception &e) {
         BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
-        return;
+        return false;
+      }
+    }
+
+    if (grant_deadline) {
+      // An incompletely persisted revocation or external state change must not be overwritten by new trust.
+      for (const auto key : {"root.named_devices", "root.devices"}) {
+        if (const auto existing = root.get_child_optional(key); existing && (!existing->empty() || !existing->data().empty())) {
+          return false;
+        }
       }
     }
 
@@ -310,21 +419,31 @@ namespace nvhttp {
 
     pt::ptree named_cert_nodes;
     for (auto &named_cert : client.named_devices) {
+      if (revoked_uuid && named_cert.uuid == *revoked_uuid) {
+        continue;
+      }
       pt::ptree named_cert_node;
       named_cert_node.put("name"s, named_cert.name);
       named_cert_node.put("cert"s, named_cert.cert);
       named_cert_node.put("uuid"s, named_cert.uuid);
       named_cert_node.put("enabled"s, named_cert.enabled);
+      if (named_cert.entry_type) {
+        named_cert_node.put("entryType", *named_cert.entry_type);
+      }
       named_cert_nodes.push_back(std::make_pair(""s, named_cert_node));
     }
     root.add_child("root.named_devices"s, named_cert_nodes);
 
     try {
+      if (grant_deadline || revoked_uuid) {
+        return commit_client_state(config::nvhttp.file_state, exists, root, grant_deadline.value_or(std::chrono::steady_clock::time_point::max()));
+      }
       pt::write_json(config::nvhttp.file_state, root);
     } catch (std::exception &e) {
       BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
-      return;
+      return false;
     }
+    return true;
   }
 
   /**
@@ -400,6 +519,8 @@ namespace nvhttp {
    * @brief Load state from its backing store.
    */
   void load_state() {
+    std::lock_guard auth_lock {client_auth_mutex()};
+    std::lock_guard file_lock {http::state_file_mutex()};
     if (!fs::exists(config::nvhttp.file_state)) {
       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
       http::unique_id = uuid_util::uuid_t::generate().string();
@@ -451,6 +572,12 @@ namespace nvhttp {
         named_cert.cert = el.get_child("cert").get_value<std::string>();
         named_cert.uuid = el.get_child("uuid").get_value<std::string>();
         named_cert.enabled = el.get<bool>("enabled", true);
+        if (const auto policy = el.get_child_optional("entryType")) {
+          named_cert.entry_type = el.count("entryType") == 1 && policy->empty() ? policy->data() : std::string {};
+          if (!valid_client_entry(named_cert)) {
+            named_cert.enabled = false;
+          }
+        }
         client.named_devices.emplace_back(named_cert);
       }
     }
@@ -462,7 +589,6 @@ namespace nvhttp {
       }
     }
 
-    std::lock_guard lock {client_auth_mutex()};
     client_root = std::move(client);
     rebuild_client_cert_chain();
   }
@@ -474,9 +600,11 @@ namespace nvhttp {
    *
    * @param name Human-readable name to assign.
    * @param cert Certificate data or object used by the operation.
+   * @param exclusive_deadline Managed lease deadline, requiring an empty trust list at authorization.
+   * @param entry Trusted lease policy to bind to the certificate, or no policy for manual pairing.
    * @return Persistent UUID for the added client, or an empty string when the certificate is invalid.
    */
-  std::string add_authorized_client(const std::string &name, std::string &&cert) {
+  std::string add_authorized_client(const std::string &name, std::string &&cert, std::optional<std::chrono::steady_clock::time_point> exclusive_deadline = std::nullopt, std::optional<pairing_entry_e> entry = std::nullopt) {
     auto certificate = crypto::x509(cert);
     if (!certificate) {
       return {};
@@ -486,19 +614,26 @@ namespace nvhttp {
     named_cert.name = name;
     named_cert.cert = crypto::pem(certificate);
     named_cert.uuid = uuid_util::uuid_t::generate().string();
+    if (entry) {
+      named_cert.entry_type = entry_name(*entry);
+    }
     const auto uuid = named_cert.uuid;
 
     std::lock_guard lock {client_auth_mutex()};
+    if (exclusive_deadline && (!client_root.named_devices.empty() || std::chrono::steady_clock::now() >= *exclusive_deadline)) {
+      return {};
+    }
     std::erase_if(client_root.named_devices, [&certificate](const named_cert_t &existing_client) {
       auto existing_certificate = crypto::x509(existing_client.cert);
       return existing_certificate && X509_cmp(existing_certificate.get(), certificate.get()) == 0;
     });
     client_root.named_devices.emplace_back(std::move(named_cert));
-    rebuild_client_cert_chain();
-
-    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
-      save_state();
+    if (!config::sunshine.flags[config::flag::FRESH_STATE] && !save_state(exclusive_deadline) && exclusive_deadline) {
+      // Managed grants require an empty trust list and remain behind the certificate mutex through this commit.
+      client_root.named_devices.clear();
+      return {};
     }
+    rebuild_client_cert_chain();
     return uuid;
   }
 
@@ -571,6 +706,33 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Write a finite GameStream reply with a byte length before closing its connection.
+   * @param response HTTP or HTTPS response retained until the reply is ready to send.
+   * @param body Complete text or seekable binary stream.
+   * @param status HTTP response status.
+   * @param headers Additional response headers.
+   */
+  template<class Response, class Body>
+  void write_game_response(const Response &response, Body &&body, SimpleWeb::StatusCode status = SimpleWeb::StatusCode::success_ok, SimpleWeb::CaseInsensitiveMultimap headers = {}) {
+    // Simple-Web-Server calculates Content-Length only while the close flag is clear.
+    headers.emplace("Connection", "close");
+    response->write(status, std::forward<Body>(body), headers);
+    response->close_connection_after_response = true;
+  }
+
+  /**
+   * @brief Serialize one GameStream XML reply using the same framing for HTTP and HTTPS.
+   * @param response HTTP or HTTPS response to complete.
+   * @param tree GameStream XML document.
+   */
+  template<class Response>
+  void write_game_xml(const Response &response, const pt::ptree &tree) {
+    std::ostringstream data;
+    pt::write_xml(data, tree);
+    write_game_response(response, std::move(data).str());
+  }
+
+  /**
    * @brief Write a completed response to the client waiting for PIN approval.
    *
    * @param sess Pairing session that owns the waiting response.
@@ -578,16 +740,11 @@ namespace nvhttp {
    * @return `true` when a live response was available.
    */
   bool write_pairing_response(pair_session_t &sess, const pt::ptree &tree) {
-    std::ostringstream data;
-    pt::write_xml(data, tree);
-
     auto &response = sess.async_insert_pin.response;
     if (response.has_left() && response.left()) {
-      response.left()->close_connection_after_response = true;
-      response.left()->write(data.str());
+      write_game_xml(response.left(), tree);
     } else if (response.has_right() && response.right()) {
-      response.right()->close_connection_after_response = true;
-      response.right()->write(data.str());
+      write_game_xml(response.right(), tree);
     } else {
       return false;
     }
@@ -619,6 +776,10 @@ namespace nvhttp {
    * @param now Monotonic time used to evaluate session deadlines.
    */
   void expire_pair_sessions_unlocked(const std::chrono::steady_clock::time_point now) {
+    if (pairing_window && (pairing_window->status == "waiting" || pairing_window->status == "pairing") && now >= pairing_window->deadline) {
+      pairing_window->clear_pin();
+      pairing_window->status = "expired";
+    }
     for (auto it = map_id_sess.begin(); it != map_id_sess.end();) {
       if (it->second.async_insert_pin.expires_at > now) {
         ++it;
@@ -635,10 +796,13 @@ namespace nvhttp {
     }
   }
 
-  pair_session_insert_e insert_pair_session(pair_session_t sess, std::string &pairing_id) {
-    std::scoped_lock lock {map_id_sess_mutex()};
-    const auto now = std::chrono::steady_clock::now();
-    expire_pair_sessions_unlocked(now);
+  /**
+   * @brief Insert a manual pairing after resolving pending windows and expiring stale entries under the registry lock.
+   * @param sess Incoming manual handshake.
+   * @param pairing_id Receives the generated operator approval identifier.
+   * @return Insertion result.
+   */
+  pair_session_insert_e insert_pair_session_unlocked(pair_session_t sess, std::string &pairing_id) {
     pairing_id.clear();
 
     if (map_id_sess.contains(sess.client.uniqueID)) {
@@ -655,13 +819,27 @@ namespace nvhttp {
     }));
 
     sess.async_insert_pin.id = pairing_id;
-    sess.async_insert_pin.expires_at = now + PAIRING_SESSION_TIMEOUT;
+    sess.async_insert_pin.expires_at = std::chrono::steady_clock::now() + PAIRING_SESSION_TIMEOUT;
     map_id_sess.try_emplace(sess.client.uniqueID, std::move(sess));
     return pair_session_insert_e::ADDED;
   }
 
-  bool evict_abandoned_pair_session(const std::string &unique_id) {
+  pair_session_insert_e insert_pair_session(pair_session_t sess, std::string &pairing_id) {
     std::scoped_lock lock {map_id_sess_mutex()};
+    expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+    if (pairing_window) {
+      pairing_id.clear();
+      return pair_session_insert_e::FULL;
+    }
+    return insert_pair_session_unlocked(std::move(sess), pairing_id);
+  }
+
+  /**
+   * @brief Remove a previously approved but abandoned manual handshake while holding the registry mutex.
+   * @param unique_id Client-supplied handshake identifier.
+   * @return True when the next request may replace the old handshake.
+   */
+  bool evict_abandoned_pair_session_unlocked(const std::string &unique_id) {
     const auto sess_it = map_id_sess.find(unique_id);
     if (sess_it == map_id_sess.end() || sess_it->second.last_phase == PAIR_PHASE::NONE) {
       return false;
@@ -670,6 +848,11 @@ namespace nvhttp {
     complete_pairing(sess_it->second, false);
     map_id_sess.erase(sess_it);
     return true;
+  }
+
+  bool evict_abandoned_pair_session(const std::string &unique_id) {
+    std::scoped_lock lock {map_id_sess_mutex()};
+    return !pairing_window && evict_abandoned_pair_session_unlocked(unique_id);
   }
 
   bool is_valid_pairing_id(const std::string_view pairing_id) {
@@ -682,6 +865,116 @@ namespace nvhttp {
     return pin.size() == 4 && std::ranges::all_of(pin, [](const char character) {
              return character >= '0' && character <= '9';
            });
+  }
+
+  /** @brief Access the current lease's deadline thread while holding the pairing mutex. */
+  std::jthread &window_timer() {
+    static std::jthread worker;
+    return worker;
+  }
+
+  /**
+   * @brief Wait for one deadline with synchronization owned by this thread until it exits.
+   * @param stop Cancellation requested by a lease replacement, explicit close or service shutdown.
+   * @param deadline Monotonic expiration time.
+   */
+  void await_window_expiration(std::stop_token stop, std::chrono::steady_clock::time_point deadline) {
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::unique_lock lock {mutex};
+    wake.wait_until(lock, stop, deadline, [] {
+      return false;
+    });
+    if (!stop.stop_requested()) {
+      expire_pair_sessions(std::chrono::steady_clock::now());
+    }
+  }
+
+  /** @brief Read the protected game entry and check its launcher without modifying a running application. */
+  bool registered_game_launcher_available();
+
+  std::expected<void, pairing_window_error_e> open_pairing_window(std::string session_id, std::string address, std::string pin, std::chrono::seconds ttl, pairing_entry_e entry) {
+    // Join the previous worker after releasing the registry and certificate locks.
+    std::jthread retired;
+    auto wipe = util::fail_guard([&] {
+      OPENSSL_cleanse(pin.data(), pin.size());
+    });
+    if (config::sunshine.flags[config::flag::FRESH_STATE]) {
+      return std::unexpected(pairing_window_error_e::conflict);
+    }
+    boost::system::error_code ec;
+    const auto peer = net::normalize_address(boost::asio::ip::make_address(address, ec));
+    if (!is_valid_pairing_session_id(session_id) || !is_valid_pairing_pin(pin) || address.find('\0') != std::string::npos || ec || peer.is_unspecified() || peer.is_multicast() || peer == boost::asio::ip::address_v4::broadcast() || ttl <= 0s || ttl > PAIRING_WINDOW_MAX_TTL) {
+      return std::unexpected(pairing_window_error_e::conflict);
+    }
+    const bool ready = entry == pairing_entry_e::desktop || registered_game_launcher_available();
+    std::lock_guard lock {map_id_sess_mutex()};
+    const auto now = std::chrono::steady_clock::now();
+    expire_pair_sessions_unlocked(now);
+    if (pairing_window && (pairing_window->session_id == session_id || pairing_window->status == "waiting" || pairing_window->status == "pairing")) {
+      return std::unexpected(pairing_window_error_e::conflict);
+    }
+    std::lock_guard auth_lock {client_auth_mutex()};
+    if (!map_id_sess.empty() || !client_root.named_devices.empty()) {
+      return std::unexpected(pairing_window_error_e::conflict);
+    }
+    if (!ready) {
+      return std::unexpected(pairing_window_error_e::game_launcher_unavailable);
+    }
+    const auto deadline = now + ttl;
+    retired = std::exchange(window_timer(), std::jthread {await_window_expiration, deadline});
+    retired.request_stop();
+    auto &window = pairing_window.emplace();
+    window.session_id = std::move(session_id);
+    window.address = peer.to_string();
+    window.opened = std::chrono::system_clock::now();
+    window.deadline = deadline;
+    window.entry = entry;
+    window.pin = pin;
+    return {};
+  }
+
+  nlohmann::json pairing_window_status(std::string_view session_id) {
+    std::lock_guard lock {map_id_sess_mutex()};
+    expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+    if (!pairing_window || pairing_window->session_id != session_id) {
+      return nlohmann::json::object();
+    }
+    nlohmann::json result {{"status", pairing_window->status}, {"entryType", entry_name(pairing_window->entry)}};
+    if (pairing_window->status == "paired") {
+      result["clientUuid"] = pairing_window->client_uuid;
+    }
+    return result;
+  }
+
+  /** @brief Erase the one in-flight managed handshake while holding the registry lock. */
+  void abort_window_handshake() {
+    if (pairing_window->status == "pairing") {
+      map_id_sess.erase(pairing_window->candidate);
+    }
+  }
+
+  /**
+   * @brief Destroy the current window and join its timer outside the registry lock.
+   * @param session_id Optional required owner. The service stops its current lease regardless of owner.
+   * @return True when a matching window was closed.
+   */
+  bool stop_pairing_window(std::optional<std::string_view> session_id) {
+    std::jthread retired;
+    std::lock_guard lock {map_id_sess_mutex()};
+    if (!pairing_window || (session_id && pairing_window->session_id != *session_id)) {
+      return false;
+    }
+    abort_window_handshake();
+    pairing_window->clear_pin();
+    pairing_window.reset();
+    retired = std::move(window_timer());
+    retired.request_stop();
+    return true;
+  }
+
+  bool close_pairing_window(std::string_view session_id) {
+    return stop_pairing_window(session_id);
   }
 
   bool is_valid_pairing_name(const std::string_view name) {
@@ -892,10 +1185,10 @@ namespace nvhttp {
    * @param tree XML property tree used for the response body.
    * @param client_pairing_secret Client pairing secret.
    */
-  void clientpairingsecret(pair_session_t &sess, pt::ptree &tree, const std::string &client_pairing_secret) {
+  std::string clientpairingsecret(pair_session_t &sess, pt::ptree &tree, const std::string &client_pairing_secret, std::optional<std::chrono::steady_clock::time_point> exclusive_deadline, std::optional<pairing_entry_e> entry) {
     if (sess.last_phase != PAIR_PHASE::SERVERCHALLENGERESP) {
       fail_pair(sess, tree, "Out of order call to clientpairingsecret");
-      return;
+      return {};
     }
     sess.last_phase = PAIR_PHASE::CLIENTPAIRINGSECRET;
 
@@ -903,7 +1196,7 @@ namespace nvhttp {
 
     if (client_pairing_secret.size() <= 16) {
       fail_pair(sess, tree, "Client pairing secret too short");
-      return;
+      return {};
     }
 
     std::string_view secret {client_pairing_secret.data(), 16};
@@ -912,7 +1205,7 @@ namespace nvhttp {
     auto x509 = crypto::x509(client.cert);
     if (!x509) {
       fail_pair(sess, tree, "Invalid client certificate");
-      return;
+      return {};
     }
     auto x509_sign = crypto::signature(x509);
 
@@ -928,15 +1221,16 @@ namespace nvhttp {
     // if hash not correct, probably MITM
     bool same_hash = hash.size() == sess.clienthash.size() && std::equal(hash.begin(), hash.end(), sess.clienthash.begin());
     auto verify = crypto::verify256(crypto::x509(client.cert), secret, sign);
-    bool paired = false;
+    std::string uuid;
     if (same_hash && verify) {
       // The client is now successfully paired and will be authorized to connect
-      paired = !add_authorized_client(client.name, std::move(client.cert)).empty();
+      uuid = add_authorized_client(client.name, std::move(client.cert), exclusive_deadline, entry);
     }
 
-    tree.put("root.paired", paired ? 1 : 0);
+    tree.put("root.paired", uuid.empty() ? 0 : 1);
     tree.put("root.<xmlattr>.status_code", 200);
-    complete_pairing(sess, paired);
+    complete_pairing(sess, !uuid.empty());
+    return uuid;
   }
 
   template<class T>
@@ -984,16 +1278,43 @@ namespace nvhttp {
     pt::ptree tree;
     tree.put("root.<xmlattr>.status_code", 404);
 
-    std::ostringstream data;
+    write_game_xml(response, tree);
+  }
 
-    pt::write_xml(data, tree);
-    response->write(data.str());
-
-    *response
-      << "HTTP/1.1 404 NOT FOUND\r\n"
-      << data.str();
-
-    response->close_connection_after_response = true;
+  /**
+   * @brief Consume the window PIN for one new, matching certificate exchange under the pairing mutex.
+   * @param sess Incoming handshake and numeric peer address.
+   * @param received Time at which the server finished reading this request's headers.
+   * @param tree Immediate GameStream reply to the peer.
+   */
+  void start_window_pairing(pair_session_t sess, std::chrono::system_clock::time_point received, pt::ptree &tree) {
+    auto &window = *pairing_window;
+    if (received < window.opened || window.address != sess.async_insert_pin.address) {
+      tree.put("root.paired", 0);
+      tree.put("root.<xmlattr>.status_code", 403);
+      return;
+    }
+    if (window.status != "waiting") {
+      if (window.status == "pairing") {
+        abort_window_handshake();
+        window.status = "failed";
+      }
+      tree.put("root.paired", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      return;
+    }
+    window.candidate = sess.client.uniqueID;
+    window.status = "pairing";
+    sess.client.name = window.session_id;
+    sess.async_insert_pin.response = std::monostate {};
+    sess.async_insert_pin.expires_at = window.deadline;
+    auto &candidate = map_id_sess.emplace(window.candidate, std::move(sess)).first->second;
+    getservercert(candidate, tree, window.pin);
+    window.clear_pin();
+    if (candidate.failed) {
+      abort_window_handshake();
+      window.status = "failed";
+    }
   }
 
   /**
@@ -1027,16 +1348,22 @@ namespace nvhttp {
         fresh_sess.async_insert_pin.response = response;
       }
 
-      BOOST_LOG(debug) << fresh_sess.client.cert;
       return fresh_sess;
     };
 
     std::string pairing_id;
-    auto insert_result = insert_pair_session(make_session(), pairing_id);
-    if (insert_result == pair_session_insert_e::ALREADY_EXISTS && evict_abandoned_pair_session(unique_id)) {
-      // The previous handshake was abandoned mid-flight; the old session cannot resume,
-      // so replace it with a fresh one and retry the insert once.
-      insert_result = insert_pair_session(make_session(), pairing_id);
+    pair_session_insert_e insert_result;
+    {
+      std::lock_guard registry {map_id_sess_mutex()};
+      expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+      if (pairing_window) {
+        start_window_pairing(make_session(), request->header_read_time, tree);
+        return false;
+      }
+      insert_result = insert_pair_session_unlocked(make_session(), pairing_id);
+      if (insert_result == pair_session_insert_e::ALREADY_EXISTS && evict_abandoned_pair_session_unlocked(unique_id)) {
+        insert_result = insert_pair_session_unlocked(make_session(), pairing_id);
+      }
     }
     switch (insert_result) {
       using enum pair_session_insert_e;
@@ -1099,11 +1426,7 @@ namespace nvhttp {
     pt::ptree tree;
 
     auto fg = util::fail_guard([&tree, &response]() {
-      std::ostringstream data;
-
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_game_xml(response, tree);
     });
 
     auto args = request->parse_query_string();
@@ -1140,6 +1463,11 @@ namespace nvhttp {
     }
 
     bool pairing_complete = false;
+    if (pairing_window && pairing_window->address != net::addr_to_normalized_string(request->remote_endpoint().address())) {
+      tree.put("root.paired", 0);
+      tree.put("root.<xmlattr>.status_code", 403);
+      return;
+    }
     if (const auto challenge_it = args.find("clientchallenge"); challenge_it != std::end(args)) {
       auto challenge = util::from_hex_vec(challenge_it->second, true);
       clientchallenge(sess_it->second, tree, challenge);
@@ -1148,13 +1476,21 @@ namespace nvhttp {
       serverchallengeresp(sess_it->second, tree, encrypted_response);
     } else if (const auto secret_it = args.find("clientpairingsecret"); secret_it != std::end(args)) {
       auto pairingsecret = util::from_hex_vec(secret_it->second, true);
-      clientpairingsecret(sess_it->second, tree, pairingsecret);
+      const auto deadline = pairing_window ? std::optional {pairing_window->deadline} : std::nullopt;
+      auto uuid = clientpairingsecret(sess_it->second, tree, pairingsecret, deadline, pairing_window ? std::optional {pairing_window->entry} : std::nullopt);
+      if (pairing_window && !uuid.empty()) {
+        pairing_window->client_uuid = std::move(uuid);
+        pairing_window->status = "paired";
+      }
       pairing_complete = true;
     } else {
       fail_pair(sess_it->second, tree, "Invalid pairing request");
     }
 
     if (pairing_complete || sess_it->second.failed) {
+      if (pairing_window && pairing_window->status == "pairing") {
+        pairing_window->status = std::chrono::steady_clock::now() >= pairing_window->deadline ? "expired" : "failed";
+      }
       map_id_sess.erase(sess_it);
     }
   }
@@ -1248,6 +1584,101 @@ namespace nvhttp {
   }
 
   /**
+   * @brief The single application allowed by a certificate's lease, or ordinary unfiltered discovery.
+   */
+  struct app_access_t {
+    bool restricted;  ///< Enforce a registered entry even when it is missing from the catalog.
+    const proc::ctx_t *app;  ///< Selected catalog entry, valid under the session lifecycle mutex.
+    bool requires_game_launcher = false;  ///< Only the managed game role depends on the separately installed launcher.
+  };
+
+  /**
+   * @brief Find the requested lease entry in the protected application catalog.
+   * @param apps Applications parsed from the current catalog.
+   * @param entry Role authorized for the lease.
+   * @return The selected entry, or null for an absent role or incompatible catalog.
+   */
+  const proc::ctx_t *registered_entry(const std::vector<proc::ctx_t> &apps, pairing_entry_e entry) {
+    const proc::ctx_t *game = nullptr;
+    const proc::ctx_t *desktop = nullptr;
+    for (const auto &app : apps) {
+      if (app.allow_client_quit || app.elevated || !app.prep_cmds.empty() || !app.detached.empty()) {
+        return nullptr;
+      }
+      if (app.name == "云游戏" && !app.cmd.empty() && !game) {
+        game = &app;
+      } else if (app.name == "云桌面" && app.cmd.empty() && !desktop) {
+        desktop = &app;
+      } else {
+        return nullptr;
+      }
+    }
+    return entry == pairing_entry_e::desktop ? desktop : game;
+  }
+
+  /**
+   * @brief Inspect only the quoted executable registered by the managed installer, without launching it or searching PATH.
+   * @param app Game entry selected by the registered catalog.
+   * @return True if the registered executable is an available regular file.
+   */
+  bool launcher_available(const proc::ctx_t &app) {
+    std::string_view command = app.cmd;
+    if (command.size() < 3 || command.front() != '"' || command.back() != '"') {
+      return false;
+    }
+    command.remove_prefix(1);
+    command.remove_suffix(1);
+    if (command.contains('"') || command.contains('\0') || !boost::iequals(command.substr(command.find_last_of("/\\") + 1), "denbar-launcher.exe"sv)) {
+      return false;
+    }
+    try {
+      const fs::path path {std::u8string {command.begin(), command.end()}};
+      if (!path.is_absolute()) {
+        return false;
+      }
+#ifdef _WIN32
+      // Only local drive paths can come from the Windows installer. Never probe a network or device path.
+      const auto drive = path.root_name().native();
+      if (drive.size() != 2 || drive[1] != L':') {
+        return false;
+      }
+#endif
+      std::error_code ec;
+      return fs::is_regular_file(fs::symlink_status(path, ec));
+    } catch (const fs::filesystem_error &) {
+      return false;
+    }
+  }
+
+  bool registered_game_launcher_available() {
+    const auto catalog = proc::parse(config::stream.file_apps);
+    const auto game = catalog ? registered_entry(catalog->get_apps(), pairing_entry_e::game) : nullptr;
+    return game && launcher_available(*game);
+  }
+
+  /**
+   * @brief Select the registered launch target using the authenticated client record.
+   * @param identity Current TLS certificate and its stored lease entry.
+   * @param refresh_catalog Re-read the administrator's application file under the lifecycle mutex.
+   * @return One authorized app, an unavailable restricted entry, or an unrestricted legacy catalog.
+   */
+  app_access_t app_access(const request_identity_t &identity, bool refresh_catalog) {
+    if (refresh_catalog) {
+      proc::refresh(config::stream.file_apps);
+    }
+    const auto &apps = proc::proc.get_apps();
+    const bool legacy_single = apps.size() == 1 && !apps.front().allow_client_quit;
+    if (!identity.entry && !config::stream.require_registered_app) {
+      return {legacy_single, legacy_single ? &apps.front() : nullptr};
+    }
+    if (!identity.entry && legacy_single && apps.front().name != "云桌面" && apps.front().name != "云游戏") {
+      return {true, &apps.front()};  // Preserve pre-existing single-entry managed deployments.
+    }
+    const auto role = identity.entry.value_or(pairing_entry_e::game);
+    return {true, registered_entry(apps, role), role == pairing_entry_e::game};
+  }
+
+  /**
    * @brief Build the GameStream server-info response.
    *
    * @param response HTTP response object to populate.
@@ -1311,16 +1742,29 @@ namespace nvhttp {
       tree.put("root.ExternalIP", config::nvhttp.external_ip);
     }
 
-    auto current_appid = proc::proc.running();
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+    const auto current_appid = proc::proc.running();
+    int visible_appid = current_appid;
+    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      if (current_appid) {
+        const auto identity = request_identity(request);
+        if (!identity) {
+          visible_appid = 0;
+        } else if (identity->entry || config::stream.require_registered_app) {
+          const auto access = app_access(*identity, true);
+          if (!access.app || access.app->id != std::to_string(current_appid)) {
+            visible_appid = 0;
+          }
+        }
+      }
+    } else if (config::stream.require_registered_app) {
+      visible_appid = 0;  // Public discovery has no authenticated lease.
+    }
     tree.put("root.PairStatus", pair_status);
-    tree.put("root.currentgame", current_appid);
+    tree.put("root.currentgame", visible_appid);
     tree.put("root.state", current_appid > 0 ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
 
-    std::ostringstream data;
-
-    pt::write_xml(data, tree);
-    response->write(data.str());
-    response->close_connection_after_response = true;
+    write_game_xml(response, tree);
   }
 
   nlohmann::json get_all_clients() {
@@ -1331,23 +1775,13 @@ namespace nvhttp {
       named_cert_node["name"] = named_cert.name;
       named_cert_node["uuid"] = named_cert.uuid;
       named_cert_node["enabled"] = named_cert.enabled;
+      if (named_cert.entry_type) {
+        named_cert_node["entryType"] = *named_cert.entry_type;
+      }
       named_cert_nodes.push_back(named_cert_node);
     }
 
     return named_cert_nodes;
-  }
-
-  /**
-   * @brief Find the single application whose lifecycle is managed independently of the client.
-   * @param refresh_catalog Read the configured catalog before examining the registered entry.
-   * @return Registered entry while holding the session lifecycle mutex, or null for other catalogs.
-   */
-  const proc::ctx_t *managed_app_entry(bool refresh_catalog) {
-    if (refresh_catalog) {
-      proc::refresh(config::stream.file_apps);
-    }
-    const auto &apps = proc::proc.get_apps();
-    return apps.size() == 1 && !apps.front().allow_client_quit ? &apps.front() : nullptr;
   }
 
   /**
@@ -1363,17 +1797,19 @@ namespace nvhttp {
     pt::ptree tree;
 
     auto g = util::fail_guard([&tree, &response]() {
-      std::ostringstream data;
-
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_game_xml(response, tree);
     });
 
     auto &apps = tree.add_child("root", pt::ptree {});
 
-    const auto *managed = managed_app_entry(true);
-    if (config::stream.require_registered_app && !managed) {
+    const auto identity = request_identity(request);
+    if (!identity) {
+      apps.put("<xmlattr>.status_code", 401);
+      return;
+    }
+    const auto access = app_access(*identity, true);
+    // Moonlight discovers the current entry before deciding whether to launch or resume it.
+    if (access.restricted && (!access.app || (access.requires_game_launcher && access.app->id != std::to_string(proc::proc.running()) && !launcher_available(*access.app)))) {
       apps.put("<xmlattr>.status_code", 503);
       apps.put("<xmlattr>.status_message", "Managed application entry unavailable");
       return;
@@ -1381,6 +1817,9 @@ namespace nvhttp {
     apps.put("<xmlattr>.status_code", 200);
 
     for (auto &proc : proc::proc.get_apps()) {
+      if (access.restricted && &proc != access.app) {
+        continue;
+      }
       pt::ptree app;
 
       app.put("IsHdrSupported"s, video::active_hevc_mode >= 3 ? 1 : 0);
@@ -1461,15 +1900,11 @@ namespace nvhttp {
     pt::ptree tree;
     bool revert_display_configuration {false};
     auto g = util::fail_guard([&]() {
-      std::ostringstream data;
-
       if (tree.empty()) {
         BOOST_LOG(error) << EMPTY_PROPERTY_TREE_ERROR_MSG;
       }
 
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_game_xml(response, tree);
 
       if (revert_display_configuration) {
         display_device::revert_configuration();
@@ -1491,13 +1926,25 @@ namespace nvhttp {
     }
 
     const auto requested_app = get_arg(args, "appid");
-    const auto *managed = managed_app_entry(config::stream.require_registered_app);
-    if (managed || config::stream.require_registered_app) {
+    const auto identity = request_identity(request);
+    if (!identity) {
+      tree.put("root.<xmlattr>.status_code", 401);
+      tree.put("root.gamesession", 0);
+      return;
+    }
+    const auto access = app_access(*identity, config::stream.require_registered_app || identity->entry.has_value());
+    if (access.restricted) {
       const auto parsed = denbar::protocol_integer(requested_app);
-      if (!managed || args.count("appid") != 1 || !parsed || *parsed <= 0 || managed->id != requested_app) {
+      if (!access.app || args.count("appid") != 1 || !parsed || *parsed <= 0 || access.app->id != requested_app) {
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", 404);
         tree.put("root.<xmlattr>.status_message", "No matching managed application");
+        return;
+      }
+      if (access.requires_game_launcher && !launcher_available(*access.app)) {
+        tree.put("root.gamesession", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "Game launcher unavailable");
         return;
       }
     }
@@ -1514,12 +1961,6 @@ namespace nvhttp {
 
     const bool previous_audio = host_audio;
     const bool requested_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    const auto identity = request_identity(request);
-    if (!identity) {
-      tree.put("root.<xmlattr>.status_code", 401);
-      tree.put("root.gamesession", 0);
-      return;
-    }
     const auto admitted = admit_launch(requested_audio, args, *identity);
     if (!admitted) {
       tree.put("root.<xmlattr>.status_code", admitted.error().first);
@@ -1620,15 +2061,11 @@ namespace nvhttp {
     pt::ptree tree;
     bool revert_display_configuration = false;
     auto g = util::fail_guard([&]() {
-      std::ostringstream data;
-
       if (tree.empty()) {
         BOOST_LOG(error) << EMPTY_PROPERTY_TREE_ERROR_MSG;
       }
 
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_game_xml(response, tree);
       if (revert_display_configuration) {
         display_device::revert_configuration();
       }
@@ -1643,15 +2080,22 @@ namespace nvhttp {
       return;
     }
 
-    const auto *managed = managed_app_entry(config::stream.require_registered_app);
-    if ((managed || config::stream.require_registered_app) && (!managed || proc::proc.client_quit_allowed() || managed->id != std::to_string(current_appid))) {
+    const auto identity = request_identity(request);
+    if (!identity) {
+      tree.put("root.<xmlattr>.status_code", 401);
+      tree.put("root.resume", 0);
+      return;
+    }
+    const auto access = app_access(*identity, config::stream.require_registered_app || identity->entry.has_value());
+    const auto args = request->parse_query_string();
+    const auto wanted = args.find("appid");
+    if (access.restricted && (!access.app || proc::proc.client_quit_allowed() || access.app->id != std::to_string(current_appid) || (wanted != args.end() && (args.count("appid") != 1 || wanted->second != access.app->id)))) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 403);
       tree.put("root.<xmlattr>.status_message", "Running application does not match the managed entry");
       return;
     }
 
-    auto args = request->parse_query_string();
     if (
       args.find("rikey"s) == std::end(args) ||
       args.find("rikeyid"s) == std::end(args)
@@ -1671,12 +2115,6 @@ namespace nvhttp {
     bool requested_audio = host_audio;
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       requested_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    }
-    const auto identity = request_identity(request);
-    if (!identity) {
-      tree.put("root.<xmlattr>.status_code", 401);
-      tree.put("root.resume", 0);
-      return;
     }
     const auto admitted = admit_launch(requested_audio, args, *identity);
     if (!admitted) {
@@ -1761,17 +2199,23 @@ namespace nvhttp {
 
     pt::ptree tree;
     auto g = util::fail_guard([&tree, &response]() {
-      std::ostringstream data;
-
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_game_xml(response, tree);
     });
 
-    if (!request_identity(request)) {
+    const auto identity = request_identity(request);
+    if (!identity) {
       tree.put("root.cancel", 0);
       tree.put("root.<xmlattr>.status_code", 401);
       return;
+    }
+    const auto current_app = proc::proc.running();
+    if (current_app && (identity->entry || config::stream.require_registered_app)) {
+      const auto access = app_access(*identity, true);
+      if (!access.app || access.app->id != std::to_string(current_app)) {
+        tree.put("root.cancel", 0);
+        tree.put("root.<xmlattr>.status_code", 403);
+        return;
+      }
     }
     const auto cleanup = denbar::session_gate().begin_cancel();
     if (!cleanup) {
@@ -1802,16 +2246,30 @@ namespace nvhttp {
    * @param request HTTP request data from the client.
    */
   void appasset(resp_https_t response, req_https_t request) {
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
     print_req<SunshineHTTPS>(request);
 
     auto args = request->parse_query_string();
+    const auto identity = request_identity(request);
+    if (!identity) {
+      write_game_response(response, "", SimpleWeb::StatusCode::client_error_unauthorized);
+      return;
+    }
+    if (identity->entry || config::stream.require_registered_app) {
+      const auto access = app_access(*identity, true);
+      if (!access.app || args.count("appid") != 1 || args.find("appid")->second != access.app->id) {
+        write_game_response(response, "", SimpleWeb::StatusCode::client_error_not_found);
+        return;
+      }
+    }
     auto app_image = proc::proc.get_app_image((int) util::from_view(get_arg(args, "appid")));
 
     std::ifstream in(app_image, std::ios::binary);
-    SimpleWeb::CaseInsensitiveMultimap headers;
-    headers.emplace("Content-Type", "image/png");
-    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
-    response->close_connection_after_response = true;
+    if (!in) {
+      write_game_response(response, "", SimpleWeb::StatusCode::client_error_not_found);
+      return;
+    }
+    write_game_response(response, in, SimpleWeb::StatusCode::success_ok, {{"Content-Type", "image/png"}});
   }
 
   void setup(const std::string &pkey, const std::string &cert) {
@@ -1820,15 +2278,17 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Check whether a paired client certificate is allowed to connect and retrieve its friendly name.
+   * @brief Find the stored certificate record for an authenticated TLS peer.
    *
    * @param cert_pem PEM-encoded client certificate to look up.
-   * @return Pair of (bool enabled, string name) where "enabled" is True when the client certificate belongs to an
-             enabled device and "name" is the friendly client name set during pairing.
+   * @return Matching record while holding the authorization mutex, or null for an unknown identity.
    */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
+  const named_cert_t *get_client_record(std::string_view cert_pem);
 
   void start() {
+    auto stop_window = util::fail_guard([] {
+      stop_pairing_window(std::nullopt);
+    });
     platf::set_thread_name("nvhttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
 
@@ -1887,8 +2347,8 @@ namespace nvhttp {
 
       // Check if this client is enabled
       auto pem = crypto::pem(x509);
-      auto [enabled, client_name] = get_client_status(pem);
-      if (!enabled) {
+      const auto *record = get_client_record(pem);
+      if (!record || !record->enabled) {
         BOOST_LOG(info) << "Client is disabled -- denied"sv;
         return verified;
       }
@@ -1900,17 +2360,10 @@ namespace nvhttp {
 
     https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
       pt::ptree tree;
-      auto g = util::fail_guard([&tree, &resp]() {
-        std::ostringstream data;
-
-        pt::write_xml(data, tree);
-        resp->write(data.str());
-        resp->close_connection_after_response = true;
-      });
-
       tree.put("root.<xmlattr>.status_code"s, 401);
       tree.put("root.<xmlattr>.query"s, req->path);
       tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
+      write_game_xml(resp, tree);
     };
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
@@ -1933,7 +2386,6 @@ namespace nvhttp {
     // ensures the next request cannot bypass the handshake association.
     const auto protect = [&](auto &handler) {
       handler = [callback = std::move(handler), denied = https_server.on_verify_failed](auto response, auto request) {
-        response->close_connection_after_response = true;
         if (!request_identity(request)) {
           denied(response, request);
           return;
@@ -2009,6 +2461,12 @@ namespace nvhttp {
   }
 
   void erase_all_clients() {
+    std::lock_guard registry {map_id_sess_mutex()};
+    if (pairing_window && (pairing_window->status == "waiting" || pairing_window->status == "pairing")) {
+      abort_window_handshake();
+      pairing_window->clear_pin();
+      pairing_window->status = "failed";
+    }
     std::lock_guard lock {client_auth_mutex()};
     client_root = {};
     cert_chain.clear();
@@ -2016,26 +2474,42 @@ namespace nvhttp {
   }
 
   bool unpair_client(const std::string_view uuid) {
+    std::string disabled_cert;
+    return unpair_client(uuid, disabled_cert);
+  }
+
+  bool unpair_client(const std::string_view uuid, std::string &disabled_cert) {
     std::lock_guard lock {client_auth_mutex()};
-    bool removed = false;
-    for (auto it = client_root.named_devices.begin(); it != client_root.named_devices.end();) {
-      if ((*it).uuid == uuid) {
-        it = client_root.named_devices.erase(it);
-        removed = true;
-      } else {
-        ++it;
+    disabled_cert.clear();
+    bool found = false;
+    for (auto &client : client_root.named_devices) {
+      if (client.uuid == uuid) {
+        disabled_cert = client.cert;
+        client.enabled = false;
+        found = true;
       }
     }
-
+    if (!found) {
+      return false;
+    }
     rebuild_client_cert_chain();
-    save_state();
-    return removed;
+    if (!config::sunshine.flags[config::flag::FRESH_STATE] && !save_state(std::nullopt, uuid)) {
+      // A disabled entry denies new connections and gives the operator a UUID to retry.
+      return false;
+    }
+    std::erase_if(client_root.named_devices, [uuid](const named_cert_t &client) {
+      return client.uuid == uuid;
+    });
+    return true;
   }
 
   bool set_client_enabled(const std::string_view uuid, bool enabled) {
     std::lock_guard lock {client_auth_mutex()};
     for (auto &named_cert : client_root.named_devices) {
       if (named_cert.uuid == uuid) {
+        if (enabled && !valid_client_entry(named_cert)) {
+          return false;
+        }
         named_cert.enabled = enabled;
         rebuild_client_cert_chain();
         save_state();
@@ -2059,16 +2533,18 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Check whether a paired client certificate is allowed to connect and return its friendly name.
+   * @brief Find the full stored record for an already verified certificate under the authorization lock.
+   * @param cert_pem Canonical PEM obtained from the TLS peer.
+   * @return Matching record, valid only while the caller retains the authorization lock.
    */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem) {
+  const named_cert_t *get_client_record(const std::string_view cert_pem) {
     const client_t &client = client_root;
     for (const auto &named_cert : client.named_devices) {
       if (named_cert.cert == cert_pem) {
-        return {named_cert.enabled, named_cert.name};
+        return &named_cert;
       }
     }
-    return {false, {}};
+    return nullptr;
   }
 
   std::optional<request_identity_t> request_identity(const std::shared_ptr<identity_request_t> &request) {
@@ -2089,11 +2565,15 @@ namespace nvhttp {
     if (verify_client_certificate(certificate.get())) {
       return std::nullopt;
     }
-    auto [enabled, name] = get_client_status(pem);
-    if (!enabled) {
+    const auto *record = get_client_record(pem);
+    if (!record || !record->enabled || !valid_client_entry(*record)) {
       return std::nullopt;
     }
-    return request_identity_t {std::move(pem), std::move(name)};
+    std::optional<pairing_entry_e> entry;
+    if (record->entry_type) {
+      entry = *record->entry_type == "desktop" ? pairing_entry_e::desktop : pairing_entry_e::game;
+    }
+    return request_identity_t {std::move(pem), record->name, entry};
   }
 
 #ifdef SUNSHINE_TESTS
@@ -2162,6 +2642,16 @@ namespace nvhttp {
       std::lock_guard lock {client_auth_mutex()};
       client_root = {};
       cert_chain.clear();
+    }
+
+    bool window_holds_pin() {
+      std::lock_guard lock {map_id_sess_mutex()};
+      return pairing_window && !pairing_window->pin.empty();
+    }
+
+    bool window_owns_timer() {
+      std::lock_guard lock {map_id_sess_mutex()};
+      return window_timer().joinable();
     }
 
     std::string add_client(const std::string &name, std::string cert, bool enabled) {

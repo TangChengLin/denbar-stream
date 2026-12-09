@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -71,6 +72,9 @@ namespace nvhttp {
    * @brief Lifetime of an incomplete pairing session.
    */
   constexpr auto PAIRING_SESSION_TIMEOUT = std::chrono::minutes {5};
+
+  /** @brief Maximum validity of an instance-issued one-time PIN. */
+  constexpr auto PAIRING_WINDOW_MAX_TTL = std::chrono::seconds {120};
 
   /**
    * @brief Start the nvhttp server.
@@ -208,6 +212,53 @@ namespace nvhttp {
   bool is_valid_pairing_name(std::string_view name);
 
   /**
+   * @brief Validate an instance-issued session identifier against the ASCII lease vocabulary.
+   * @param session_id Identifier containing 1 to 128 letters, digits, periods, underscores, colons or hyphens.
+   * @return True when the complete identifier satisfies the contract.
+   */
+  inline bool is_valid_pairing_session_id(std::string_view session_id) {
+    return !session_id.empty() && session_id.size() <= MAX_PAIRING_CLIENT_NAME_SIZE &&
+           session_id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-") == std::string_view::npos;
+  }
+
+  /** @brief Entry selected by the trusted lease issuer for this certificate. */
+  enum class pairing_entry_e {
+    game,  ///< Managed game launcher.
+    desktop  ///< Authorized desktop access.
+  };
+
+  /** @brief Outcome when the host cannot open a requested managed window. */
+  enum class pairing_window_error_e {
+    conflict,  ///< State or another lease prevents admission.
+    game_launcher_unavailable  ///< The registered game launcher is missing or invalid.
+  };
+
+  /**
+   * @brief Reserve a one-time PIN for a new GameStream handshake from the expected peer.
+   * @param session_id Trusted lease identifier used to name the new client and address this window.
+   * @param address Expected numeric peer address, normalized before matching.
+   * @param pin Four ASCII digits supplied by the authenticated instance service.
+   * @param ttl Maximum time to finish the complete handshake, from 1 to 120 seconds.
+   * @param entry Access granted to the client that proves the PIN.
+   * @return Success when the window opens, otherwise the reason for refusing admission.
+   */
+  std::expected<void, pairing_window_error_e> open_pairing_window(std::string session_id, std::string address, std::string pin, std::chrono::seconds ttl, pairing_entry_e entry = pairing_entry_e::game);
+
+  /**
+   * @brief Read the authorized window's state without exposing the PIN.
+   * @param session_id Trusted lease identifier supplied when opening the window.
+   * @return An empty object for an unknown lease, otherwise status and entryType, with clientUuid on success.
+   */
+  nlohmann::json pairing_window_status(std::string_view session_id);
+
+  /**
+   * @brief Dispose of a window and abort its unfinished handshake, preserving any completed client trust.
+   * @param session_id Trusted lease identifier supplied when opening the window.
+   * @return True if the matching window was closed.
+   */
+  bool close_pairing_window(std::string_view session_id);
+
+  /**
    * @brief Insert a newly created pairing session into bounded pending storage.
    *
    * @param sess Pairing session to insert.
@@ -321,8 +372,11 @@ namespace nvhttp {
    * @param sess Pairing session that owns the request state.
    * @param tree XML property tree used for the response body.
    * @param client_pairing_secret Client pairing secret.
+   * @param exclusive_deadline When present, require an empty trust list and an unexpired lease at the grant.
+   * @param entry Lease-approved entry recorded alongside the new certificate.
+   * @return UUID of the granted certificate, or an empty string on failure.
    */
-  void clientpairingsecret(pair_session_t &sess, boost::property_tree::ptree &tree, const std::string &client_pairing_secret);
+  std::string clientpairingsecret(pair_session_t &sess, boost::property_tree::ptree &tree, const std::string &client_pairing_secret, std::optional<std::chrono::steady_clock::time_point> exclusive_deadline = std::nullopt, std::optional<pairing_entry_e> entry = std::nullopt);
 
   /**
    * @brief Apply the user supplied PIN to the explicitly selected pairing request.
@@ -344,9 +398,18 @@ namespace nvhttp {
    * nvhttp::unpair_client("4D7BB2DD-5704-A405-B41C-891A022932E1");
    * @examples_end
    *
-   * @return True when the client entry was found and removed.
+   * @return True when the client was removed from the current trust store and, in persistent mode, from disk.
+   * @note If persistence fails, the certificate stays disabled in memory and the caller can retry the same UUID.
    */
   bool unpair_client(std::string_view uuid);
+
+  /**
+   * @overload
+   * @param uuid The UUID of the client to remove.
+   * @param disabled_cert Receives the certificate denied by this operation, including when persistence fails.
+   * @return True when the removal was committed.
+   */
+  bool unpair_client(std::string_view uuid, std::string &disabled_cert);
 
   /**
    * @brief Enable or disable a client.
@@ -423,6 +486,12 @@ namespace nvhttp {
      * @brief Clear in-memory paired-client records without changing persisted state.
      */
     void reset_client_state();
+
+    /** @brief Observe PIN retention for deadline tests without triggering an expiry sweep or reading any digits. */
+    bool window_holds_pin();
+
+    /** @brief Observe whether the pairing subsystem still owns a deadline worker that must be joined. */
+    bool window_owns_timer();
 
     /**
      * @brief Add a paired-client record for authorization tests.

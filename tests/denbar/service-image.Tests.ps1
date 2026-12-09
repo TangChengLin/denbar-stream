@@ -24,13 +24,23 @@ try {
     Assert (Test-DenbarServiceImage $root) 'The generated image must pass preflight.'
     $apps = Read-DenbarJson $appsPath
     $entry = $apps.apps[0]
-    Assert ($apps.apps.Count -eq 1 -and $entry.name -ceq [regex]::Unescape('\u4e91\u6e38\u620f')) 'Only the cloud game may be published.'
+    Assert ($apps.apps.Count -eq 2 -and $entry.name -ceq [regex]::Unescape('\u4e91\u6e38\u620f')) 'The local catalog must contain the game launcher and the cloud desktop.'
     Assert ($entry.cmd -ceq ('"'+$defaultLauncher+'"') -and $entry.elevated -is [bool] -and !$entry.elevated) 'The entry must launch the fixed binary as the desktop user.'
     Assert ($entry.'exclude-global-prep-cmd' -and !$entry.'auto-detach') 'A failed launcher cannot become a detached desktop session or inherit arbitrary prep commands.'
     Assert ($entry.'allow-client-quit' -is [bool] -and !$entry.'allow-client-quit') 'Only the local controller can terminate the running game.'
     $packaged = Read-DenbarJson (Join-Path $repository 'src_assets/windows/assets/apps.json')
-    Assert ($packaged.apps.Count -eq 1 -and $packaged.apps[0].name -ceq $entry.name -and
+    Assert ($packaged.apps.Count -eq 2 -and $packaged.apps[0].name -ceq $entry.name -and
         $packaged.apps[0].cmd.Replace('$(ProgramFiles)', $programFiles) -ceq $entry.cmd -and !$packaged.apps[0].elevated) 'Portable and managed app identities must agree.'
+    foreach ($desktop in @($apps.apps[1],$packaged.apps[1])) {
+        Assert ($desktop.name -ceq [regex]::Unescape('\u4e91\u684c\u9762')) 'The desktop uses its registered name in every installation.'
+        Assert (!(@('cmd','prep-cmd','detached') | Where-Object { $_ -in $desktop.PSObject.Properties.Name })) 'A cloud desktop cannot run external commands.'
+        Assert ($desktop.elevated -is [bool] -and !$desktop.elevated -and $desktop.'exclude-global-prep-cmd' -eq $true -and
+            $desktop.'allow-client-quit' -is [bool] -and !$desktop.'allow-client-quit') 'The desktop must use the game user, skip global commands and retain instance-controlled cleanup.'
+    }
+    [IO.File]::WriteAllText($appsPath,([ordered]@{env=@{};apps=@($entry)} | ConvertTo-Json -Depth 6))
+    Assert (!(Test-DenbarServiceImage $root)) 'A previous single-entry image requires a refresh.'
+    Set-DenbarServiceImage $root
+    Assert ((Read-DenbarJson $appsPath).apps.Count -eq 2 -and (Test-DenbarServiceImage $root)) 'Refreshing the existing image installs both registered entries.'
     $source = [IO.File]::ReadAllText($confPath)
     foreach ($setting in @('origin_web_ui_allowed = pc','wan_encryption_mode = 2','lan_encryption_mode = 2','upnp = disabled','dd_configuration_option = disabled','file_apps = apps.json','encoder = nvenc','capture = ddx','require_registered_app = enabled')) {
         Assert ($source.Contains($setting)) ('Missing managed setting '+$setting)

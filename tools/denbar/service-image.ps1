@@ -152,12 +152,16 @@ function Set-DenbarServiceImage([string]$ConfigRoot,[string]$LauncherPath,[switc
             throw ('A managed image file is also used as '+$key+'. Separate the files before migration.')
         }
     }
-    $app = [ordered]@{
+    $game = [ordered]@{
         name=[regex]::Unescape('\u4e91\u6e38\u620f'); cmd=('"'+$launcher+'"'); elevated=$false
         'exclude-global-prep-cmd'=$true; 'auto-detach'=$false; 'wait-all'=$true; 'allow-client-quit'=$false
     }
+    $desktop = [ordered]@{
+        name=[regex]::Unescape('\u4e91\u684c\u9762'); elevated=$false
+        'exclude-global-prep-cmd'=$true; 'auto-detach'=$false; 'wait-all'=$true; 'allow-client-quit'=$false
+    }
     $desired = [ordered]@{}
-    $desired[$apps] = [ordered]@{env=@{}; apps=@($app)} | ConvertTo-Json -Depth 6
+    $desired[$apps] = [ordered]@{env=@{}; apps=@($game,$desktop)} | ConvertTo-Json -Depth 6
     $desired[$profile] = Get-DenbarImageProfileText $previous[$profile] $previous[$configuration]
     $desired[$configuration] = Get-DenbarImageConfigText $previous[$configuration]
     foreach ($path in $desired.Keys) {

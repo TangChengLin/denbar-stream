@@ -9,6 +9,14 @@
       "auto-detach": false,
       "allow-client-quit": false,
       "wait-all": true
+    },
+    {
+      "name": "云桌面",
+      "elevated": false,
+      "exclude-global-prep-cmd": true,
+      "auto-detach": false,
+      "allow-client-quit": false,
+      "wait-all": true
     }
   ]
 }

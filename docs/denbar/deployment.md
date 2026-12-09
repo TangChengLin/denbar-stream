@@ -59,8 +59,15 @@ Stop the old instance only when replacement has been approved. Keep its complete
 versioned binary/assets directory and the backup. Never mix shaders, DLLs or web
 assets from different versions. Restore a complete old package when rolling back.
 
-The wrapper starts the media process in the active console session. After setup
-completes, validate the service, its desktop child and all four TCP listeners.
+Before first installation, sign the ordinary game user into the local Windows
+console and confirm that its desktop and display work. Elevate the installer
+from that session. The wrapper reports Running to SCM before waiting for an
+active console and starts the media process there when a session token is
+available. On a later cold boot it retries every three seconds until then.
+The installer fails its start check immediately if Windows reports no console.
+If a console exists, it waits up to 60 seconds for its child and four TCP
+listeners. After a failed installation, establish the console desktop and retry.
+Recover any interrupted transaction first.
 
 ```powershell
 powershell.exe -NoProfile -File tools/denbar/verify-install.ps1 `
@@ -69,7 +76,9 @@ powershell.exe -NoProfile -File tools/denbar/verify-install.ps1 `
 ```
 
 Then verify authenticated management, the actual hardware encoder and a paired
-client. Neither service existence nor open ports certify media or input.
+client displaying the signed-in user's desktop and accepting input. Windows
+can expose a console session at the login screen. A separate RDP session can
+also show a desktop that the active console is not displaying.
 Virtual HID broker/device and ViGEm are separate observations. This package does
 not silently install input drivers, certificates or trust roots. Minimum broker
 version in the pinned upstream code is `2026.914.1218.10`; validate its actual
@@ -92,17 +101,52 @@ See the [credential handoff and certificate rotation procedure](windows-service.
 
 | Stage | Adapter contract |
 | --- | --- |
-| Prepare | Snapshot `GET /api/clients/list` (`named_certs`). Accept a pairing window only for the current exclusive lease. Use authenticated `GET /api/csrf-token` to obtain `csrf_token` and send it as `X-CSRF-Token` on mutations. |
-| Pair | Read `GET /api/pin` (`pairings[].id`, `address`, `name`). Match exactly one pending request during the lease window. Submit its ID as `pairing_id`, the four-digit PIN and a unique session name to `POST /api/pin`. Check JSON `status` and bind the one newly trusted UUID. Cancel an outstanding request with `DELETE /api/pin`. |
-| Launch | Read Moonlight's application list. The shipped “云游戏” entry has ID `1811640719`. The image requires a registered app ID. Its command invokes the instance package's `denbar-launcher.exe` under the game account. The launcher accepts the permit and starts the registered game. |
-| Observe and reconnect | Correlate `CLIENT CONNECTED` and `CLIENT DISCONNECTED` with media process creation time and the lease. A gap in the log requires reconciliation. Keep the game alive through reconnect. Use the launcher's game-window event and the box's presented first frame as separate measurements. |
-| Revoke | Remove the bound UUID with `POST /api/clients/unpair` and check `status`. Verify the trust list, stream termination, rejected reconnect and edge ACL expiry separately. Reserve `POST /api/apps/close` for cleanup after the instance service confirms game data is safe. |
+| Prepare | Check `GET /api/clients/list` (`named_certs`) for trust left by a previous lease. Authorize one entry for the current exclusive lease. Use authenticated `GET /api/csrf-token` to obtain `csrf_token` and send it as `X-CSRF-Token` on mutations. |
+| Pair | Open the one-use window below with the lease's `entryType` before the box starts its handshake. Bind the UUID and role reported by the host to that lease. |
+| Launch | Read the authenticated Moonlight `/applist`. A game lease exposes only “云游戏” (`1811640719`), which calls the instance package's `denbar-launcher.exe` as the game user. A desktop lease exposes only “云桌面” (`7608024`), which streams the existing Windows desktop without running a launcher, game, or preparation command. |
+| Observe and reconnect | Correlate `CLIENT CONNECTED` and `CLIENT DISCONNECTED` with media process creation time and the lease. Reconcile any gap. Reuse the lease certificate to resume its own running entry. Measure the first presented frame on the box for either role and the launcher's game-window event for a game lease. |
+| Revoke | Withdraw the lease's edge ACL and remove its bound UUID with `POST /api/clients/unpair`. Check the response, trust list, stream termination and rejected reconnect. Close the retained entry through `POST /api/apps/close`, after confirming game data is safe for a game lease. |
 
-The “云游戏” app sets `allow-client-quit=false`. A box that sends `/cancel`
-disconnects and leaves the launcher and game running. Revoking all clients
-also stops their streams while preserving this app. The running app keeps the
-policy selected at launch. After the game reaches a safe save point, the
-instance service can explicitly close the app through the local management API.
+Both entries set `allow-client-quit=false`. A box that sends `/cancel`
+disconnects and leaves its entry active for same-lease reconnect. Closing the
+desktop entry ends its media session and leaves the Windows user signed in.
+To change roles, end the old lease, revoke its client and close its running
+entry before opening the next window.
+
+### Unattended Moonlight pairing
+
+The initial rollout supports cloud desktop on hosts that have only the media
+service installed. Send `entryType: "desktop"` explicitly. A new game
+lease requires the configured `denbar-launcher.exe`. When it is missing,
+opening the game window returns HTTP 503 with `game_launcher_unavailable`.
+After installing the launcher at the registered location, request a new game
+lease. The media service checks the launcher again.
+
+The instance controller can arm a one-use window before telling the assigned
+box to connect. The box must use the same four-digit PIN that it sent to the
+authenticated control plane for this lease. A client that only displays the
+PIN on its screen needs a box-side integration for unattended first pairing.
+
+All calls below use the pinned management HTTPS connection on loopback and
+the machine's Basic credentials. Fetch `csrf_token` from `GET /api/csrf-token`.
+Include it in the `X-CSRF-Token` header on POST and DELETE and send JSON as
+`application/json`. Keep the PIN in memory and preserve leading zeroes.
+
+| Request | Controller behavior |
+| --- | --- |
+| `POST /api/denbar/pairing-window` | Send `sessionId`, `address`, `pin`, `ttlSeconds` and `entryType`. Supply a unique lease ID (1–128 ASCII letters, digits or `._:-`), the box's **source IP as seen by the host**, a four-digit PIN string and an integer lifetime of 1–120 seconds within the lease. Set `entryType` to `game` or `desktop`. Omission defaults to `game` for existing controllers. A successful open returns HTTP 201 with `{"status":"waiting"}`. Then notify the box it can pair. |
+| `GET /api/denbar/pairing-window?sessionId=<id>` | Check `entryType` against the lease while waiting or retrying. States are `waiting`, `pairing`, `paired`, `failed` and `expired`. On `paired`, persist the returned `clientUuid` with its role. An absent window returns 404, including after the window closes or the host process restarts. |
+| `GET /api/clients/list` | Reconcile the recorded lease with the matching `uuid`, `enabled:true` and `entryType` in `named_certs`, including after a controller restart. Treat a missing or different role as an unconfirmed binding. |
+| `DELETE /api/denbar/pairing-window` | Send `{"sessionId":"<id>"}` to close the window. Previously granted client trust survives closing the window. |
+| `POST /api/clients/unpair` | At lease end send `{"uuid":"<clientUuid>"}`. HTTP 503 with `status:false` signals a storage failure. The running host disabled the certificate and requested stream termination, but the old grant may remain on disk. Keep the node drained and the edge ACL closed, repair state storage and retry the **same UUID**. Require `status:true`, absence of the UUID from the list, stream termination and rejected reconnect before admitting another lease. |
+
+An open conflict returns HTTP 409. Reconcile the current lease, running app,
+pending requests and existing trust before retrying. Temporary state mode
+(`-1`) also rejects managed windows with HTTP 409. Drain the node and restart
+with writable, persistent host state. The source IP selects a candidate.
+Trust is granted only after Moonlight proves knowledge of the PIN and
+possession of its certificate key. With that certificate the box can discover,
+launch, or resume only its authorized entry and report the first presented frame.
 
 The image requests DDX and hardware NVENC. The instance desktop helper selects
 and reads back the display mode. Bind the verified capture adapter, output and
@@ -120,6 +164,10 @@ A failed candidate is restored before a clean restart; unknown external edits
 are preserved and block admission. Do not delete a journal to force acceptance.
 Back up the blocked files first and use the recorded error to resolve ownership
 or restore the known matching configuration set.
+
+Before restoring a state backup, drain the node and close lease access at the
+edge. An older backup can reintroduce a revoked UUID. Reconcile every restored
+client against current leases and verify revocations before reopening access.
 
 If an approved binary upgrade fails, stop only the verified new instance, restore
 the previous package and protected configuration together, then verify service

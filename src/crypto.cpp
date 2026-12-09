@@ -332,6 +332,7 @@ namespace crypto {
     salt_pin.insert(std::end(salt_pin), std::begin(pin), std::end(pin));
 
     auto hsh = hash(salt_pin);
+    OPENSSL_cleanse(salt_pin.data(), salt_pin.size());
 
     std::copy(std::begin(hsh), std::begin(hsh) + key.size(), std::begin(key));
 

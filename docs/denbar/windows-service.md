@@ -16,6 +16,8 @@ Windows x64 主机只需接收发行目录中的 `denbar-stream.exe`。双击并
 
 退出码为 0 后，再用同一个修复版安装器升级。升级前已停止服务的主机可直接双击。若恢复后旧服务正在运行，先排空，再传入 `/AllowStop`。
 
+若旧安装器报告无法打开 `ns*.tmp\System.dll` 的元数据，请使用修复了 PowerShell 工作目录的新版单文件安装器。结束失败的安装窗口后，检查 `%ProgramData%\DenbarStream\transaction.json`。文件存在时先用新版执行 `/Recover` 并确认退出码为 0，文件不存在时可直接重试升级。
+
 若恢复报告 `Non-administrator can modify or replace a protected object`，先在管理员 Windows PowerShell 中运行来自已核验分发包的 `diagnose-recovery-acl.ps1`。诊断脚本与 `service-core.ps1`、`service-runtime.ps1`、`service-image.ps1`、`service-credentials.ps1` 应来自同一个诊断包，或位于完整发行包的 `tools\denbar` 目录。脚本只读检查当前事务涉及的路径和访问控制项。把首条拒绝信息中的路径、SID、权限和继承标记交给维护人员，再决定对哪个对象采取措施。
 
 受管 ZIP 与单文件安装共享部署记录。原生 MSI、旧 NSIS 或上游 Sunshine 注册的服务需要按下文迁移，先备份、排空并通过其原安装器注销，随后用 `.\denbar-stream.exe '/ConfigSource=D:\备份\config'` 导入保留的同机配置。

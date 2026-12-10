@@ -42,10 +42,15 @@ try {
 param($Action,$PackageRoot,$ConfigSource,[switch]$AllowStop,[switch]$NoElevation,[switch]$FromSingleFileInstaller)
 if (!$FromSingleFileInstaller -or !$NoElevation -or !(Test-Path -LiteralPath "$PackageRoot/denbar-package.json")) { exit 1 }
 if ($Action -eq 'Recover') { '{"success":false,"error":"injected recovery error"}'; exit 1 }
+if ($Action -eq 'Install') {
+    . (Join-Path $PSScriptRoot 'service-runtime.ps1')
+    Initialize-DenbarNative
+}
 @{success=$true;kind=("$Action/$([bool]$AllowStop)/$ConfigSource")} | ConvertTo-Json
 exit 0
 '@
     [IO.File]::WriteAllText((Join-Path $scripts 'service.ps1'),$testService)
+    [IO.File]::Copy((Join-Path $repo 'tools/denbar/service-runtime.ps1'),(Join-Path $scripts 'service-runtime.ps1'))
     [IO.File]::WriteAllText((Join-Path $source 'release/denbar-package.json'),'{}')
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $fixture 'fixture.zip'
@@ -56,9 +61,24 @@ exit 0
         $work = Join-Path $fixture $case[0]
         [IO.Directory]::CreateDirectory($work) | Out-Null
         [IO.File]::Copy($zip,(Join-Path $work 'payload.zip'))
-        & $bootstrap -WorkingDirectory $work -ExpectedSha256 $digest -Action $case[0] -AllowStop:($case[1]) -ConfigSource "C:\prior config"
-        Assert ($LASTEXITCODE -eq $case[2]) 'Propagate the managed script result.'
+        if ($case[0] -eq 'Install') {
+            # Reproduce the original NSIS layout with a native System.dll beside the payload.
+            [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),(Join-Path $work 'System.dll'))
+            $winPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell/v1.0/powershell.exe'
+            Push-Location -LiteralPath $work
+            try {
+                & $winPS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $bootstrap -WorkingDirectory $work -ExpectedSha256 $digest -Action Install -ConfigSource "C:\prior config"
+            } finally { Pop-Location }
+        } else {
+            Push-Location -LiteralPath $fixture
+            try {
+                $initialDirectory = [Environment]::CurrentDirectory
+                & $bootstrap -WorkingDirectory $case[0] -ExpectedSha256 $digest -Action $case[0] -AllowStop:($case[1]) -ConfigSource "C:\prior config"
+                Assert ([Environment]::CurrentDirectory -eq $initialDirectory) 'Restore the caller process working directory on success and failure.'
+            } finally { Pop-Location }
+        }
         $message = [IO.File]::ReadAllText((Join-Path $work 'result.txt'))
+        Assert ($LASTEXITCODE -eq $case[2]) "Propagate the managed script result for $($case[0]): $message"
         if ($case[2]) { Assert ($message -like '*injected recovery error*') 'Show the actual failure.' }
         else { Assert ($message -like ("*{0}/{1}/C:\prior config*" -f $case[0],$case[1])) 'Pass only the requested action and stop permission.' }
     }

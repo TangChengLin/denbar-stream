@@ -9,7 +9,12 @@ param(
 $ErrorActionPreference='Stop'
 $env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules')
 $status=1
+$previousDirectory=[Environment]::CurrentDirectory
 try {
+    # WinPS Add-Type invokes the .NET compiler from the process working directory,
+    # which can differ from the PowerShell provider location when called directly.
+    $WorkingDirectory=(Get-Item -LiteralPath $WorkingDirectory -ErrorAction Stop).FullName
+    [Environment]::CurrentDirectory=$PSHOME
     $archive=Join-Path $WorkingDirectory 'payload.zip'
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $ExpectedSha256) {
         throw 'The embedded distribution failed its SHA-256 check.'
@@ -29,6 +34,8 @@ try {
     $status=0
 } catch {
     $message=$_.Exception.Message
+} finally {
+    [Environment]::CurrentDirectory=$previousDirectory
 }
 # The installer displays this message even when the PowerShell window is hidden.
 [IO.File]::WriteAllText((Join-Path $WorkingDirectory 'result.txt'),$message,[Text.Encoding]::Unicode)

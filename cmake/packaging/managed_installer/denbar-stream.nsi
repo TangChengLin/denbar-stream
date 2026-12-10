@@ -63,7 +63,11 @@ Section
     StrCpy $6 '$SYSDIR\WindowsPowerShell\v1.0\powershell.exe'
     IfFileExists '$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe' 0 +2
     StrCpy $6 '$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+    ; ExecWait uses OUTDIR as the child's working directory. Keep the native
+    ; NSIS System.dll in PLUGINSDIR, away from the .NET compiler's search path.
     ClearErrors
+    SetOutPath "$WINDIR"
+    IfErrors install_failed
     DetailPrint "denbar-stream: $1"
     ExecWait '"$6" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-payload.ps1" -WorkingDirectory "$PLUGINSDIR" -ExpectedSha256 ${ZIP_SHA256} -Action $1 $2' $7
     IfErrors install_failed

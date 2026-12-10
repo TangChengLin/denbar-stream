@@ -274,8 +274,9 @@ function Set-DenbarWindowsRules($State,[bool]$Remove,[bool]$Synchronize=$false) 
     for ($i=0; $i -lt $specs.Count; $i++) {
         $ruleSpec = $specs[$i]
         $existing=@(Get-NetFirewallRule -ErrorAction Stop|Where-Object{$_.Name -eq $State.rules[$i]})
-        if($existing){
-            $program=@(Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $existing -ErrorAction Stop)
+        if($existing.Count -gt 1){throw 'Multiple firewall rules match the managed rule name.'}
+        if($existing.Count -eq 1){
+            $program=@(Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $existing[0] -ErrorAction Stop)
             if($program.Count -ne 1 -or $program[0].Program -ine $exe){throw 'A firewall rule name belongs to another program.'}
             if($Remove){Remove-NetFirewallRule -Name $State.rules[$i] -ErrorAction Stop}
             elseif($Synchronize){Set-NetFirewallRule -Name $State.rules[$i] -Enabled True -Direction Inbound -Program $exe @ruleSpec -ErrorAction Stop|Out-Null}

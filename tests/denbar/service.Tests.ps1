@@ -253,6 +253,7 @@ try {
     [IO.Directory]::CreateDirectory($legacyData) | Out-Null
     [IO.File]::WriteAllText((Join-Path $legacy.configRoot 'sunshine.conf'),'# old image',$utf8)
     [IO.File]::WriteAllText((Join-Path $legacy.configRoot 'apps.json'),'{"apps":[],"env":{}}',$utf8)
+    [IO.File]::WriteAllText((Join-Path $legacy.configRoot 'sunshine_state.json'),'{"root":{"uniqueid":"legacy-host","named_devices":[{"uuid":"legacy-client"}]}}',$utf8)
     $legacyBackend = Model
     & $legacyBackend.Configure $legacy
     & $legacyBackend.Start $legacy
@@ -274,8 +275,28 @@ try {
     Reject { Invoke-DenbarServiceRollback $migrated $legacyData $legacyBase $legacyBackend $false } 'Planned rollback must not interrupt an undrained running service.'
     $oldService = Invoke-DenbarServiceRollback $migrated $legacyData $legacyBase $legacyBackend $true
     Assert ($oldService.schemaVersion -eq 1 -and $script:model.service.name -eq 'SunshineService') 'Planned rollback must restore the archived legacy identity.'
-    $migration = New-DenbarServicePlan $package $oldService (& $legacyBackend.Snapshot) $legacyBase '' $true
+    & $legacyBackend.Stop $oldService
+    $faultyFirewall = $legacyBackend.Clone()
+    $failedRuleRemovals = [Collections.Generic.List[int]]::new()
+    $faultyFirewall.RulesRemove = {
+        param($State)
+        $failedRuleRemovals.Add($State.schemaVersion)
+        throw 'Injected firewall rule association failure.'
+    }
+    $migration = New-DenbarServicePlan $package $oldService (& $legacyBackend.Snapshot) $legacyBase '' $false
+    Reject { Invoke-DenbarServiceInstall $migration $legacyData $faultyFirewall } 'A failed upgrade and failed compensation must leave a recoverable transaction.'
+    Assert (($failedRuleRemovals -join ',') -eq '1,2') 'The upgrade must attempt to remove the old rules and compensation must attempt to remove the candidate rules.'
+    $legacyJournal = Join-Path $legacyData 'transaction.json'
+    Assert ((Read-DenbarJson $legacyJournal).phase -ceq 'rollingBack') 'The unfinished rollback must be persisted for the next installer.'
+    $recovered = Invoke-DenbarServiceRecovery $legacyData $legacyBackend $legacyBase
+    Assert ($recovered.installRoot -ceq $oldService.installRoot -and $script:model.service.name -eq 'SunshineService' -and $script:model.service.state -eq 'Stopped') 'Explicit recovery must restore the stopped legacy service.'
+    Assert ((Read-DenbarJson (Join-Path $recovered.configRoot 'sunshine_state.json')).root.named_devices[0].uuid -ceq 'legacy-client') 'Recovery must preserve the old paired client.'
+    Assert (-not (Test-Path -LiteralPath $legacyJournal)) 'Completed legacy migration recovery must archive the interrupted transaction.'
+    $migration = New-DenbarServicePlan $package $recovered (& $legacyBackend.Snapshot) $legacyBase '' $false
     $migrated = Invoke-DenbarServiceInstall $migration $legacyData $legacyBackend
+    Assert ($script:model.service.name -eq 'denbar-stream' -and $script:model.service.state -eq 'Stopped' -and $script:model.service.mode -eq 'Auto') 'Retry must install the automatic service while preserving the operator stop.'
+    Assert ((Read-DenbarJson (Join-Path $migrated.configRoot 'sunshine_state.json')).root.named_devices[0].uuid -ceq 'legacy-client') 'Retry must carry the paired client into the new installation.'
+    & $legacyBackend.Start $migrated
     Reject { Invoke-DenbarServiceUninstall $migrated $legacyData $legacyBase $legacyBackend $false } 'Uninstall must require explicit permission to interrupt a running service.'
     Assert ($script:model.service.state -eq 'Running') 'Rejected uninstall must leave the running installation intact.'
     $savedRemove = $legacyBackend.Remove
@@ -351,7 +372,8 @@ function Get-DenbarWindowsSnapshot { return @{service=$null;legacy=@();processes
     Assert ((@(Get-DenbarPrivateReaders 'C:/Program Files/DenbarStream/host/config/denbar-management.json') -join ',') -ceq $instanceSid) 'Only the external instance service may read the runtime management handoff.'
     Assert (@(Get-DenbarPrivateReaders 'C:/ProgramData/DenbarStream/backups/version/config/denbar-management.json').Count -eq 0) 'Historical passwords must never be exposed through the archive.'
     $script:capturedRules = @()
-    function Get-NetFirewallRule {}
+    $script:existingRules = @()
+    function Get-NetFirewallRule { $script:existingRules }
     function New-NetFirewallRule {
         param($Name,$DisplayName,$Enabled,$Direction,$Program,$Protocol,$LocalPort,$Profile,$RemoteAddress,$Action)
         $script:capturedRules += [pscustomobject]@{name=$Name;program=$Program;ports=$LocalPort;action=$Action;profile=$Profile;remote=$RemoteAddress;protocol=$Protocol}
@@ -367,6 +389,47 @@ function Get-DenbarWindowsSnapshot { return @{service=$null;legacy=@();processes
     Set-DenbarWindowsRules $legacy $false
     Assert ($script:capturedRules.Count -eq 2 -and $script:capturedRules[0].remote -eq 'LocalSubnet' -and $script:capturedRules[0].profile -eq 'Private') 'Legacy rollback must preserve the original network scope.'
     Assert ($blockRule.action -eq 'Block' -and $blockRule.ports -eq 47990 -and $blockRule.profile -eq 'Any' -and $blockRule.remote.Count -eq 3) 'Remote management must have an explicit block rule that preserves loopback.'
+    # NetSecurity binds AssociatedNetFirewallRule to a single CIM instance in Windows PowerShell 5.1.
+    function Get-NetFirewallApplicationFilter {
+        param([Microsoft.Management.Infrastructure.CimInstance]$AssociatedNetFirewallRule)
+        foreach ($program in $script:filterPrograms) { [pscustomobject]@{Program=$program} }
+    }
+    function Remove-NetFirewallRule {
+        param($Name)
+        $script:removedRules += $Name
+        $script:existingRules = @($script:existingRules | Where-Object { $_.Name -ne $Name })
+    }
+    function Set-NetFirewallRule {
+        param($Name,$Enabled,$Direction,$Program,$Protocol,$LocalPort,$Profile,$RemoteAddress,$Action)
+        $script:updatedRules += $Name
+    }
+    $script:filterPrograms = @(Join-Path $legacy.installRoot 'sunshine.exe')
+    $script:existingRules = @(foreach ($name in $legacy.rules) {
+        New-CimInstance -ClassName MSFT_NetFirewallRule -Property @{Name=$name} -ClientOnly
+    })
+    $script:removedRules = @()
+    Set-DenbarWindowsRules $legacy $true
+    Set-DenbarWindowsRules $legacy $true
+    Assert (($script:removedRules -join ',') -ceq ($legacy.rules -join ',')) 'Upgrade and recovery must remove each owned legacy rule once, even on retry.'
+    $script:filterPrograms = @(Join-Path $migrated.installRoot 'denbar-stream.exe')
+    $script:existingRules = @(foreach ($name in $migrated.rules) {
+        New-CimInstance -ClassName MSFT_NetFirewallRule -Property @{Name=$name} -ClientOnly
+    })
+    $script:updatedRules = @()
+    Set-DenbarWindowsRules $migrated $false $true
+    Assert (($script:updatedRules -join ',') -ceq ($migrated.rules -join ',')) 'Recovery must resynchronize all existing rules owned by this installation.'
+    $script:updatedRules = @()
+    $script:removedRules = @()
+    Reject { Set-DenbarWindowsRules $migrated $false } 'Adding a new rule must reject an existing name.'
+    $firstRule = $script:existingRules[0]
+    $script:existingRules = @($firstRule,$firstRule)
+    Reject { Set-DenbarWindowsRules $migrated $true } 'Ambiguous rule names must prevent removal.'
+    $script:existingRules = @($firstRule)
+    $script:filterPrograms = @(Join-Path $fixture 'foreign.exe')
+    Reject { Set-DenbarWindowsRules $migrated $true } 'A rule owned by another executable must prevent removal.'
+    $script:filterPrograms += Join-Path $migrated.installRoot 'denbar-stream.exe'
+    Reject { Set-DenbarWindowsRules $migrated $false $true } 'Ambiguous application filters must prevent synchronization.'
+    Assert (!$script:removedRules.Count -and !$script:updatedRules.Count) 'Rejected ownership checks must leave existing rules untouched.'
     Assert ([bool](Get-Command ConvertTo-DenbarPowerShellLiteral -ErrorAction SilentlyContinue)) 'UAC serialization API is not implemented.'
     foreach($value in @('space path','single''quote & (group)!',('unicode-'+[char]0x4e2d+[char]0x6587),'$literal`backtick')){
         $roundtrip=& ([scriptblock]::Create((ConvertTo-DenbarPowerShellLiteral $value)))

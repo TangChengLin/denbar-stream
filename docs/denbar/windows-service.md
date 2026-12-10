@@ -8,6 +8,14 @@ Windows x64 主机只需接收发行目录中的 `denbar-stream.exe`。双击并
 
 若运维已手动停止服务，重复运行相同安装包或升级会保留停服状态。维护完成后，使用管理员 PowerShell 执行 `Start-Service denbar-stream`。
 
+若使用 `84b050ec` 安装器升级时，安装与自动回退都报告 `AssociatedNetFirewallRule` 参数转换失败，请保留原位置的两个版本目录、备份和部署记录。在修复版安装器所在目录打开管理员 PowerShell，执行以下命令以恢复事务中记录的旧服务状态和配置。
+
+```powershell
+(Start-Process .\denbar-stream.exe -ArgumentList '/Recover' -Wait -PassThru).ExitCode
+```
+
+退出码为 0 后，再用同一个修复版安装器升级。升级前已停止服务的主机可直接双击。若恢复后旧服务正在运行，先排空，再传入 `/AllowStop`。
+
 受管 ZIP 与单文件安装共享部署记录。原生 MSI、旧 NSIS 或上游 Sunshine 注册的服务需要按下文迁移，先备份、排空并通过其原安装器注销，随后用 `.\denbar-stream.exe '/ConfigSource=D:\备份\config'` 导入保留的同机配置。
 
 开发机运行 `tools\denbar\develop.ps1 -Action Installer` 构建单文件，输出路径为 `cmake-build-denbar-release/dist/managed/<提交及包指纹>/denbar-stream.exe`。Windows AMD64 发布任务把外壳与内层媒体文件一并按现有发布流程签名，再生成最终 SHA-256。

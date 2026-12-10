@@ -445,6 +445,22 @@ function Get-DenbarWindowsSnapshot { return @{service=$null;legacy=@();processes
     $unsafeAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'DeleteSubdirectoriesAndFiles','Allow'))
     Reject { Assert-DenbarAccessPolicy $unsafeAcl $false @() $false } 'An ancestor granting Users DELETE_CHILD must be rejected.'
     Reject { Assert-DenbarAccessPolicy $safeAcl $true @('S-1-5-32-545') $false } 'Broad groups must never become private readers through metadata.'
+    $rejectedPath = Join-Path $fixture 'previous version [1]\config'
+    foreach ($case in @(
+        @{sddl='O:BAD:(A;ID;0x40;;;BU)'; private=$false; reason='Non-administrator can modify or replace'; sid='S-1-5-32-545'; rights='DeleteSubdirectoriesAndFiles'; inherited='True'},
+        @{sddl='O:BAD:(A;;0x1;;;BU)'; private=$true; reason='Private data permits broad account groups'; sid='S-1-5-32-545'; rights='ReadData'; inherited='False'},
+        @{sddl='O:BAD:(A;;0x1;;;NS)'; private=$true; reason='Private data has an unexpected reader'; sid='S-1-5-20'; rights='ReadData'; inherited='False'},
+        @{sddl='O:NSD:(A;;FA;;;BA)'; private=$false; reason='Protected object has an untrusted owner'; sid='S-1-5-20'}
+    )) {
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm($case.sddl)
+        $message = ''
+        try { Assert-DenbarAccessPolicy $acl $case.private @() $false $rejectedPath } catch { $message = $_.Exception.Message }
+        Assert ($message.Contains($case.reason) -and $message.Contains("Path=[$rejectedPath]") -and $message.Contains("SID=[$($case.sid)]")) 'ACL rejection must identify its reason, exact object and principal.'
+        if ($case.rights) {
+            Assert ($message.Contains("Rights=[$($case.rights)]") -and $message.Contains("Inherited=[$($case.inherited)]")) 'ACL rejection must identify the rights and inheritance of the matching ACE.'
+        }
+    }
     Reject { New-DenbarWindowsBackend @(@{operatorSid='S-1-5-11'}) } 'Unsafe operator groups must be rejected before setting any ACL.'
     $launchers=Join-Path $PSScriptRoot '../../scripts/denbar'
     foreach($name in @('Install','Start','Stop','Status','Recover','Uninstall','Rollback')){Assert (Test-Path -LiteralPath (Join-Path $launchers ($name+'-Denbar.cmd'))) 'ZIP root launcher is not implemented.'}

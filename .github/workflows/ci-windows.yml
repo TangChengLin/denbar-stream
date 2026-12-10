@@ -275,7 +275,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          for suite in service service-image service-credentials verify-install backup-acl installer-image single-file; do
+          for suite in service service-image service-credentials verify-install backup-acl recovery-acl installer-image single-file; do
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests/denbar/$suite.Tests.ps1"
           done
 

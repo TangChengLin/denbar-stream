@@ -133,10 +133,11 @@ function Set-DenbarWindowsProtection([string]$Path,[bool]$Private,[bool]$Recurse
     }
     Test-DenbarWindowsProtection $Path $Private $Recurse
 }
-function Assert-DenbarAccessPolicy($Acl,[bool]$Private,$Operators,[bool]$AllowChildCreation) {
+function Assert-DenbarAccessPolicy($Acl,[bool]$Private,$Operators,[bool]$AllowChildCreation,[string]$Path=$Acl.Path) {
     $trusted=@('S-1-5-18','S-1-5-32-544')
     try{$trusted+=([Security.Principal.NTAccount]::new('NT SERVICE','TrustedInstaller')).Translate([Security.Principal.SecurityIdentifier]).Value}catch{}
-    if($Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Protected object has an untrusted owner.'}
+    $owner=$Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if($owner -notin $trusted){throw "Protected object has an untrusted owner. Path=[$Path] SID=[$owner]"}
     $mask=[int64][Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
     $mask=$mask -bor 0x50000000
     if($AllowChildCreation){$mask=([int64][Security.AccessControl.FileSystemRights]'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership') -bor 0x10000000}
@@ -145,9 +146,14 @@ function Assert-DenbarAccessPolicy($Acl,[bool]$Private,$Operators,[bool]$AllowCh
         if(-not $Private -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)){continue}
         $sid=$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
         if($sid -in $trusted){continue}
-        if($Private -and $sid -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){throw 'Private data permits broad account groups.'}
-        if(([int64][int]$rule.FileSystemRights -band $mask) -ne 0){throw 'Non-administrator can modify or replace a protected object.'}
-        if($Private -and $sid -notin $Operators){throw 'Private data has an unexpected reader.'}
+        if($Private -and $sid -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){
+            $reason='Private data permits broad account groups.'
+        }elseif(([int64][int]$rule.FileSystemRights -band $mask) -ne 0){
+            $reason='Non-administrator can modify or replace a protected object.'
+        }elseif($Private -and $sid -notin $Operators){
+            $reason='Private data has an unexpected reader.'
+        }else{continue}
+        throw "$reason Path=[$Path] SID=[$sid] Rights=[$($rule.FileSystemRights)] Inherited=[$($rule.IsInherited)]"
     }
 }
 function Test-DenbarWindowsAncestors([string]$Path) {
@@ -160,7 +166,7 @@ function Test-DenbarWindowsAncestors([string]$Path) {
         if(Test-Path -LiteralPath $probe){
             $acl=Get-Acl -LiteralPath $probe -ErrorAction Stop
             # ProgramData permits creation of new children, but not replacement of existing protected children.
-            Assert-DenbarAccessPolicy $acl $false @() ($probe -ieq $programData)
+            Assert-DenbarAccessPolicy $acl $false @() ($probe -ieq $programData) $probe
         }
         if($probe -ieq $anchor){break};$probe=Split-Path $probe
     }
@@ -176,7 +182,7 @@ function Test-DenbarWindowsProtection([string]$Path,[bool]$Private,[bool]$Recurs
     foreach($item in $items){
         $acl=Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
         $readers = @($script:DenbarTrustedOperators) + @(Get-DenbarPrivateReaders $item.FullName)
-        Assert-DenbarAccessPolicy $acl $Private $readers $false
+        Assert-DenbarAccessPolicy $acl $Private $readers $false $item.FullName
     }
 }
 function Initialize-DenbarWindowsRoots([string]$Base,[string]$Data) {

@@ -16,6 +16,8 @@ Windows x64 主机只需接收发行目录中的 `denbar-stream.exe`。双击并
 
 退出码为 0 后，再用同一个修复版安装器升级。升级前已停止服务的主机可直接双击。若恢复后旧服务正在运行，先排空，再传入 `/AllowStop`。
 
+若恢复报告 `Non-administrator can modify or replace a protected object`，先在管理员 Windows PowerShell 中运行来自已核验分发包的 `diagnose-recovery-acl.ps1`。诊断脚本与 `service-core.ps1`、`service-runtime.ps1`、`service-image.ps1`、`service-credentials.ps1` 应来自同一个诊断包，或位于完整发行包的 `tools\denbar` 目录。脚本只读检查当前事务涉及的路径和访问控制项。把首条拒绝信息中的路径、SID、权限和继承标记交给维护人员，再决定对哪个对象采取措施。
+
 受管 ZIP 与单文件安装共享部署记录。原生 MSI、旧 NSIS 或上游 Sunshine 注册的服务需要按下文迁移，先备份、排空并通过其原安装器注销，随后用 `.\denbar-stream.exe '/ConfigSource=D:\备份\config'` 导入保留的同机配置。
 
 开发机运行 `tools\denbar\develop.ps1 -Action Installer` 构建单文件，输出路径为 `cmake-build-denbar-release/dist/managed/<提交及包指纹>/denbar-stream.exe`。Windows AMD64 发布任务把外壳与内层媒体文件一并按现有发布流程签名，再生成最终 SHA-256。

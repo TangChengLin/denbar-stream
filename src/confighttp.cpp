@@ -1565,6 +1565,98 @@ namespace confighttp {
   }
 
   /**
+   * @brief Require JSON and an explicit CSRF header for local Denbar management mutations.
+   * @param response Stream for an error response.
+   * @param request Authenticated loopback request.
+   * @return True when the request carries the administrator's token.
+   */
+  bool validate_denbar_mutation(const resp_https_t &response, const req_https_t &request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return false;
+    }
+    const auto token = request->header.find("X-CSRF-Token");
+    if (token == request->header.end()) {
+      bad_request(response, "missing CSRF token header");
+      return false;
+    }
+    return validate_stored_csrf_token(response, request, get_client_id(request), token->second);
+  }
+
+  /**
+   * @brief Parse the flat, unique-field JSON objects used by Denbar trust management.
+   * @param request Request whose content size the caller has bounded.
+   * @return Parsed object. Duplicate keys and nested fields throw an invalid argument.
+   */
+  nlohmann::json parse_denbar_trust_body(const req_https_t &request) {
+    std::set<std::string> keys;
+    return nlohmann::json::parse(request->content.string(), [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value) {
+      if (depth > 1 || (event == nlohmann::json::parse_event_t::key && !keys.emplace(value.get<std::string>()).second)) {
+        throw std::invalid_argument("expected unique scalar fields");
+      }
+      return true;
+    });
+  }
+
+  /**
+   * @brief Grant or revoke a single direct desktop client by its public X.509 certificate fingerprint.
+   * @param response JSON with the affected client UUID or a non-sensitive error description.
+   * @param request Authenticated, CSRF-protected loopback POST. A new client supplies its public certificate.
+   * @api_examples{/api/denbar/direct-desktop|:| POST|:| {"action":"grant","fingerprint":"<64 hex digits>"}}
+   */
+  void directDesktop(const resp_https_t &response, const req_https_t &request) {
+    if (!net::normalize_address(request->remote_endpoint().address()).is_loopback()) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+    if (!authenticate(response, request) || !validate_denbar_mutation(response, request)) {
+      return;
+    }
+    if (!request->query_string.empty() || request->content.size() > 16384) {
+      bad_request(response, "expected a small JSON request body");
+      return;
+    }
+    try {
+      const auto body = parse_denbar_trust_body(request);
+      const auto &action = body.at("action").get_ref<const std::string &>();
+      const auto &fingerprint = body.at("fingerprint").get_ref<const std::string &>();
+      const bool grant = action == "grant";
+      const bool importing = body.contains("certificate");
+      if ((!grant && action != "revoke") || (importing && !grant) || body.size() != (importing ? 3u : 2u)) {
+        bad_request(response, "expected grant with optional certificate, or revoke, and fingerprint");
+        return;
+      }
+      const auto certificate = body.value("certificate", std::string {});
+      if (importing && certificate.empty()) {
+        bad_request(response, "expected a public PEM certificate");
+        return;
+      }
+      const auto result = nvhttp::set_direct_desktop(grant, fingerprint, certificate);
+      if (result) {
+        send_denbar_response(response, SimpleWeb::StatusCode::success_ok, nlohmann::json {{"status", true}, {"clientUuid", *result}}.dump());
+        return;
+      }
+      switch (result.error()) {
+        case nvhttp::direct_desktop_error_e::invalid:
+          bad_request(response, "invalid certificate or SHA-256 fingerprint");
+          return;
+        case nvhttp::direct_desktop_error_e::not_found:
+          not_found(response, "unknown client fingerprint; supply the public certificate to enroll");
+          return;
+        case nvhttp::direct_desktop_error_e::conflict:
+          send_denbar_response(response, SimpleWeb::StatusCode::client_error_conflict, R"({"error":"conflicting trust, pairing operation or active session"})");
+          return;
+        case nvhttp::direct_desktop_error_e::storage:
+          send_denbar_response(response, SimpleWeb::StatusCode::server_error_service_unavailable, R"({"error":"persistent client state unavailable"})");
+          return;
+      }
+    } catch (const nlohmann::json::exception &) {
+      bad_request(response, "invalid direct desktop request");
+    } catch (const std::invalid_argument &) {
+      bad_request(response, "expected unique scalar fields");
+    }
+  }
+
+  /**
    * @brief Handle one exclusive instance lease over the host's management loopback.
    * @param response HTTPS response. The PIN is never included in a response.
    * @param request A status query or an authenticated, CSRF-protected JSON mutation.
@@ -1594,15 +1686,7 @@ namespace confighttp {
       return;
     }
 
-    if (!check_content_type(response, request, "application/json")) {
-      return;
-    }
-    const auto token = request->header.find("X-CSRF-Token");
-    if (token == request->header.end()) {
-      bad_request(response, "missing CSRF token header");
-      return;
-    }
-    if (!validate_stored_csrf_token(response, request, get_client_id(request), token->second)) {
+    if (!validate_denbar_mutation(response, request)) {
       return;
     }
     if (!request->query_string.empty() || request->content.size() > 1024) {
@@ -1610,13 +1694,7 @@ namespace confighttp {
       return;
     }
     try {
-      std::set<std::string> keys;
-      const auto body = nlohmann::json::parse(request->content.string(), [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value) {
-        if (depth > 1 || (event == nlohmann::json::parse_event_t::key && !keys.emplace(value.get<std::string>()).second)) {
-          throw std::invalid_argument("expected unique scalar fields");
-        }
-        return true;
-      });
+      const auto body = parse_denbar_trust_body(request);
       const auto id = body.at("sessionId").get<std::string>();
       if (!nvhttp::is_valid_pairing_session_id(id)) {
         bad_request(response, "invalid sessionId");
@@ -2840,6 +2918,7 @@ namespace confighttp {
     server.resource["^/api/denbar/profiles/apply$"]["POST"] = applyDenbarProfile;
     server.resource["^/api/denbar/host-profile$"]["GET"] = exportDenbarHostProfile;
     server.resource["^/api/denbar/diagnostics$"]["GET"] = getDenbarDiagnostics;
+    server.resource["^/api/denbar/direct-desktop$"]["POST"] = directDesktop;
     for (const auto method : {"GET", "POST", "DELETE"}) {
       server.resource["^/api/denbar/pairing-window$"][method] = pairingWindow;
     }

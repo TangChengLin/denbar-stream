@@ -1,22 +1,39 @@
 <# .SYNOPSIS Provision a host-local HTTPS administrator before the media service starts. #>
 
-## @brief Compute the SHA-256 certificate pin from the protected local TLS certificate.
+## @brief Compute the protected TLS leaf's SHA-256 pin and optionally export that same public leaf.
 # @param ConfigRoot Active media configuration directory obtained through trusted local deployment metadata.
+# @param PublicCertificatePath Optional new local PEM file for out-of-band client provisioning.
+# @param RequireWindowsProtection Verify the installed configuration, settings file and selected certificate against the Windows deployment ACL policy before use.
 # @return Uppercase hexadecimal SHA-256 over DER bytes, suitable for pinning the leaf certificate.
-function Get-DenbarHostCertificateFingerprint([string]$ConfigRoot) {
+function Get-DenbarHostCertificateFingerprint([string]$ConfigRoot,[string]$PublicCertificatePath,[switch]$RequireWindowsProtection) {
     $root = Get-DenbarPath $ConfigRoot
-    $settings = [IO.File]::ReadAllText((Join-Path $root 'sunshine.conf'))
+    $settingsPath = Get-DenbarPath (Join-Path $root 'sunshine.conf')
+    if ($RequireWindowsProtection) {
+        Test-DenbarWindowsProtection $root $true $false
+        Test-DenbarWindowsProtection $settingsPath $true $false
+    }
+    $settings = [IO.File]::ReadAllText($settingsPath)
     $name = Get-DenbarImageOption $settings 'cert'
     if (-not $name) { $name = 'credentials/cacert.pem' }
     $path = Get-DenbarPath ([IO.Path]::Combine($root,$name))
     if (-not (Test-DenbarWithin $path $root)) { throw 'TLS certificate must be inside the protected configuration.' }
+    if ($RequireWindowsProtection) { Test-DenbarWindowsProtection $path $true $false }
     $pem = [IO.File]::ReadAllText($path)
     $match = [regex]::Match($pem,'\A\s*-----BEGIN CERTIFICATE-----\s+(?<der>[a-zA-Z0-9+/=\s]+?)\s+-----END CERTIFICATE-----\s*\z')
     if (-not $match.Success) { throw 'Expected a single public PEM certificate.' }
     $der = [Convert]::FromBase64String($match.Groups['der'].Value)
     $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($der)
     $sha = [Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-','') }
+    try {
+        if ($PublicCertificatePath) {
+            $destination = Get-DenbarPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PublicCertificatePath))
+            $base64 = [Convert]::ToBase64String($cert.RawData,[Base64FormattingOptions]::InsertLineBreaks)
+            $bytes = [Text.Encoding]::ASCII.GetBytes("-----BEGIN CERTIFICATE-----`r`n$base64`r`n-----END CERTIFICATE-----`r`n")
+            $output = [IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try { $output.Write($bytes,0,$bytes.Length) } finally { $output.Dispose() }
+        }
+        return [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-','')
+    }
     finally { $sha.Dispose(); $cert.Dispose() }
 }
 

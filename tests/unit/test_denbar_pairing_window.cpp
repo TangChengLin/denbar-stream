@@ -8,6 +8,7 @@
 // standard includes
 #include <barrier>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -15,7 +16,9 @@
 #include <thread>
 
 // lib includes
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/property_tree/xml_parser.hpp>
+#include <openssl/x509.h>
 #include <Simple-Web-Server/client_https.hpp>
 #include <Simple-Web-Server/crypto.hpp>
 
@@ -42,6 +45,21 @@ namespace {
   using tcp = boost::asio::ip::tcp;
   using json = nlohmann::json;
   constexpr auto window_path = "/api/denbar/pairing-window";  ///< Instance adapter's local pairing endpoint.
+  constexpr auto direct_path = "/api/denbar/direct-desktop";  ///< Local operator's direct desktop enrollment endpoint.
+
+  /**
+   * @brief Calculate the DER certificate fingerprint an operator obtains from the box.
+   * @param pem Public certificate exported by the box.
+   * @return Hex encoded SHA-256 certificate digest.
+   */
+  std::string fingerprint(const std::string &pem) {
+    std::array<unsigned char, 32> digest {};
+    unsigned int length {};
+    if (X509_digest(crypto::x509(pem).get(), EVP_sha256(), digest.data(), &length) != 1 || length != digest.size()) {
+      throw std::runtime_error("could not fingerprint fixture certificate");
+    }
+    return util::hex_vec(digest, true);
+  }
 
   /**
    * @brief Find an ephemeral base whose two production HTTPS port offsets are also free on loopback.
@@ -207,6 +225,19 @@ namespace {
      */
     static std::string destination(int offset) {
       return std::format("localhost:{}", net::map_port(offset));
+    }
+
+    /**
+     * @brief Query GameStream through a new TLS connection pinned to the test host.
+     * @param path Native request path and query string.
+     * @param identity Basename of the test-owned certificate and key.
+     * @param timeout_seconds Read timeout for requests that may perform encoder probing.
+     * @return Parsed GameStream XML root.
+     */
+    boost::property_tree::ptree box_request(const std::string &path, const std::string &identity = "box", long timeout_seconds = 5) const {
+      SimpleWeb::Client<SimpleWeb::HTTPS> client(destination(nvhttp::PORT_HTTPS), true, (directory / (identity + ".pem")).string(), (directory / (identity + "-key.pem")).string(), config::nvhttp.cert);
+      client.config.timeout = timeout_seconds;
+      return parse_root(client.request("GET", path)->content.string());
     }
 
     /**
@@ -415,6 +446,239 @@ namespace {
   TEST_F(DenbarPairingWindowWire, DesktopLeaseOnlySeesAndUsesTheDesktop) {
     ASSERT_TRUE(std::filesystem::remove(launcher));
     run_window(scenario_e::paired, true);
+  }
+
+  /** @brief A new, locally enrolled identity discovers only the desktop on independent TLS connections without a PIN. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopFreshBoxConnectsAndReconnectsWithoutPairing) {
+    ASSERT_TRUE(std::filesystem::remove(launcher));
+    const auto digest = fingerprint(box.x509);
+    const std::string apps_path = "/applist?uniqueid=new-box";
+    EXPECT_EQ(box_request(apps_path).get<int>("<xmlattr>.status_code"), 401);
+    const json grant {{"action", "grant"}, {"fingerprint", digest}, {"certificate", box.x509}};
+    const auto granted = management->request("POST", direct_path, grant.dump(), headers);
+    ASSERT_EQ(granted->status_code, "200 OK");
+    const auto uuid = json::parse(granted->content.string()).at("clientUuid").get<std::string>();
+    ASSERT_FALSE(uuid.empty());
+    for (int connection = 0; connection < 2; ++connection) {
+      const auto apps = box_request(apps_path);
+      ASSERT_EQ(apps.get<int>("<xmlattr>.status_code"), 200);
+      ASSERT_EQ(apps.count("App"), 1u);
+      EXPECT_EQ(apps.get<std::string>("App.AppTitle"), "云桌面");
+      EXPECT_EQ(apps.get<int>("App.ID"), 7608024);
+      nvhttp::test_support::reset_client_state();
+      nvhttp::test_support::reload_client_state();
+    }
+    const auto repeated = management->request("POST", direct_path, grant.dump(), headers);
+    ASSERT_EQ(repeated->status_code, "200 OK");
+    EXPECT_EQ(json::parse(repeated->content.string()).at("clientUuid"), uuid);
+    const auto list = management->request("GET", "/api/clients/list", "", headers);
+    const auto clients = json::parse(list->content.string()).at("named_certs");
+    ASSERT_EQ(clients.size(), 1u);
+    EXPECT_TRUE(boost::iequals(clients.at(0).at("certificateSha256").get<std::string>(), digest));
+    EXPECT_EQ(clients.at(0).at("directDesktopOrigin"), "imported");
+    {
+      ASSERT_EQ(proc::proc.execute(7608024, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+      const auto stop = util::fail_guard([] {
+        proc::proc.terminate();
+      });
+      const auto info = box_request("/serverinfo?uniqueid=new-box");
+      EXPECT_EQ(info.get<int>("PairStatus"), 1);
+      EXPECT_EQ(info.get<int>("currentgame"), 7608024);
+      auto &gate = denbar::session_gate();
+      const auto token = gate.begin_config_update();
+      ASSERT_TRUE(token);
+      const auto unlock = util::fail_guard([&] {
+        gate.end_config_update(*token);
+      });
+      const std::string resume = "/resume?rikey=00000000000000000000000000000000&rikeyid=1&localAudioPlayMode=0&appid=";
+      EXPECT_EQ(box_request(resume + "1811640719").get<int>("<xmlattr>.status_code"), 403);
+      // The held gate stops after application authorization, before a real encoder is needed.
+      EXPECT_EQ(box_request(resume + "7608024").get<int>("<xmlattr>.status_code"), 409);
+    }
+    const json revoke {{"action", "revoke"}, {"fingerprint", digest}};
+    ASSERT_EQ(management->request("POST", direct_path, revoke.dump(), headers)->status_code, "200 OK");
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    EXPECT_EQ(box_request(apps_path).get<int>("<xmlattr>.status_code"), 401);
+    EXPECT_TRUE(nvhttp::get_all_clients().empty());
+  }
+
+  /** @brief Opt-in encrypted launch and resume with an actual desktop encoder and a fresh box identity. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopLiveEncoderLaunchAndResume) {
+    const auto *live = std::getenv("DENBAR_TEST_LIVE_DESKTOP_ENCODER");
+    if (!live || std::string_view(live) != "1") {
+      GTEST_SKIP() << "Requires an active desktop encoder and DENBAR_TEST_LIVE_DESKTOP_ENCODER=1";
+    }
+    const auto saved_video = config::video;
+    const auto saved_audio = config::audio;
+    const auto restore = util::fail_guard([&] {
+      config::video = saved_video;
+      config::audio = saved_audio;
+    });
+    config::video.dd.configuration_option = config::video_t::dd_t::config_option_e::disabled;
+    config::audio.external_audio = true;
+    config::audio.install_steam_drivers = false;
+    const auto platform = platf::init();
+    ASSERT_TRUE(platform);
+    const json grant {{"action", "grant"}, {"fingerprint", fingerprint(box.x509)}, {"certificate", box.x509}};
+    ASSERT_EQ(management->request("POST", direct_path, grant.dump(), headers)->status_code, "200 OK");
+    const auto stop = util::fail_guard([&] {
+      rtsp_stream::terminate_sessions_by_cert(box.x509);
+      proc::proc.terminate();
+    });
+    const std::string args = "?uniqueid=new-box&appid=7608024&mode=1280x720x60&localAudioPlayMode=0&corever=1&rikey=";
+    const auto url = std::format("rtspenc://127.0.0.1:{}", net::map_port(rtsp_stream::RTSP_SETUP_PORT));
+    const auto launch = box_request("/launch" + args + util::hex_vec(crypto::rand(16), true) + "&rikeyid=1", "box", 90);
+    ASSERT_EQ(launch.get<int>("<xmlattr>.status_code"), 200) << launch.get<std::string>("<xmlattr>.status_message", "");
+    EXPECT_EQ(launch.get<int>("gamesession"), 1);
+    EXPECT_EQ(launch.get<std::string>("sessionUrl0"), url);
+    rtsp_stream::terminate_sessions_by_cert(box.x509);
+    EXPECT_EQ(box_request("/serverinfo?uniqueid=new-box").get<int>("currentgame"), 7608024);
+    const auto resume = box_request("/resume" + args + util::hex_vec(crypto::rand(16), true) + "&rikeyid=2", "box", 90);
+    ASSERT_EQ(resume.get<int>("<xmlattr>.status_code"), 200) << resume.get<std::string>("<xmlattr>.status_message", "");
+    EXPECT_EQ(resume.get<int>("resume"), 1);
+    EXPECT_EQ(resume.get<std::string>("sessionUrl0"), url);
+    const json revoke {{"action", "revoke"}, {"fingerprint", fingerprint(box.x509)}};
+    ASSERT_EQ(management->request("POST", direct_path, revoke.dump(), headers)->status_code, "200 OK");
+    EXPECT_EQ(denbar::session_gate().state(), denbar::admission_state_e::idle);
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
+  }
+
+  /** @brief The fingerprint picks one enabled client even when two paired boxes have the same name. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopExistingBoxRetainsItsPairingAndOtherBoxKeepsItsRole) {
+    const auto uuid = nvhttp::test_support::add_client("RK3576", box.x509, true);
+    ASSERT_FALSE(uuid.empty());
+    const auto peer = crypto::gen_creds("second-rk3576", 2048);
+    std::ofstream(directory / "peer.pem") << peer.x509;
+    std::ofstream(directory / "peer-key.pem") << peer.pkey;
+    const auto cleanup = util::fail_guard([&] {
+      std::filesystem::remove(directory / "peer.pem");
+      std::filesystem::remove(directory / "peer-key.pem");
+    });
+    ASSERT_FALSE(nvhttp::test_support::add_client("RK3576", peer.x509, true).empty());
+    const auto digest = fingerprint(box.x509);
+    json operation {{"action", "grant"}, {"fingerprint", digest}};
+    const auto issued = management->request("POST", direct_path, operation.dump(), headers);
+    ASSERT_EQ(issued->status_code, "200 OK");
+    EXPECT_EQ(json::parse(issued->content.string()).at("clientUuid"), uuid);
+    EXPECT_EQ(box_request("/applist").get<int>("App.ID"), 7608024);
+    EXPECT_EQ(box_request("/applist", "peer").get<int>("App.ID"), 1811640719);
+    const json grant_other {{"action", "grant"}, {"fingerprint", fingerprint(peer.x509)}};
+    EXPECT_EQ(management->request("POST", direct_path, grant_other.dump(), headers)->status_code, "409 Conflict");
+    EXPECT_EQ(nvhttp::get_all_clients().at(0).at("directDesktopOrigin"), "paired");
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    EXPECT_EQ(box_request("/applist").get<int>("App.ID"), 7608024);
+    operation["action"] = "revoke";
+    ASSERT_EQ(management->request("POST", direct_path, operation.dump(), headers)->status_code, "200 OK");
+    ASSERT_EQ(management->request("POST", direct_path, operation.dump(), headers)->status_code, "200 OK");
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    EXPECT_EQ(box_request("/applist").get<int>("App.ID"), 1811640719);
+    EXPECT_EQ(box_request("/applist", "peer").get<int>("App.ID"), 1811640719);
+    const auto clients = nvhttp::get_all_clients();
+    ASSERT_EQ(clients.size(), 2u);
+    EXPECT_EQ(clients.at(0).at("uuid"), uuid);
+    EXPECT_FALSE(clients.at(0).contains("entryType"));
+  }
+
+  /** @brief Malformed enrollment, missing admin credentials or CSRF cannot create client trust. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopRejectsUnauthorizedAndMismatchedCertificateRequests) {
+    const auto digest = fingerprint(box.x509);
+    const json grant {{"action", "grant"}, {"fingerprint", digest}, {"certificate", box.x509}};
+    auto missing = headers;
+    missing.erase("Authorization");
+    EXPECT_EQ(management->request("POST", direct_path, grant.dump(), missing)->status_code, "401 Unauthorized");
+    missing = headers;
+    missing.erase("X-CSRF-Token");
+    EXPECT_EQ(management->request("POST", direct_path, grant.dump(), missing)->status_code, "400 Bad Request");
+    missing = headers;
+    missing.erase("Content-Type");
+    EXPECT_EQ(management->request("POST", direct_path, grant.dump(), missing)->status_code, "400 Bad Request");
+    EXPECT_EQ(management->request("POST", std::string(direct_path) + "?action=grant", grant.dump(), headers)->status_code, "400 Bad Request");
+    EXPECT_EQ(management->request("POST", direct_path, std::string(16385, ' '), headers)->status_code, "400 Bad Request");
+    EXPECT_EQ(management->request("POST", direct_path, R"({"action":"revoke","action":"grant"})", headers)->status_code, "400 Bad Request");
+    const auto status = [&](const json &body) {
+      return management->request("POST", direct_path, body.dump(), headers)->status_code;
+    };
+    EXPECT_EQ(status({{"action", "grant"}, {"fingerprint", digest}}), "404 Not Found");
+    for (const auto &invalid : {
+           json {{"action", "grant"}, {"fingerprint", "bad"}},
+           json {{"action", "grant"}, {"fingerprint", std::string(64, 'g')}},
+           json {{"action", "grant"}, {"fingerprint", digest}, {"certificate", "bad"}},
+           json {{"action", "grant"}, {"fingerprint", digest}, {"certificate", ""}},
+           json {{"action", "grant"}, {"fingerprint", 123}},
+           json {{"action", "grant"}, {"fingerprint", digest}, {"entryType", "game"}},
+           json {{"action", "grant"}, {"fingerprint", std::string(64, '0')}, {"certificate", box.x509}},
+           json {{"action", "grant"}, {"fingerprint", digest}, {"certificate", box.x509 + box.pkey}},
+           json {{"action", "revoke"}, {"fingerprint", digest}, {"certificate", box.x509}},
+           json {{"action", "enable-all"}, {"fingerprint", digest}},
+         }) {
+      EXPECT_EQ(status(invalid), "400 Bad Request");
+    }
+    EXPECT_TRUE(nvhttp::get_all_clients().empty());
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
+  }
+
+  /** @brief Direct enrollment cannot override an active managed window, disabled client or ambiguous trust. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopRefusesConflictingWindowAndIneligibleIdentities) {
+    const json grant {{"action", "grant"}, {"fingerprint", fingerprint(box.x509)}, {"certificate", box.x509}};
+    const auto post = [&] {
+      return management->request("POST", direct_path, grant.dump(), headers)->status_code;
+    };
+    const json open {{"sessionId", session_id}, {"address", "127.0.0.1"}, {"pin", "0123"}, {"ttlSeconds", 30}, {"entryType", "desktop"}};
+    ASSERT_EQ(management->request("POST", window_path, open.dump(), headers)->status_code, "201 Created");
+    EXPECT_EQ(post(), "409 Conflict");
+    EXPECT_TRUE(nvhttp::get_all_clients().empty());
+    ASSERT_TRUE(nvhttp::close_pairing_window(session_id));
+    const auto uuid = nvhttp::test_support::add_client("disabled", box.x509, false);
+    ASSERT_FALSE(uuid.empty());
+    EXPECT_EQ(post(), "409 Conflict");
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
+    ASSERT_TRUE(nvhttp::set_client_enabled(uuid, true));
+    ASSERT_TRUE(nvhttp::test_support::duplicate_client(uuid));
+    EXPECT_EQ(post(), "409 Conflict");
+  }
+
+  /** @brief Failure to persist an imported client must never authorize that client, including in memory. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopFailedImportDoesNotTrustBox) {
+    ASSERT_TRUE(std::filesystem::create_directory(config::nvhttp.file_state));
+    const json grant {{"action", "grant"}, {"fingerprint", fingerprint(box.x509)}, {"certificate", box.x509}};
+    EXPECT_EQ(management->request("POST", direct_path, grant.dump(), headers)->status_code, "503 Service Unavailable");
+    EXPECT_TRUE(nvhttp::get_all_clients().empty());
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
+  }
+
+  /** @brief Enrollment preserves trust updates that a separate writer committed after host startup. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopGrantDoesNotOverwriteExternallyChangedTrust) {
+    const auto peer = crypto::gen_creds("externally-enrolled", 2048);
+    const json other {{"name", "other"}, {"uuid", session_id}, {"cert", peer.x509}, {"enabled", true}};
+    const json external {{"root", {{"uniqueid", http::unique_id}, {"named_devices", json::array({other})}}}};
+    std::ofstream(config::nvhttp.file_state) << external;
+    const json grant {{"action", "grant"}, {"fingerprint", fingerprint(box.x509)}, {"certificate", box.x509}};
+    EXPECT_EQ(management->request("POST", direct_path, grant.dump(), headers)->status_code, "503 Service Unavailable");
+    EXPECT_EQ(json::parse(std::ifstream(config::nvhttp.file_state)), external);
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
+  }
+
+  /** @brief Revocation fails closed in memory and can be retried once persistent state is writable. */
+  TEST_F(DenbarPairingWindowWire, DirectDesktopFailedRevokeCanBeRetriedByFingerprint) {
+    const auto uuid = nvhttp::test_support::add_client("already paired", box.x509, true);
+    ASSERT_FALSE(uuid.empty());
+    json operation {{"action", "grant"}, {"fingerprint", fingerprint(box.x509)}};
+    ASSERT_EQ(management->request("POST", direct_path, operation.dump(), headers)->status_code, "200 OK");
+    operation["action"] = "revoke";
+    const auto persisted = json::parse(std::ifstream(config::nvhttp.file_state));
+    std::ofstream(config::nvhttp.file_state) << "damaged state";
+    EXPECT_EQ(management->request("POST", direct_path, operation.dump(), headers)->status_code, "503 Service Unavailable");
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
+    std::ofstream(config::nvhttp.file_state) << persisted;
+    EXPECT_EQ(management->request("POST", direct_path, operation.dump(), headers)->status_code, "200 OK");
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    EXPECT_EQ(box_request("/applist").get<int>("App.ID"), 1811640719);
+    ASSERT_EQ(nvhttp::get_all_clients().size(), 1u);
+    EXPECT_EQ(nvhttp::get_all_clients().at(0).at("uuid"), uuid);
   }
 
   /** @brief A paired box receives the complete PNG when its body exceeds the first HTTP read. */

@@ -220,6 +220,8 @@ namespace nvhttp {
     std::string cert;  ///< Certificate PEM string or path.
     bool enabled = true;  ///< Whether this persisted client entry may connect.
     std::optional<std::string> entry_type;  ///< Persisted entry token, absent for manual pairings. Malformed values block authorization.
+    std::optional<std::string> direct_origin;  ///< Local grant provenance: "paired" restores legacy trust, "imported" removes newly provisioned trust.
+    bool revoke_pending = false;  ///< Fail closed in memory if persisting a direct revocation fails; keep the original state for a retry.
   };
 
   /**
@@ -237,6 +239,9 @@ namespace nvhttp {
    * @return True for the legacy representation or a recognized explicit token.
    */
   bool valid_client_entry(const named_cert_t &record) {
+    if (record.direct_origin) {
+      return record.entry_type == "desktop" && (*record.direct_origin == "paired" || *record.direct_origin == "imported");
+    }
     return !record.entry_type || *record.entry_type == "game" || *record.entry_type == "desktop";
   }
 
@@ -282,6 +287,7 @@ namespace nvhttp {
   }
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
+  pt::ptree persisted_client_root;  ///< Last observed on-disk trust subtree, excluding separately managed Web credentials. Guarded by client_auth_mutex().
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
 
   // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
@@ -379,12 +385,44 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Compare parsed trust documents across JSON formatting differences.
+   * @param previous Last observed trust subtree.
+   * @param current Trust subtree read immediately before committing the operation.
+   * @return Whether scalar values, ordered arrays and unique object fields match.
+   */
+  bool same_client_state(const pt::ptree &previous, const pt::ptree &current) {
+    if (previous.data() != current.data() || previous.size() != current.size()) {
+      return false;
+    }
+    if (previous.empty()) {
+      return true;
+    }
+    if (previous.front().first.empty()) {
+      auto right = current.begin();
+      for (const auto &[key, value] : previous) {
+        if (!key.empty() || !right->first.empty() || !same_client_state(value, right->second)) {
+          return false;
+        }
+        ++right;
+      }
+      return true;
+    }
+    for (const auto &[key, value] : previous) {
+      if (key.empty() || previous.count(key) != 1 || current.count(key) != 1 || !same_client_state(value, current.find(key)->second)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * @brief Persist the current state to its backing store.
    * @param grant_deadline When set, atomically publish a new managed trust record before this deadline.
    * @param revoked_uuid When set, atomically remove this identity while retaining other clients and credentials.
+   * @param replacement Atomically persist this proposed set of clients before publishing it to TLS.
    * @return True when the trust document was saved.
    */
-  bool save_state(std::optional<std::chrono::steady_clock::time_point> grant_deadline = std::nullopt, std::optional<std::string_view> revoked_uuid = std::nullopt) {
+  bool save_state(std::optional<std::chrono::steady_clock::time_point> grant_deadline = std::nullopt, std::optional<std::string_view> revoked_uuid = std::nullopt, const client_t *replacement = nullptr) {
     std::lock_guard file_lock {http::state_file_mutex()};
     pt::ptree root;
 
@@ -411,11 +449,18 @@ namespace nvhttp {
       }
     }
 
-    root.erase("root"s);
+    const pt::ptree empty_root;
+    if (replacement && !same_client_state(persisted_client_root, std::as_const(root).get_child("root", empty_root))) {
+      // Refuse to replace identities written by a different instance or administrator since our last read.
+      return false;
+    }
+    if (auto existing_root = root.get_child_optional("root")) {
+      existing_root->erase("devices");
+      existing_root->erase("named_devices");
+    }
 
     root.put("root.uniqueid", http::unique_id);
-    client_t &client = client_root;
-    pt::ptree node;
+    const auto &client = replacement ? *replacement : client_root;
 
     pt::ptree named_cert_nodes;
     for (auto &named_cert : client.named_devices) {
@@ -426,19 +471,26 @@ namespace nvhttp {
       named_cert_node.put("name"s, named_cert.name);
       named_cert_node.put("cert"s, named_cert.cert);
       named_cert_node.put("uuid"s, named_cert.uuid);
-      named_cert_node.put("enabled"s, named_cert.enabled);
+      named_cert_node.put("enabled"s, named_cert.enabled && !named_cert.revoke_pending);
       if (named_cert.entry_type) {
         named_cert_node.put("entryType", *named_cert.entry_type);
+      }
+      if (named_cert.direct_origin) {
+        named_cert_node.put("directDesktopOrigin", *named_cert.direct_origin);
       }
       named_cert_nodes.push_back(std::make_pair(""s, named_cert_node));
     }
     root.add_child("root.named_devices"s, named_cert_nodes);
 
     try {
-      if (grant_deadline || revoked_uuid) {
-        return commit_client_state(config::nvhttp.file_state, exists, root, grant_deadline.value_or(std::chrono::steady_clock::time_point::max()));
+      if (grant_deadline || revoked_uuid || replacement) {
+        if (!commit_client_state(config::nvhttp.file_state, exists, root, grant_deadline.value_or(std::chrono::steady_clock::time_point::max()))) {
+          return false;
+        }
+      } else {
+        pt::write_json(config::nvhttp.file_state, root);
       }
-      pt::write_json(config::nvhttp.file_state, root);
+      persisted_client_root = root.get_child("root");
     } catch (std::exception &e) {
       BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
       return false;
@@ -465,7 +517,7 @@ namespace nvhttp {
   void rebuild_client_cert_chain() {
     cert_chain.clear();
     for (const auto &named_cert : client_root.named_devices) {
-      if (!named_cert.enabled) {
+      if (!named_cert.enabled || named_cert.revoke_pending) {
         continue;
       }
 
@@ -493,7 +545,7 @@ namespace nvhttp {
         continue;
       }
 
-      if (matched || !named_cert.enabled) {
+      if (matched || !named_cert.enabled || named_cert.revoke_pending) {
         return false;
       }
       matched = true;
@@ -523,6 +575,7 @@ namespace nvhttp {
     std::lock_guard file_lock {http::state_file_mutex()};
     if (!fs::exists(config::nvhttp.file_state)) {
       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
+      persisted_client_root.clear();
       http::unique_id = uuid_util::uuid_t::generate().string();
       return;
     }
@@ -539,6 +592,7 @@ namespace nvhttp {
     auto unique_id_p = tree.get_optional<std::string>("root.uniqueid");
     if (!unique_id_p) {
       // This file doesn't contain moonlight credentials
+      persisted_client_root.clear();
       http::unique_id = uuid_util::uuid_t::generate().string();
       return;
     }
@@ -574,9 +628,12 @@ namespace nvhttp {
         named_cert.enabled = el.get<bool>("enabled", true);
         if (const auto policy = el.get_child_optional("entryType")) {
           named_cert.entry_type = el.count("entryType") == 1 && policy->empty() ? policy->data() : std::string {};
-          if (!valid_client_entry(named_cert)) {
-            named_cert.enabled = false;
-          }
+        }
+        if (const auto origin = el.get_child_optional("directDesktopOrigin")) {
+          named_cert.direct_origin = el.count("directDesktopOrigin") == 1 && origin->empty() ? origin->data() : std::string {};
+        }
+        if (!valid_client_entry(named_cert)) {
+          named_cert.enabled = false;
         }
         client.named_devices.emplace_back(named_cert);
       }
@@ -590,6 +647,7 @@ namespace nvhttp {
     }
 
     client_root = std::move(client);
+    persisted_client_root = std::move(root);
     rebuild_client_cert_chain();
   }
 
@@ -621,6 +679,12 @@ namespace nvhttp {
 
     std::lock_guard lock {client_auth_mutex()};
     if (exclusive_deadline && (!client_root.named_devices.empty() || std::chrono::steady_clock::now() >= *exclusive_deadline)) {
+      return {};
+    }
+    if (std::ranges::any_of(client_root.named_devices, [&](const named_cert_t &stored) {
+          return stored.direct_origin && stored.cert == named_cert.cert;
+        })) {
+      // An ordinary PIN handshake cannot replace a local administrator's direct grant with a legacy role.
       return {};
     }
     std::erase_if(client_root.named_devices, [&certificate](const named_cert_t &existing_client) {
@@ -1767,6 +1831,145 @@ namespace nvhttp {
     write_game_xml(response, tree);
   }
 
+  /**
+   * @brief Compute the display and enrollment fingerprint of an X.509 certificate.
+   * @param certificate Parsed public certificate.
+   * @return Uppercase SHA-256 of DER in digest order, or empty if unavailable.
+   */
+  std::string certificate_sha256(const X509 *certificate) {
+    std::array<unsigned char, 32> digest {};
+    unsigned int size {};
+    if (!certificate || X509_digest(certificate, EVP_sha256(), digest.data(), &size) != 1 || size != digest.size()) {
+      return {};
+    }
+    return util::hex_vec(digest, true);
+  }
+
+  /**
+   * @brief Read exactly one PEM certificate, rejecting private keys, bundles and trailing data.
+   * @param pem Public certificate supplied for out-of-band provisioning.
+   * @return Parsed certificate, or null when the envelope or certificate is invalid.
+   */
+  crypto::x509_t direct_public_certificate(std::string_view pem) {
+    constexpr auto begin = "-----BEGIN CERTIFICATE-----"sv;
+    constexpr auto end = "-----END CERTIFICATE-----"sv;
+    const auto first = pem.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos || pem.size() > 16384) {
+      return {};
+    }
+    pem = pem.substr(first, pem.find_last_not_of(" \t\r\n") - first + 1);
+    if (!pem.starts_with(begin) || !pem.ends_with(end)) {
+      return {};
+    }
+    const auto body = pem.substr(begin.size(), pem.size() - begin.size() - end.size());
+    if (body.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\r\n") != std::string_view::npos) {
+      return {};
+    }
+    return crypto::x509(pem);
+  }
+
+  std::expected<std::string, direct_desktop_error_e> set_direct_desktop(bool grant, std::string_view fingerprint, std::string_view certificate_pem) {
+    using error = direct_desktop_error_e;
+    if (fingerprint.size() != 64 || fingerprint.find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos || (!grant && !certificate_pem.empty())) {
+      return std::unexpected(error::invalid);
+    }
+    std::string canonical;
+    if (!certificate_pem.empty()) {
+      auto certificate = direct_public_certificate(certificate_pem);
+      if (!certificate || !boost::iequals(certificate_sha256(certificate.get()), fingerprint)) {
+        return std::unexpected(error::invalid);
+      }
+      canonical = crypto::pem(certificate);
+    }
+
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+    std::string revoked_cert;
+    auto stop_transport = util::fail_guard([&] {
+      if (!revoked_cert.empty()) {
+        rtsp_stream::terminate_sessions_by_cert(revoked_cert);
+      }
+    });
+    std::lock_guard registry(map_id_sess_mutex());
+    expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+    std::lock_guard auth(client_auth_mutex());
+    if (config::sunshine.flags[config::flag::FRESH_STATE] || (grant && !config::stream.require_registered_app)) {
+      return std::unexpected(error::conflict);
+    }
+    auto candidate = client_root;
+    auto &clients = candidate.named_devices;
+    auto target = clients.end();
+    bool other_restricted = false;
+    for (auto it = clients.begin(); it != clients.end(); ++it) {
+      const auto digest = certificate_sha256(crypto::x509(it->cert).get());
+      if (!boost::iequals(digest, fingerprint)) {
+        other_restricted |= it->entry_type.has_value() || it->direct_origin.has_value();
+        continue;
+      }
+      if (target != clients.end()) {
+        return std::unexpected(error::conflict);
+      }
+      target = it;
+    }
+    if (target != clients.end() && (!valid_client_entry(*target) || (target->entry_type && !target->direct_origin))) {
+      return std::unexpected(error::conflict);
+    }
+
+    std::string uuid;
+    if (grant) {
+      if (target != clients.end()) {
+        if (!target->enabled || target->revoke_pending) {
+          return std::unexpected(error::conflict);
+        }
+        if (target->direct_origin) {
+          return target->uuid;
+        }
+      }
+      if (other_restricted || !map_id_sess.empty() || (pairing_window && (pairing_window->status == "waiting" || pairing_window->status == "pairing")) || proc::proc.running() > 0 || denbar::session_gate().state() != denbar::admission_state_e::idle) {
+        return std::unexpected(error::conflict);
+      }
+      if (target == clients.end()) {
+        if (canonical.empty()) {
+          return std::unexpected(error::not_found);
+        }
+        auto &imported = clients.emplace_back();
+        imported.name = "RK3576";
+        imported.cert = std::move(canonical);
+        imported.uuid = uuid_util::uuid_t::generate().string();
+        imported.direct_origin = "imported";
+        target = std::prev(clients.end());
+      } else {
+        target->direct_origin = "paired";
+      }
+      target->entry_type = "desktop";
+      uuid = target->uuid;
+    } else {
+      if (target == clients.end()) {
+        return std::string {};
+      }
+      uuid = target->uuid;
+      if (!target->direct_origin) {
+        return uuid;
+      }
+      auto &current = client_root.named_devices[static_cast<std::size_t>(target - clients.begin())];
+      revoked_cert = current.cert;
+      current.revoke_pending = true;
+      if (*target->direct_origin == "imported") {
+        clients.erase(target);
+      } else {
+        target->entry_type.reset();
+        target->direct_origin.reset();
+        target->revoke_pending = false;
+      }
+    }
+
+    if (!save_state(std::nullopt, std::nullopt, &candidate)) {
+      return std::unexpected(error::storage);
+    }
+    client_root = std::move(candidate);
+    rebuild_client_cert_chain();
+    return uuid;
+  }
+
   nlohmann::json get_all_clients() {
     nlohmann::json named_cert_nodes = nlohmann::json::array();
     std::lock_guard lock {client_auth_mutex()};
@@ -1774,9 +1977,13 @@ namespace nvhttp {
       nlohmann::json named_cert_node;
       named_cert_node["name"] = named_cert.name;
       named_cert_node["uuid"] = named_cert.uuid;
-      named_cert_node["enabled"] = named_cert.enabled;
+      named_cert_node["enabled"] = named_cert.enabled && !named_cert.revoke_pending;
+      named_cert_node["certificateSha256"] = certificate_sha256(crypto::x509(named_cert.cert).get());
       if (named_cert.entry_type) {
         named_cert_node["entryType"] = *named_cert.entry_type;
+      }
+      if (named_cert.direct_origin) {
+        named_cert_node["directDesktopOrigin"] = *named_cert.direct_origin;
       }
       named_cert_nodes.push_back(named_cert_node);
     }
@@ -2507,7 +2714,7 @@ namespace nvhttp {
     std::lock_guard lock {client_auth_mutex()};
     for (auto &named_cert : client_root.named_devices) {
       if (named_cert.uuid == uuid) {
-        if (enabled && !valid_client_entry(named_cert)) {
+        if (enabled && (named_cert.revoke_pending || !valid_client_entry(named_cert))) {
           return false;
         }
         named_cert.enabled = enabled;
@@ -2641,6 +2848,7 @@ namespace nvhttp {
     void reset_client_state() {
       std::lock_guard lock {client_auth_mutex()};
       client_root = {};
+      persisted_client_root.clear();
       cert_chain.clear();
     }
 

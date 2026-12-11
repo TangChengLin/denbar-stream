@@ -71,6 +71,54 @@ Windows x64 主机只需接收发行目录中的 `denbar-stream.exe`。双击并
 受管记录、机器锁、事务、历史和备份位于 C:/ProgramData/DenbarStream。
 安装结果 JSON 给出准确的当前目录及备份路径。不要将开发机的 config 随包复制给全新主机。
 
+### 5070 与 RK3576 的云桌面直连
+
+双机联调使用 5070 的地址 `192.168.2.104` 和盒子的客户端公开证书。一台主机同时保留一个直连桌面授权。授权跨重启保留，直到管理员撤销。云游戏和平台租约仍各自走原入口。
+
+**升级 5070。** 在安装包所在目录打开管理员 PowerShell，使用本次交付的 SHA-256 核验收到的 `denbar-stream.exe`。排空主机，保留原受管部署和配对。以下命令等待安装成功，读取活动版本，并在维护前已手动停服时启动它。
+
+```powershell
+$expected = (Read-Host '输入本次发布的安装包 SHA-256').Trim()
+if ($expected -notmatch '^[0-9A-Fa-f]{64}$' -or (Get-FileHash -Algorithm SHA256 .\denbar-stream.exe).Hash -ine $expected) { throw '安装包哈希不匹配' }
+if (Test-Path "$env:ProgramData\DenbarStream\transaction.json") {
+    if ((Start-Process .\denbar-stream.exe -ArgumentList '/Recover' -Wait -PassThru).ExitCode -ne 0) { throw '安装事务恢复失败' }
+}
+if ((Start-Process .\denbar-stream.exe -ArgumentList '/AllowStop' -Wait -PassThru).ExitCode -ne 0) { throw '升级失败' }
+$service = Get-CimInstance Win32_Service -Filter "Name='denbar-stream'"
+if ($service.PathName -notmatch '^"(?<wrapper>[^"]+\\tools\\sunshinesvc\.exe)"$') { throw '请核实 SCM 中登记的受管包装器路径' }
+$install = Split-Path (Split-Path $Matches.wrapper)
+if (![IO.Path]::GetFullPath($install).StartsWith(([Environment]::GetFolderPath('ProgramFiles') + '\'),[StringComparison]::OrdinalIgnoreCase)) { throw '安装根目录不在 Program Files 下' }
+$admin = Join-Path $install 'tools\denbar\direct-desktop.ps1'
+if (!(Test-Path -LiteralPath $admin -PathType Leaf)) { throw '活动版本缺少直连管理工具' }
+if ((Get-Service denbar-stream).Status -ne 'Running') { Start-Service denbar-stream }
+Get-CimInstance Win32_Service -Filter "Name='denbar-stream'" | Select-Object Name,StartMode,State
+```
+
+**给已配对的盒子授权。** 从正在运行的盒子取得其客户端 X.509 证书 DER 的 SHA-256，通过可信渠道核对指纹。以下命令中的 `$box` 始终指盒子的证书。管理工具通过本机固定证书的 HTTPS 请求完成授权，成功返回 `status=True` 和 `clientUuid`。在同一授权上重复执行会返回相同 UUID。如果早期安装使用运维预置的管理账号且没有凭据交接文件，请给 Grant 或 Revoke 加上 `-Credential (Get-Credential)`。
+
+```powershell
+$box = (Read-Host '输入盒子客户端证书 SHA-256（64 位十六进制，无冒号）').Trim()
+& $admin -Action Grant -Fingerprint $box
+```
+
+**登记全新盒子。** 先由新盒子本地生成客户端身份。通过可信运维渠道取得其公开 PEM 和指纹，新盒子的私钥始终保存在设备内。在 5070 执行下列命令，填入本次新设备的指纹和 PEM 路径。把导出的 `5070-public.pem`、命令输出的主机指纹及媒体地址交给盒子预置。授权数据绑定证书密钥，首连和重连使用双向 TLS，用户在盒子上只需点击“云桌面 → 开始”。首次连接之前，双方的公开身份需要完成上述登记。
+
+```powershell
+$box = (Read-Host '输入新盒子的客户端证书 SHA-256').Trim()
+& $admin -Action Grant -Fingerprint $box -CertificatePath .\rk3576-client-public.pem
+& $admin -Action HostIdentity -HostCertificatePath .\5070-public.pem
+```
+
+`HostIdentity` 只导出一个公开证书，并要求输出文件为新文件。已有盒子可以单独运行 `& $admin -Action HostIdentity`，把输出与盒子已保存的主机指纹比对。管理接口只监听受允许的本机访问路径，盒子访问媒体端口。
+
+**两轮验证。** 用改好的盒子客户端从“云桌面”直连，认证 HTTPS `/applist` 的 XML 状态应为 200，唯一应用为“云桌面” `7608024`。先在 2560×1440、60 Hz 设置下确认首帧、键鼠，再断开并重新点击“开始”，确认本次恢复也有首帧且未出现 PIN 提示。换全新的客户端身份重复首连和重连。两轮之间先核对占用并断开旧测试会话，若仍有可恢复的桌面应用，由管理员在本机已认证的 Sunshine 管理界面关闭该应用。撤销旧测试身份后再给新身份授权。
+
+```powershell
+& $admin -Action Revoke -Fingerprint $box
+```
+
+撤销会断开该客户端的直连串流。对从旧配对提升的证书，撤销后恢复原有配对角色；对本次首次登记的证书，撤销会移除其信任记录。用同一证书再请求桌面应失败。遇 HTTP 404 时，检查安装版本和指纹，全新身份需要公开 PEM。HTTP 409 表示已有授权、待配对、会话、应用或已有受管信任存在冲突，应先核对现场再处理。HTTP 503 表示服务未能持久化变更，应检查主机状态文件、空间和权限，修复后重新执行。回退旧版前先用当前版本撤销直连授权，恢复配置备份后重新核对实际授权状态，快照可能早于授权或撤销操作。
+
 ### 本机管理账号交接
 
 受管 ZIP 部署后，`denbar-instance` 从 `%ProgramData%\DenbarStream\deployment.json` 读取活动版本的 `configRoot`，再读取其中的 `denbar-management.json`。原生安装器使用安装目录下的 `config`。交接文件含 HTTPS Basic 使用的 `username` 和 `password`。该文件 ACL 仅允许 SYSTEM、管理员和 `NT SERVICE\denbar-instance` 读取。使用专用服务账号部署时，实例服务安装器须启用该服务 SID。其他主机私钥及备份仅 SYSTEM 和管理员可读。

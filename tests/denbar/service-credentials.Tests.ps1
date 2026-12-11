@@ -55,6 +55,11 @@ try {
         [IO.File]::WriteAllText((Join-Path $root 'sunshine.conf'),'cert = host.crt # image override',$utf8)
         [IO.File]::WriteAllText($certPath,$pem,$utf8)
         Assert ((Get-DenbarHostCertificateFingerprint $root) -ceq $pin) 'An override must return the DER SHA-256 of the actual TLS certificate.'
+        $exported = Join-Path $root 'public.pem'
+        Assert ((Get-DenbarHostCertificateFingerprint $root -PublicCertificatePath $exported) -ceq $pin) 'Host identity export must return the fingerprint of the exact exported leaf.'
+        $exportedDer = [IO.File]::ReadAllText($exported).Replace('-----BEGIN CERTIFICATE-----','').Replace('-----END CERTIFICATE-----','')
+        Assert ([Convert]::ToBase64String([Convert]::FromBase64String($exportedDer)) -ceq [Convert]::ToBase64String($der)) 'Only the pinned public DER may be exported.'
+        Assert (Refuses { Get-DenbarHostCertificateFingerprint $root -PublicCertificatePath $exported }) 'Export must not overwrite an existing file.'
         [IO.Directory]::CreateDirectory((Join-Path $root 'credentials')) | Out-Null
         [IO.File]::Move($certPath,(Join-Path $root 'credentials/cacert.pem'))
         [IO.File]::WriteAllText((Join-Path $root 'sunshine.conf'),'',$utf8)

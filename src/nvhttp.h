@@ -233,6 +233,23 @@ namespace nvhttp {
     game_launcher_unavailable  ///< The registered game launcher is missing or invalid.
   };
 
+  /** @brief Reason a local direct-desktop authorization change could not be completed. */
+  enum class direct_desktop_error_e {
+    invalid,  ///< Malformed SHA-256 fingerprint or mismatched public certificate.
+    not_found,  ///< No existing peer has this fingerprint and no certificate was supplied.
+    conflict,  ///< Another lease, duplicate identity or host state prevents this operation.
+    storage  ///< The trust change could not be persisted.
+  };
+
+  /**
+   * @brief Grant or revoke direct desktop access for one explicitly provisioned client certificate.
+   * @param grant True to grant, false to revoke and terminate this client's active or pending transport.
+   * @param fingerprint SHA-256 of the DER certificate, as 64 hexadecimal characters in digest order.
+   * @param certificate_pem Optional single public certificate for a previously unknown client.
+   * @return Affected client UUID (empty for an absent idempotent revocation), or the failure reason.
+   */
+  std::expected<std::string, direct_desktop_error_e> set_direct_desktop(bool grant, std::string_view fingerprint, std::string_view certificate_pem = {});
+
   /**
    * @brief Reserve a one-time PIN for a new GameStream handshake from the expected peer.
    * @param session_id Trusted lease identifier used to name the new client and address this window.

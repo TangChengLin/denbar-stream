@@ -141,16 +141,16 @@ Get-DenbarHostCertificateFingerprint -ConfigRoot $record.configRoot
 
 ## RK3576 免网页配对
 
-盒子启动器为本局生成四位 PIN，保留前导零，通过已认证的控制通道把 PIN 交给 `denbar-instance`。实例服务核验独占租约和盒子来源地址后，通过本机 HTTPS 操作配对窗口。管理凭据只保存在 Windows 主机。
+受管实验的起点是 RK3576 盒子 → PC 界面 →「云桌面」→ 点击「开始」。打开页面不分配也不开窗。点击后盒子向 Java 发送 `session.start`，Windows 仅从 Java 接收 `cmd.prepare`。盒子不访问管理接口。实例服务先持久化命令关联，再确认接收，核验当次启动、独占租约、角色、版本、期限、预登记的客户证书摘要和盒子实际来源地址。实验协商、可用范围和回退见[实例交接说明](instance-handoff.md)。
 
-1. 实例服务校验证书指纹，带 Basic 凭据读取 `GET /api/csrf-token`。随后在 `X-CSRF-Token` 请求头发送令牌，使用 `Content-Type: application/json`。
-2. 向 `POST /api/denbar/pairing-window` 提交本局参数。例如桌面局的请求体为 `{"sessionId":"lease-42","address":"192.0.2.20","pin":"<PIN>","ttlSeconds":60,"entryType":"desktop"}`。将示例地址换为主机实际看到的盒子来源 IP，将 `<PIN>` 换成本局四位字符串。游戏局使用 `"entryType":"game"`，旧调用省略该字段时也授权游戏。有效期为 1 至 120 秒，截止时间须在租约内。收到 HTTP 201 后通知盒子向分配的媒体地址发起原生 Moonlight 配对。
-3. 使用 `GET /api/denbar/pairing-window?sessionId=<本局编号>` 查询，核对返回的 `entryType`。状态为 `paired` 后把 `clientUuid` 与角色一起记入租约，并用 `GET /api/clients/list` 复核 `named_certs` 中同一 `uuid` 的 `enabled=true` 和 `entryType`。实例服务重启后也按已记录的 UUID 和角色对账。已关闭或随媒体重启消失的窗口返回 404，已持久化的配对仍可查客户列表。角色或 UUID 不匹配时停止调度。没有角色字段的旧配对不能作为本次受管配对的回执。
+1. 实例服务固定访问 `https://127.0.0.1:47990`，先核验服务端叶证书 DER SHA-256，再带 Basic 凭据读取 `GET /api/csrf-token`。每次变更在 `X-CSRF-Token` 请求头发送令牌，使用 `Content-Type: application/json`。管理凭据只留本机。
+2. 向 `POST /api/denbar/pairing-window` 提交本局参数。桌面请求示意为 `{"sessionId":"01J7N61P4N6S2PF71DHW8QJW3P","address":"192.0.2.20","pin":"<PIN>","ttlSeconds":60,"entryType":"desktop"}`。沿用 Java 的 26 位会话 ULID，使用主机实际看到的盒子来源 IPv4 和保留前导零的四位字符串。桌面必须显式传 `desktop`，独立游戏入口才传 `game`。授权剩余时间向下取整，最多 120 秒，不足一秒拒绝。HTTP 201 且 `waiting` 仅表示开窗。记录截止，向 Java 报 `window_open` 并等确认，再回准备成功。Java 此时才向盒子下发目标。409、响应丢失先查原局，不重开或延长窗口。
+3. 使用 `GET /api/denbar/pairing-window?sessionId=<本局编号>` 查询，核对返回的 `entryType`。状态为 `paired` 后把 `clientUuid` 与角色一起记入租约，并用 `GET /api/clients/list` 复核 `named_certs` 只有一条记录，要求 `uuid` 一致、`enabled=true`、`entryType` 和 `certificateSha256` 正确且没有直连授权。全部成立才能向 Java 报 `authorized`。实例重启先核账。404 不能证明已撤权，缺少角色或身份不符时保持停派。
 4. 盒子用本局证书请求 `/applist`，仅可启动所列的应用 ID。同局重连使用原证书，只能恢复该角色正在运行的入口。更换角色需要结束原租约、完成撤权和入口清理，再创建新窗口。`DELETE /api/denbar/pairing-window` 仅接收 `{"sessionId":"<本局编号>"}`，用于关闭窗口，已获授权的证书仍需单独撤权。
 
 窗口 `failed`、`expired` 或开窗返回 HTTP 409 时，核对当前租约、运行中的入口、待配对项和客户信任记录。以临时状态参数 `-1` 启动的媒体进程会拒绝受管窗口并返回 HTTP 409。排空主机后，使用可写、持久的本机状态文件正常启动，再恢复调度。
 
-收局时撤销边界 ACL，并向 `POST /api/clients/unpair` 提交 `{"uuid":"<本局 clientUuid>"}`。若持久化失败，接口返回 HTTP 503 和 `status:false`，本进程已禁用该证书并请求终止其串流，但磁盘可能仍保留旧授权。保持主机排空和边界封禁，修复状态文件的可写性及存储，使用**原 UUID** 重试。收到 `status:true` 后，复核客户列表中 UUID 已消失、原证书不能重连、串流已结束，再恢复调度。回退或恢复到旧备份前同样先排空，恢复后重新对账，防止旧配对再次生效。
+收局先冻结入口、撤销边界 ACL，按原会话关窗并复查配对竞争。向 `POST /api/clients/unpair` 只提交 `{"uuid":"<本局 clientUuid>"}`。若持久化失败，接口返回 HTTP 503 和 `status:false`，本进程已禁用该证书并请求终止其串流，但磁盘可能仍保留旧授权。保持主机排空和边界封禁，修复状态文件的可写性及存储，使用**原 UUID** 重试。收到 `status:true` 后复核列表中 UUID 已消失、原证书不能重连、流与手柄已停止。仅在确认归属、无需保档、无未知残留后关闭原入口。先回报分项清理证据，D1 后保持停派。D2 仅在 Java 要求复检并且全部通过后允许同一测试者再开。回退或恢复到旧备份前同样先排空，恢复后重新对账，防止旧配对再次生效。
 
 现有盒子在屏幕生成并显示 PIN。要实现首次免人工连接，盒子应先通过认证通道上报这次 PIN，待主机开窗后再发起 Moonlight 握手。完成握手还需证明持有相应证书私钥。[RK3576 盒子端修改交接](rk3576-client-handoff.md)
 

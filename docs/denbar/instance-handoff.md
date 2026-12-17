@@ -1,5 +1,7 @@
 # Windows 实例交接与隔离联调
 
+本仓交付版本、构建物、自动化结果、脱敏样例和三端待验条件见[本次验证记录](instance-validation.md)。
+
 ## J0 对照基线
 
 本仓基线 `362545b6`，Windows x64，MSYS2 UCRT64。按负责人放在仓库根目录的三端 ZIP 只读核对。该包发布了文档 v0.1 和整数信封 `v=1`，没有 Java 仓提交号、实验能力协商方式、已批准的实验样例或运行证书。不得从提示词推断线上报文。
@@ -21,15 +23,15 @@ RK3576 盒子的 PC 界面打开「云桌面」时无申请。点击「开始」
 ```powershell
 .\tools\denbar\develop.ps1 -Action Test -Variant Tests
 $msys = 'C:\msys64\msys2_shell.cmd'
-& $msys -defterm -here -no-start -ucrt64 -c 'cmake -S src/denbar/instance -B cmake-build-instance -G Ninja -DFETCHCONTENT_SOURCE_DIR_JSON=$(cygpath -m "$PWD/cmake-build-denbar/_deps/json-src") && cmake --build cmake-build-instance -j1'
-& $msys -defterm -here -no-start -ucrt64 -c 'cmake -S src/denbar/instance -B cmake-build-instance-peer -G Ninja -DDENBAR_TEST_PEER=ON -DFETCHCONTENT_SOURCE_DIR_JSON=$(cygpath -m "$PWD/cmake-build-denbar/_deps/json-src") && cmake --build cmake-build-instance-peer -j1'
+& $msys -defterm -here -no-start -ucrt64 -c 'cmake -S src/denbar/instance -B cmake-build-instance -G Ninja -DCMAKE_BUILD_TYPE=Release -DDENBAR_LAB_GAME=OFF -DDENBAR_TEST_PEER=OFF -DFETCHCONTENT_SOURCE_DIR_JSON=$(cygpath -m "$PWD/cmake-build-denbar/_deps/json-src") && cmake --build cmake-build-instance -j1 && cmake --install cmake-build-instance --component DenbarInstance --prefix cmake-build-instance/candidate'
+& $msys -defterm -here -no-start -ucrt64 -c 'cmake -S src/denbar/instance -B cmake-build-instance-peer -G Ninja -DCMAKE_BUILD_TYPE=Release -DDENBAR_TEST_PEER=ON -DFETCHCONTENT_SOURCE_DIR_JSON=$(cygpath -m "$PWD/cmake-build-denbar/_deps/json-src") && cmake --build cmake-build-instance-peer -j1'
 $env:DENBAR_NATIVE_NODE = (Get-Command node.exe).Source
 & $msys -defterm -here -no-start -ucrt64 -c './.venv/Scripts/python.exe tests/denbar/instance_interop.py cmake-build-instance-peer/denbar-instance-test-peer.exe *RK3576*zip'
-& $msys -defterm -here -no-start -ucrt64 -c 'for name in service-image direct-desktop service-credentials; do powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests/denbar/$name.Tests.ps1" || exit 1; done'
+& $msys -defterm -here -no-start -ucrt64 -c 'for name in service-image direct-desktop service-credentials service installer-image verify-install session-statistics backup-acl recovery-acl single-file; do powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests/denbar/$name.Tests.ps1" || exit 1; done'
 uv run --locked lb-update-clang-format
 ```
 
-回环测试端只允许 `127.0.0.1`，使用临时生成的 CA 和两端测试身份。最后一个 ZIP 参数可省略，省略时不做 AJV 2020 校验。提供 ZIP 时需仓库现有的 Node 依赖。回环测试端没有服务入口，禁止部署。测试检查握手、分离的心跳与健康时钟、缺能力拒绝、进程重启和命令重放。Java 会话另行运行 `scripts/dev-interop.sh instance`，默认仅可在同机回环验证。Java 负责核实停报健康超过 15 秒时暂停派新单、现有局不因停报立即清除。当前测试未替代这一步。
+回环测试端只允许 `127.0.0.1`，使用临时生成的 CA 和两端测试身份。最后一个 ZIP 参数可省略，省略时不做 AJV 2020 校验。提供 ZIP 时需仓库现有的 Node 依赖。回环测试端没有服务入口，编译时移除已安装媒体的凭据读取，禁止部署。测试检查握手、分离的心跳与健康时钟、缺能力拒绝、进程重启、注册前拒收、掉线重连和命令重放。Java 会话另行运行 `scripts/dev-interop.sh instance`，默认仅可在同机回环验证。Java 负责核实停报健康超过 15 秒时暂停派新单、现有局不因停报立即清除。当前测试未替代这一步。
 
 ## 服务身份与故障处理
 
@@ -39,12 +41,70 @@ uv run --locked lb-update-clang-format
 | --- | --- |
 | `role.json` | 仅取实例端 `gateway.instanceUrl`，路径必须为 `wss://<host>[:port]/ws/instance`。先执行 `denbar-instance.exe --check-role`，不连接、不回显、不读其他文件。 |
 | `gateway-ca.pem`、`host.pem`、`host-key.pem` | 获准的网关信任锚、实例证书链及受保护的主机密钥。验证网关名称，不使用媒体证书替代信令身份。 |
-| `instance.json` | 本机运维登记项 `assetId`、`privateIp`、`gpuModel`、`desktopVersion`、`hostId`、`managementSha256`、`userSid`。资产与媒体 UUID 分别核对。叶证书固定值从受保护配置离线取得。 |
+| `instance.json` | 受保护的本机运维登记项。资产与媒体 UUID 分别核对。叶证书固定值从受保护配置离线取得。字段见下表。 |
 | `commands.db`、`journal.key` | 专用本地数据库和单独的随机 HMAC 密钥。只在首次登记由管理员执行 `denbar-instance.exe --enroll`。不接受重复初始化。普通启动缺库、库损坏、密钥不符或已占用时拒绝运行。 |
 
 通过 SCM 注册的服务名为 `denbar-instance`，可执行文件使用带引号的完整路径，服务不接受外部请求。现有 `DenbarStream\deployment.json` 提供媒体安装路径及管理凭据目录。实例先核验本机 HTTPS 服务端叶证书 DER SHA-256，再向固定的 `https://127.0.0.1:47990` 发送 Basic。变更前取 CSRF 令牌。禁用底层自动重发。无 GPU 采样或未知流状态时停报健康并使自检失败，心跳独立继续。控制台检查要求指定普通用户、默认输入桌面和实际 DXGI 桌面帧。单 GPU、主输出是本次隔离构建的检查范围，驱动能力和屏幕反馈另行实测。
 
 业务指令按 `commandId` 去重。确认接收前提交关联键和规范化已知字段的 HMAC，完成后先落结果再回传。外层消息号不参与去重。多个命令不能共用同一准备会话。禁止把 PIN、口令、密钥、令牌、签名 URL、原始信封或异常正文写到日志或命令库。不要删除数据库或从旧快照覆盖它。
+
+网关连接、主机采样和租约检查分开运行。失联后关掉尚未使用的窗口，已授权的原局仍受硬截止约束。重启或网关退避时，本机仍可根据已持久化的身份撤权。失败时按原 UUID 复核并重试，绝不借此关闭未知应用或自动复用。Windows 自检会核实信任文件的替换权限、共享锁、暂存目录和剩余空间。真正提交授权和撤权时再核对原信任状态。清理证据或其确认未能写入时仍保持隔离。
+
+| 本机登记字段 | 来自何处及如何复核 |
+| --- | --- |
+| `assetId`、`privateIp`、`gpuModel`、`desktopVersion` | 合成资产与安装清单。地址必须属于本机活动网卡，型号与 NVML 实测相同。缺实测温度或利用率不伪造数值。 |
+| `hostId`、`mediaSha256` | 盒子登记的 GameStream 主机 UUID 和媒体进程实际加载的叶证书 DER SHA-256。与管理端身份分开核对。 |
+| `managementSha256` | 本机管理 HTTPS 叶证书的 DER SHA-256。两个摘要都用 64 位十六进制，无冒号。 |
+| `boxSource`、`tester`、`userSid` | 本机看到的盒子 IPv4、隔离测试者代号及普通 Windows 游戏用户 SID。只允许该用户的活动控制台。来源不可填主机地址或回环。 |
+| `residueRoots` | 合成账号本单允许使用的测试档案、下载与临时目录的绝对路径数组。仅允许已登记的本机固定盘空目录。缺失、不可读、非空或经过重解析点即拒绝。检查不遍历或删除玩家数据。它只证明列出的目录，无盘还原及任意用户配置的清洁性不在本次证据内。 |
+
+### 隔离主机的待执行命令
+
+仅在确认主机可重置、封禁新单、无直连授权且备好单独的持久配置后，核验候选包和身份资料。将一个候选包的内容放在受保护的 `%ProgramFiles%\denbar-instance`，普通用户仅可读和执行。人工核对 `%ProgramData%\DenbarInstance` 权限，确保其他账号不能替换登记或读取秘密。以下是首次登记的管理员命令。重启、重装和升级均不得再次执行 `--enroll`，保留原数据库与密钥。
+
+```powershell
+$image = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'denbar-instance\denbar-instance.exe'
+& $image --check-role
+if ($LASTEXITCODE) { throw 'Invalid instance role' }
+& $image --enroll
+if ($LASTEXITCODE) { throw 'Enrollment failed' }
+New-Service -Name denbar-instance -BinaryPathName ('"' + $image + '"') -StartupType Manual
+sc.exe sidtype denbar-instance unrestricted
+if ($LASTEXITCODE) { throw 'Service SID unavailable' }
+Start-Service -Name denbar-instance
+Get-Service -Name denbar-instance,denbar-stream
+```
+
+普通游戏用户可在活动控制台单独运行同一程序的 `--capture-probe`，退出码 0 表示当时确实取得一帧 DXGI 桌面。服务状态、桌面捕获、编码、输入后端初始化、键鼠反馈和屏幕呈现分别记录。禁止用一个结果代替其他项。该命令不保存桌面图片。
+
+## W2/W3 本地行为和两端交接
+
+`lab_t` 是本进程的测试接口。下表是同一组合成会话的脱敏观察要点，仅供对齐行为，不定义实验信封。业务命令仍用 v1。Windows 不生成盒子的 `attemptId`。
+
+| 阶段 | Java 可核对的证据 | 盒子侧动作 |
+| --- | --- | --- |
+| 预检 | 当前启动标记、登记资产、媒体 UUID、服务端证书摘要、进程代次、入口及版本、控制台帧、输入、残留和空闲状态。只读本机 `GET /api/denbar/instance-state` 与客户列表。 | 页面打开无请求。点击「开始」发 `session.start`。 |
+| 准备 | `cmd.prepare` 落盘 → `cmd.ack` → 用原命令与会话查上下文 → 一次开窗 → `201 waiting` → 保守截止及 `window_open` 确认 → `cmd.result`。上限 90 秒。 | 仅在 Java 下发本单目标后发起原生配对。 |
+| 授权 | 窗口 `paired` 与唯一客户同一 UUID。会话名、角色、启用状态、预登记 DER 摘要全部相符且没有直连来源，才能报 `authorized`。 | 用本机证书确认 `/applist` 只有授权 ID。拒绝另一角色的启动与恢复。 |
+| 串流 | 同一媒体进程、入口归属、证书和运行编号下按序记录 `CLIENT_CONNECTED`、`FIRST_FRAME`，来源分别为 `enet_control` 和 `complete_video_send`。 | 独立记录画面呈现、声音、键鼠和退出结果。 |
+| 收局 | 暂用 v1 `cmd.recycle` 作为本地替身的收局触发。先持久接收、确认接收、冻结入口，再按原会话关窗。复查竞态，按唯一原 UUID 撤权。复核持久列表、旧证书拒绝、流、手柄、入口、残留与保档要求。清理获确认才回成功。 | 原证书复连实测应拒绝。无此独立证据不得判定已撤权。 |
+| 再开 | 首次失败结果保持不变。按原 UUID 核账，另报分项清理证据。D1 保持停派。D2 收到指定会话、原租约、同一启动与同一测试者的复检要求后才重新检查。 | 新开局使用新会话。禁止跨用户复用或转入原直连配置。 |
+
+配对窗口用原 26 位 ULID，TTL 取授权剩余整秒、批准上限和 120 的最小值。小于 1 秒拒绝。开窗响应不清楚就查原局并隔离，不延长，不重发 POST。关窗 404 不能证明撤权。明确的 503 或 `status=false` 必须按原 UUID 修复核账。若撤权响应丢失，须核对已发出的撤权记录、持久空列表及独立旧证书拒绝证据。断开信令后冻结未用邀请，原局不得越过授权期限。未知归属、存档或真实残留均保留，禁止一键清空。待 Java 负责人确认最终收局触发、分项清理回执与结果顺序。
+
+盒子仅使用分配的媒体地址和受信媒体身份。本镜像默认 TCP 47989、47984、48010，UDP 47998、47999、48000。管理端口 47990 仅限主机回环。边界 ACL 由隔离环境的网络负责人按单放行和撤销。桌面 `LAB_DESKTOP → desktop → "7608024"`，游戏 `LAB_GAME_01 → game → "1811640719"`。不得用信令证书代替媒体证书。
+
+## W4 隔离游戏构建
+
+```powershell
+& 'C:\msys64\msys2_shell.cmd' -defterm -here -no-start -ucrt64 -c 'cmake -S src/denbar/instance -B cmake-build-instance-game -G Ninja -DCMAKE_BUILD_TYPE=Release -DDENBAR_LAB_GAME=ON -DDENBAR_TEST_PEER=OFF -DFETCHCONTENT_SOURCE_DIR_JSON=$(cygpath -m "$PWD/cmake-build-denbar/_deps/json-src") && cmake --build cmake-build-instance-game -j1 && cmake --install cmake-build-instance-game --component DenbarInstance --prefix cmake-build-instance-game/candidate'
+```
+
+J2 通过前只构建，不切换样机。独立游戏入口才可消费许可。由管理员在同一受保护目录预装 `denbar-launcher.exe` 和 `game.json`。白名单严格只含四项，`gameId` 固定为 `LAB_GAME_01`，`version` 为已批准版本，`relativeExe` 为 Program Files 下正斜杠相对路径，`sha256` 为实际游戏 EXE 摘要。未随包指定游戏，不得用任意程序替补。启动器不接收参数。服务端在验证本局客户后才生成一次性代次，核实管道客户端、父媒体进程、普通用户令牌、路径权限及文件摘要，用用户身份创建游戏，无脚本或客户端命令行。
+
+进程证据为代次、PID 和 Windows 创建时间。启动器先退仍持续核对原进程句柄。真实退出码不为零会保留异常退出证据，只发送一次 `GAME_EXITED`。主动停止与自然退出共用冻结和回收路径。无保档要求才能请求正常关闭，不强杀未知进程，不降级桌面。缺少启动器时本机配对接口返回 `503 game_launcher_unavailable`。
+
+Q17 另记。现有 `src/nvhttp.cpp` 的 `launch` 在原生请求后执行应用入口，`src/rtsp.cpp` 在 ANNOUNCE 后配置串流，`src/stream.cpp` 的发送证据来自实际会话。接入前的 DXGI 探测不能证明本单游戏已启动、编码首帧已完成或盒子输入已生效。未取得独立证据时只能列作隔离演示，不能作为 V4 正式发证依据。
 
 ## 交付限制与回退
 

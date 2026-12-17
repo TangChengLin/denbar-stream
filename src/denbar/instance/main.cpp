@@ -4,6 +4,7 @@
  */
 // local includes
 #include "gateway.h"
+#include "lease.h"
 #include "windows_probe.h"
 
 // standard includes
@@ -32,6 +33,21 @@ namespace denbar::instance {
 #else
       return program_data() / "DenbarInstance";
 #endif
+    }
+
+    /** @brief Resolve a UTF-8 path only from the protected local deployment. */
+    fs::path deployment_path(const json &deployment, const char *field) {
+      const auto bytes = deployment.at(field).get<std::string>();
+      return fs::path(std::u8string(bytes.begin(), bytes.end()));
+    }
+
+    /** @brief Resolve the current management credential locally without sending anything during registration. */
+    request_t management(const json &settings) {
+      return [&settings](const std::string &method, const std::string &target, const json &body, const std::string &token) -> reply_t {
+        const auto deployment = read_json(program_data() / "DenbarStream" / "deployment.json");
+        const auto account = read_json(deployment_path(deployment, "configRoot") / "denbar-management.json");
+        return loopback(settings.at("managementSha256"), account.at("username"), account.at("password"))(method, target, body, token);
+      };
     }
 
     /** @brief Create a secret once in a protected, pre-provisioned directory, or load the existing one. */
@@ -93,17 +109,12 @@ namespace denbar::instance {
 #else
           const auto gpu = gpu_sample();
           const auto deployment = read_json(program_data() / "DenbarStream" / "deployment.json");
-          const auto local_path = [&](const char *field) {
-            const auto bytes = deployment.at(field).get<std::string>();
-            return fs::path(std::u8string(bytes.begin(), bytes.end()));
-          };
-          const auto running = media_running(local_path("installRoot") / "denbar-stream.exe");
+          const auto running = media_running(deployment_path(deployment, "installRoot") / "denbar-stream.exe");
           if (!gpu.is_null()) {
             health = {{"sunshineRunning", running}, {"clientConnected", false}, {"gpuTemperatureC", gpu.at("gpuTemperatureC")}, {"gpuUtilizationPercent", gpu.at("gpuUtilizationPercent")}};
           }
           if (running && !health.is_null()) {
-            const auto account = read_json(local_path("configRoot") / "denbar-management.json");
-            local_media_client_t media(loopback(settings.at("managementSha256"), account.at("username"), account.at("password")));
+            local_media_client_t media(management(settings));
             const auto state = media.observe();
             health["clientConnected"] = state.at("connected").get<bool>();
             passed = state.at("hostId") == settings.at("hostId") && state.at("encrypted") == true && state.at("idle") == true && state.at("persistent") == true &&
@@ -150,6 +161,16 @@ namespace denbar::instance {
       }
       inventory["games"] = json::array({{{"gameId", "LAB_DESKTOP"}, {"version", settings.at("desktopVersion")}}});
       sample_t sample;
+      // No v1 field can switch this authority on. Only a separately agreed lab adapter may negotiate it.
+      lab_t authority;
+      local_media_client_t media(management(settings));
+      const auto boot = new_id();
+      lease_t lease(journal, media, authority, [&] {
+        std::lock_guard guard(sample.lock);
+        const bool ready = sample.fresh() && sample.passed;
+        return host_t {settings.at("assetId"), boot, settings.at("hostId"), settings.at("privateIp"), settings.at("mediaSha256"),
+                       settings.at("boxSource"), settings.at("tester"), settings.at("desktopVersion"), "", ready, ready, ready, ready, false};
+      });
       std::jthread worker([&](std::stop_token token) {
         sample_host(token, settings, sample);
       });
@@ -161,9 +182,8 @@ namespace denbar::instance {
                                  std::lock_guard guard(sample.lock);
                                  return sample.fresh() && sample.passed && journal.checkpoint().is_null();
                                },
-                               [](const json &frame, bool) {
-                                 // No lab capability has been published. Never infer one from v1 hello success.
-                                 return frame.at("type") == "cmd.prepare" ? "capability_unavailable" : "unsupported_command";
+                               [&](const json &frame, bool replay) {
+                                 return lease.execute(frame, replay);
                                }};
       std::mt19937 rng(std::random_device {}());
       int delay = 1;

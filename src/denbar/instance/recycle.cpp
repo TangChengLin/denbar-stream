@@ -1,0 +1,85 @@
+/**
+ * @file src/denbar/instance/recycle.cpp
+ * @brief Freeze, revoke and verify cleanup of the original lease before an explicit recheck.
+ */
+// local includes
+#include "lease.h"
+
+namespace denbar::instance {
+  bool lease_t::retry_cleanup() {
+    blocked_ = true;
+    if (state_.is_null() || !state_.contains("recycle") || !authority_.negotiated) {
+      return false;
+    }
+    if (state_.at("phase") == "cleaned") {
+      return true;
+    }
+    cleanup_t proof;
+    try {
+      const auto previous = binding();
+      if (!revoke()) {
+        proof.window_closed = state_.value("closed", false);
+        proof.revoked = false;
+        authority_.cleanup(binding(), proof);
+        return false;
+      }
+      proof.window_closed = true;
+      const auto owner = binding();
+      proof.revoked = owner.uuid.empty() || authority_.denied(owner);
+      const auto snapshot = media_.observe();
+      proof.stream_stopped = snapshot.at("idle") == true && snapshot.at("connected") == false && snapshot.at("streams") == 0;
+      proof.inputs_idle = snapshot.at("inputsIdle").get<bool>();
+      proof.save_required = state_.at("savePending") == true ? std::optional<bool>(true) : authority_.save_required(owner);
+      const auto host = probe_();
+      const bool same = state_.at("host") == host.host && host.boot == previous.boot && state_.at("tester") == host.tester &&
+                        snapshot.at("generation") == state_.at("media") && snapshot.at("hostId") == host.host;
+      if (same && proof.revoked == true && proof.save_required == false && proof.stream_stopped == true && proof.inputs_idle == true && host.clean) {
+        proof.entry_closed = snapshot.at("appId") == "0";
+        if (snapshot.at("appId") == state_.at("app") && snapshot.at("appOwner") == owner.session && !state_.contains("closeIssued")) {
+          // A lost close response is resolved from a fresh snapshot. Never issue a second global close.
+          state_["closeIssued"] = true;
+          save("frozen");
+          proof.entry_closed = media_.close_app();
+        }
+        const auto after = media_.observe();
+        proof.entry_closed = proof.entry_closed == true && after.at("appId") == "0";
+        proof.clean = after.at("generation") == state_.at("media") && idle(probe_(), after);
+      }
+      if (proof.complete()) {
+        save("verified");
+      }
+    } catch (const std::exception &) {
+      // Missing fields stay unknown, including a post-close snapshot lost during a media restart.
+    }
+    try {
+      if (authority_.cleanup(binding(), proof) && proof.complete() && state_.at("phase") == "verified") {
+        save("cleaned");
+        return true;
+      }
+    } catch (const std::exception &) {
+      // No cleanup acknowledgement means no recheck even if the local media looks idle.
+    }
+    return false;
+  }
+
+  bool lease_t::recheck(const std::string &session, const std::string &lease, const std::string &boot, const std::string &tester) {
+    if (!authority_.negotiated || state_.is_null() || state_.at("phase") != "cleaned" || state_.at("session") != session ||
+        state_.at("lease") != lease || state_.at("boot") != boot || state_.at("tester") != tester) {
+      return false;
+    }
+    try {
+      const auto host = probe_();
+      const auto media = media_.observe();
+      if (host.boot != boot || host.tester != tester || state_.at("host") != host.host || media.at("generation") != state_.at("media") ||
+          !idle(host, media) || !authority_.evidence(host, media)) {
+        return false;
+      }
+      journal_.checkpoint(nullptr);
+      state_ = nullptr;
+      blocked_ = false;
+      return true;
+    } catch (const std::exception &) {
+      return false;
+    }
+  }
+}  // namespace denbar::instance

@@ -9,7 +9,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 get_filename_component(STREAM_ROOT "../../.." ABSOLUTE)
 include("${STREAM_ROOT}/cmake/dependencies/nlohmann_json.cmake")
-find_package(Boost REQUIRED)
+find_package(Boost CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(SQLite3 REQUIRED)
 if(NOT TARGET SQLite3::SQLite3)
@@ -22,6 +22,8 @@ add_executable(denbar-instance
     gateway.cpp
     protocol.cpp
     command_journal.cpp
+    lease.cpp
+    recycle.cpp
     local_media_client.cpp
     windows_probe.cpp)
 target_include_directories(denbar-instance SYSTEM PRIVATE "${STREAM_ROOT}/third-party")

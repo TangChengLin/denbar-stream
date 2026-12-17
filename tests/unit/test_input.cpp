@@ -114,6 +114,7 @@ namespace {
       runtime_ = context.runtime.get();
       ASSERT_NE(runtime_, nullptr);
       input::testing::set_platform_input(std::move(platform_input));
+      EXPECT_TRUE(input::backend_initialized());
     }
 
     /**
@@ -124,6 +125,7 @@ namespace {
       input::testing::set_input_task_sink({});
       input::terminate_gamepads();
       input::testing::set_platform_input({});
+      EXPECT_FALSE(input::backend_initialized());
       context_ = nullptr;
       runtime_ = nullptr;
       config::input = std::move(original_input_);

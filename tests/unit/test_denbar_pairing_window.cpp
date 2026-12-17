@@ -14,6 +14,7 @@
 #include <iterator>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 // lib includes
 #include <boost/algorithm/string/predicate.hpp>
@@ -511,6 +512,18 @@ namespace {
     };
     std::ofstream(config::nvhttp.file_state) << R"({"fixture":true})";
     EXPECT_TRUE(persistent());
+#ifdef _WIN32
+    {
+      // A reader can allow writes but prevent the atomic replacement required to revoke a certificate.
+      const auto reader = CreateFileW((directory / "state.json").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      ASSERT_NE(reader, INVALID_HANDLE_VALUE);
+      const auto release = util::fail_guard([&] {
+        CloseHandle(reader);
+      });
+      EXPECT_FALSE(persistent());
+    }
+    EXPECT_TRUE(persistent());
+#endif
     config::sunshine.flags.set(config::flag::FRESH_STATE);
     EXPECT_FALSE(persistent());
     config::sunshine.flags.reset(config::flag::FRESH_STATE);
@@ -518,6 +531,25 @@ namespace {
     EXPECT_FALSE(persistent());
     std::ofstream(config::nvhttp.file_state) << R"({"root":{"named_devices":[{"name":"foreign"}]}})";
     EXPECT_FALSE(persistent());
+  }
+
+  /** @brief Reading the assigned entry must be const and never reap a process or invoke application cleanup. */
+  TEST_F(DenbarPairingWindowWire, InstanceStateObservesSelectedEntryUntilExplicitClose) {
+    const auto &catalog = std::as_const(proc::proc);
+    EXPECT_EQ(catalog.selected_app_id(), 0);
+    ASSERT_EQ(proc::proc.execute(7608024, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+    auto close = util::fail_guard([] {
+      proc::proc.terminate();
+    });
+    for (int sample = 0; sample < 2; ++sample) {
+      const auto reply = management->request("GET", "/api/denbar/instance-state", "", headers);
+      ASSERT_EQ(reply->status_code, "200 OK");
+      EXPECT_EQ(json::parse(reply->content.string()).at("appId"), "7608024");
+      EXPECT_EQ(catalog.selected_app_id(), 7608024);
+    }
+    proc::proc.terminate();
+    close.disable();
+    EXPECT_EQ(catalog.selected_app_id(), 0);
   }
 
   /** @brief Replaying one ULID cannot renew a live window or import extra control-plane fields. */
@@ -846,6 +878,19 @@ namespace {
   /** @brief A successful cryptographic exchange cannot grant trust when its state file is unwritable. */
   TEST_F(DenbarPairingWindowWire, UnwritableStateRejectsAnOtherwiseValidBox) {
     run_window(scenario_e::persistence_failure);
+  }
+
+  /** @brief A changed host identity during an open window must survive even a correct PIN exchange. */
+  TEST_F(DenbarPairingWindowWire, InstancePairingDoesNotOverwriteAReplacedHostIdentity) {
+    const auto pin = crypto::rand_alphabet(4, "0123456789");
+    const json body {{"sessionId", session_id}, {"address", "127.0.0.1"}, {"pin", pin}, {"ttlSeconds", 30}, {"entryType", "desktop"}};
+    ASSERT_EQ(management->request("POST", window_path, body.dump(), headers)->status_code, "201 Created");
+    const json external {{"root", {{"uniqueid", uuid_util::uuid_t::generate().string()}}}};
+    std::ofstream(config::nvhttp.file_state) << external;
+    ASSERT_NO_FATAL_FAILURE(exchange(pin, true, false));
+    EXPECT_EQ(nvhttp::pairing_window_status(session_id).at("status"), "failed");
+    EXPECT_TRUE(nvhttp::get_all_clients().empty());
+    EXPECT_TRUE(json::parse(std::ifstream(config::nvhttp.file_state)) == external);
   }
 
   /** @brief Explicitly revoking the UUID allows a different lease to open and denies the former certificate. */

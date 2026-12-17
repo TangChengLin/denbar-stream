@@ -452,7 +452,7 @@ namespace nvhttp {
     }
 
     const pt::ptree empty_root;
-    if ((replacement || revoked_uuid) && !same_client_state(persisted_client_root, std::as_const(root).get_child("root", empty_root))) {
+    if ((grant_deadline || replacement || revoked_uuid) && (root.count("root") > 1 || !same_client_state(persisted_client_root, std::as_const(root).get_child("root", empty_root)))) {
       // Refuse to replace identities written by a different instance or administrator since our last read.
       return false;
     }
@@ -1974,6 +1974,33 @@ namespace nvhttp {
 
   namespace {
     std::string application_owner;  ///< Session name captured at launch while the lifecycle mutex is held.
+    std::string media_digest;  ///< DER digest of the certificate loaded by this media process.
+
+#ifdef _WIN32
+    /**
+     * @brief Check the access and sharing required for a staged ReplaceFile without writing a probe into trust.
+     * @param path Absolute path to the existing media state file.
+     * @return Whether the file can be replaced and the directory can accept a staged file.
+     */
+    bool replaceable_state(const fs::path &path) {
+      const auto permitted = [](const fs::path &target, DWORD access, bool directory) {
+        const auto handle = CreateFileW(target.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+          return false;
+        }
+        const auto close = util::fail_guard([&] {
+          CloseHandle(handle);
+        });
+        BY_HANDLE_FILE_INFORMATION info {};
+        return GetFileInformationByHandle(handle, &info) && !bool(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+               bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == directory && (directory || !(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY));
+      };
+      const auto parent = path.parent_path();
+      ULARGE_INTEGER space {};
+      return permitted(path, GENERIC_READ | GENERIC_WRITE | DELETE, false) && permitted(parent, FILE_ADD_FILE | FILE_READ_ATTRIBUTES, true) &&
+             GetDiskFreeSpaceExW(parent.c_str(), &space, nullptr, nullptr) && space.QuadPart > 0;
+    }
+#endif
 
     /** @brief Refuse temporary, unreadable, externally changed or read-only client state. */
     bool durable_trust() {
@@ -1983,6 +2010,11 @@ namespace nvhttp {
       std::lock_guard lock {client_auth_mutex()};
       std::lock_guard file_lock {http::state_file_mutex()};
       try {
+#ifdef _WIN32
+        if (!replaceable_state(fs::absolute(config::nvhttp.file_state))) {
+          return false;
+        }
+#endif
         std::fstream file(config::nvhttp.file_state, std::ios::in | std::ios::out);
         if (!file) {
           return false;
@@ -2000,7 +2032,7 @@ namespace nvhttp {
   nlohmann::json instance_state() {
     static const auto generation = uuid_util::uuid_t::generate().string();
     std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
-    const auto app = proc::proc.running();
+    const auto app = proc::proc.selected_app_id();
     const auto slots = rtsp_stream::observations();
     const auto &apps = proc::proc.get_apps();
     const auto desktop = registered_entry(apps, pairing_entry_e::desktop);
@@ -2008,7 +2040,6 @@ namespace nvhttp {
     const bool encrypted = config::stream.lan_encryption_mode == config::ENCRYPTION_MODE_MANDATORY && config::stream.wan_encryption_mode == config::ENCRYPTION_MODE_MANDATORY;
     nlohmann::json result {
       {"status", true},
-      {"hostId", http::unique_id},
       {"generation", generation},
       {"httpPort", net::map_port(PORT_HTTP)},
       {"httpsPort", net::map_port(PORT_HTTPS)},
@@ -2018,11 +2049,17 @@ namespace nvhttp {
       {"appId", std::to_string(app)},
       {"appOwner", app ? application_owner : ""},
       {"inputReady", config::input.keyboard && config::input.mouse},
+      {"inputInitialized", input::backend_initialized()},
       {"inputsIdle", input::retained_inputs_idle()},
       {"idle", slots.empty() && denbar::session_gate().state() == denbar::admission_state_e::idle},
       {"connected", false},
       {"streams", slots.size()},
     };
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      result["hostId"] = http::unique_id;
+      result["mediaSha256"] = media_digest;
+    }
     if (slots.size() == 1) {
       const auto &slot = slots.front();
       result["connected"] = slot.connected;
@@ -2545,8 +2582,10 @@ namespace nvhttp {
   }
 
   void setup(const std::string &pkey, const std::string &cert) {
+    std::lock_guard lock {client_auth_mutex()};
     conf_intern.pkey = pkey;
     conf_intern.servercert = cert;
+    media_digest = certificate_sha256(crypto::x509(cert).get());
   }
 
   /**

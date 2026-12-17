@@ -10,6 +10,7 @@ extern "C" {
 
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <cmath>
@@ -167,6 +168,7 @@ namespace input {
   static std::array<bool, BUTTON_X2 + 1> mouse_press {};  ///< Client button states indexed by one-based Moonlight button IDs.
 
   static platf::input_t platf_input;
+  static std::atomic_bool platform_initialized {};  ///< Publish readiness without sharing mutable input handles.
 #ifdef SUNSHINE_TESTS
   /**
    * @brief Recorder that unit tests install in place of the platform keyboard.
@@ -2344,6 +2346,10 @@ namespace input {
     }
   }
 
+  bool backend_initialized() {
+    return platform_initialized.load();
+  }
+
   bool retained_inputs_idle() {
     auto &state = retained_input_state();
     std::lock_guard lock {state.mutex};
@@ -2406,6 +2412,7 @@ namespace input {
      * @brief Destroy the input subsystem deinitializer.
      */
     ~deinit_t() override {
+      platform_initialized.store(false);
       retained_input_map_t inputs;
       {
         auto &state = retained_input_state();
@@ -2422,6 +2429,7 @@ namespace input {
    */
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init() {
     platf_input = platf::input();
+    platform_initialized.store(static_cast<bool>(platf_input));
 
     return std::make_unique<deinit_t>();
   }
@@ -2493,6 +2501,7 @@ namespace input {
     void set_platform_input(platf::input_t input) {
       terminate_gamepads();
       platf_input = std::move(input);
+      platform_initialized.store(static_cast<bool>(platf_input));
       gamepadMask.reset();
     }
 

@@ -118,6 +118,14 @@ namespace proc {
      */
     int running();
 
+    /**
+     * @brief Inspect the selected entry under the session lifecycle lock without reaping a child or running cleanup.
+     * @return The selected ID until termination completes, or zero if no entry is held.
+     */
+    int selected_app_id() const {
+      return _app_id > 0 ? _app_id : 0;
+    }
+
     ~proc_t();
 
     /**
@@ -176,7 +184,7 @@ namespace proc {
 #endif
 
   private:
-    int _app_id;
+    int _app_id {};  ///< Selected entry, cleared by termination.
 
     boost::process::v1::environment _env;
     std::vector<ctx_t> _apps;

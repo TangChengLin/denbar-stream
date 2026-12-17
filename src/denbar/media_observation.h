@@ -23,6 +23,7 @@ namespace denbar {
 
 namespace stream {
   struct session_t;
+
   namespace session {
     /** @brief Collect one live session without taking its transport ownership. */
     denbar::transport_t observe(const session_t &session);
@@ -35,6 +36,8 @@ namespace rtsp_stream {
 }  // namespace rtsp_stream
 
 namespace input {
+  /** @brief True only after the platform input backend has actually initialized. */
+  bool backend_initialized();
   /** @brief True when paused input sessions and their queued destruction tasks are both absent. */
   bool retained_inputs_idle();
 }  // namespace input

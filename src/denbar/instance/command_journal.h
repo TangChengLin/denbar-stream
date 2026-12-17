@@ -1,0 +1,64 @@
+/**
+ * @file src/denbar/instance/command_journal.h
+ * @brief Exclusive Windows instance command receipt and recovery journal.
+ */
+#pragma once
+
+// standard includes
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+// lib includes
+#include <nlohmann/json.hpp>
+#include <sqlite3.h>
+
+namespace denbar::instance {
+  using json = nlohmann::json;  ///< JSON objects at protocol and storage boundaries.
+  using receipt_t = std::function<void(const json &)>;  ///< Emit only the v1 acknowledgement payload.
+  using executor_t = std::function<std::string(bool)>;  ///< Reconcile when true, execute once when false. Empty reason means success.
+
+  /** @brief Single-owner command ledger. Only its serial control worker may dispatch commands. */
+  class command_journal_t {
+  public:
+    /**
+     * @brief Acquire the protected database, failing closed on missing or malformed state.
+     * @param path Dedicated instance database outside the media configuration.
+     * @param key Separately provisioned 32-byte secret for comparing redeliveries without storing PINs.
+     * @param provision Create an empty database only during explicit initial enrollment.
+     */
+    command_journal_t(const std::filesystem::path &path, std::string key, bool provision = false);
+
+    /**
+     * @brief Persist the business command before acknowledgement and save its result before transmission.
+     * @param message Validated v1 command with normalized known payload fields.
+     * @param acknowledge Send the receipt immediately after committing the command.
+     * @param execute Reconcile unfinished commands without repeating their side effects.
+     * @return Result payload, including the original result on redelivery.
+     */
+    json dispatch(const json &message, const receipt_t &acknowledge, const executor_t &execute);
+
+    /** @brief Return the latest completed command in completion order for the next hello. */
+    std::string last_completed() const;
+
+    /** @brief Read the non-secret active lease checkpoint, or null before the first window. */
+    json checkpoint() const;
+
+    /**
+     * @brief Commit a non-secret lease checkpoint before any external effect.
+     * @param state Allowlisted correlation and progress fields only.
+     */
+    void checkpoint(const json &state);
+
+  private:
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db_ {nullptr, sqlite3_close};  ///< Exclusively locked database.
+    std::string key_;  ///< HMAC key held only in the instance process.
+
+    /** @brief Execute a parameterized statement returning at most one text cell. */
+    std::optional<std::string> sql(const char *statement, std::initializer_list<std::string> values = {}) const;
+    /** @brief Authenticate a canonical command payload independently of the transport envelope. */
+    std::string mac(const std::string &value) const;
+  };
+}  // namespace denbar::instance

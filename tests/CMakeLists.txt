@@ -262,6 +262,23 @@ set(TEST_LINK_LIBRARIES
     ${PLATFORM_LIBRARIES}
 )
 
+if(WIN32)
+    # The media packaging target searches only for DLLs. Link the UCRT64 import archive here.
+    set(_test_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+    set(CMAKE_FIND_LIBRARY_SUFFIXES ".dll.a" ".a" ".lib")
+    find_package(SQLite3 REQUIRED)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES "${_test_library_suffixes}")
+    target_sources(${PROJECT_NAME} PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/denbar/instance/command_journal.cpp
+        ${CMAKE_SOURCE_DIR}/src/denbar/instance/protocol.cpp
+        ${CMAKE_SOURCE_DIR}/src/denbar/instance/local_media_client.cpp)
+    if(TARGET SQLite3::SQLite3)
+        list(APPEND TEST_LINK_LIBRARIES SQLite3::SQLite3)
+    else()
+        list(APPEND TEST_LINK_LIBRARIES SQLite::SQLite3)
+    endif()
+endif()
+
 if(SUNSHINE_ENABLE_TRAY AND (WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     list(APPEND TEST_LINK_LIBRARIES
             sunshine_tray_test_helpers)

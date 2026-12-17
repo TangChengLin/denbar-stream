@@ -11,10 +11,14 @@
   #include <fstream>
   #include <vector>
 
+  // lib includes
+  #include <sqlite3.h>
+
   // local includes
   #include "src/crypto.h"
   #include "src/denbar/instance/command_journal.h"
   #include "src/denbar/instance/local_media_client.h"
+  #include "src/denbar/instance/residue.h"
   #include "src/uuid.h"
 
 namespace {
@@ -236,6 +240,99 @@ namespace {
     std::ofstream(database, std::ios::trunc) << "corrupt";
     EXPECT_THROW(command_journal_t(database, key), std::runtime_error);
     EXPECT_TRUE(calls.empty());
+  }
+
+  /** @brief Preserve unknown files and refuse empty, missing, nonlocal or ambiguous scratch policy. */
+  TEST_F(DenbarInstance, ResidueChecksNeverDeleteOrTraverseUntrustedLocations) {
+    const auto one = root / "one";
+    const auto two = root / "two";
+    const auto utf8 = [](const fs::path &path) {
+      const auto bytes = fs::absolute(path).u8string();
+      return std::string(bytes.begin(), bytes.end());
+    };
+    const auto directories = json::array({utf8(one), utf8(two)});
+    EXPECT_FALSE(residue_free(nullptr));
+    EXPECT_FALSE(residue_free(json::array()));
+    EXPECT_FALSE(residue_free(directories));
+    ASSERT_TRUE(fs::create_directory(one));
+    ASSERT_TRUE(fs::create_directory(two));
+    EXPECT_TRUE(residue_free(directories));
+    EXPECT_FALSE(residue_free(json::array({utf8(one), utf8(one)})));
+    EXPECT_FALSE(residue_free(json::array({utf8(one), 1})));
+    EXPECT_FALSE(residue_free(json::array({"relative"})));
+    EXPECT_FALSE(residue_free(json::array({"//server/share"})));
+    EXPECT_FALSE(residue_free(json::array({utf8(one / ".." / "two")})));
+    EXPECT_FALSE(residue_free(json::array({utf8(one) + "."})));
+    EXPECT_FALSE(residue_free(json::array({utf8(one) + '\0' + "ignored"})));
+    std::ofstream(two / "preserve.bin") << "unknown";
+    EXPECT_FALSE(residue_free(directories));
+    EXPECT_FALSE(residue_free(json::array({utf8(two / "preserve.bin")})));
+    EXPECT_EQ(fs::file_size(two / "preserve.bin"), 7u);
+  }
+
+  /** @brief Reject incomplete pinned identities before any socket can be created. */
+  TEST_F(DenbarInstance, InvalidManagementIdentitiesDoNotCreateRequests) {
+    const auto leaf = std::string(64, 'A');
+    EXPECT_THROW(loopback("invalid", "fixture", key), std::invalid_argument);
+    EXPECT_THROW(loopback(leaf, "", key), std::invalid_argument);
+    EXPECT_THROW(loopback(leaf, "fixture:user", key), std::invalid_argument);
+    EXPECT_THROW(loopback(leaf, "fixture", ""), std::invalid_argument);
+    EXPECT_TRUE(loopback(leaf, "fixture", key));
+  }
+
+  /** @brief Invalid IDs, roles, CSRF and TTL values must never reach a mutation. */
+  TEST_F(DenbarInstance, ManagementBodiesRejectInvalidFieldsAndUnknownSnapshots) {
+    std::string token = "synthetic";
+    local_media_client_t media([&](const auto &method, const auto &path, const json &, const auto &) {
+      calls.emplace_back(method);
+      EXPECT_EQ(method, "GET");
+      if (path == "/api/csrf-token") {
+        return reply_t {200, {{"csrf_token", token}}};
+      }
+      return reply_t {200, {{"status", false}, {"named_certs", json::array()}}};
+    });
+    const auto open = [&](const std::string &address, const std::string &code, const std::string &role, int ttl) {
+      return media.open(session, address, code, role, [=] {
+        return ttl;
+      });
+    };
+    EXPECT_THROW(media.window(session + "&extra=1"), std::invalid_argument);
+    EXPECT_THROW(media.close(""), std::invalid_argument);
+    EXPECT_THROW(media.unpair(""), std::invalid_argument);
+    EXPECT_THROW(open("0.0.0.0", pin, "game", 2), std::invalid_argument);
+    EXPECT_THROW(open("192.0.2.2", pin.substr(1), "desktop", 2), std::invalid_argument);
+    EXPECT_THROW(open("192.0.2.2", pin, "", 2), std::invalid_argument);
+    EXPECT_TRUE(calls.empty());
+    EXPECT_THROW(open("192.0.2.2", pin, "game", 121), std::invalid_argument);
+    EXPECT_THROW(open("192.0.2.2", pin, "desktop", 0), std::invalid_argument);
+    token.push_back('\n');
+    EXPECT_THROW(media.close(session), std::runtime_error);
+    token = std::string("a\0b", 3);
+    EXPECT_THROW(media.close_app(), std::runtime_error);
+    EXPECT_THROW(media.observe(), std::runtime_error);
+    EXPECT_THROW(media.clients(), std::runtime_error);
+    EXPECT_EQ(calls.size(), 6u);
+  }
+
+  /** @brief Both presence of a usable command and a committed single-row update are necessary. */
+  TEST_F(DenbarInstance, CannotReportSuccessForIgnoredJournalUpdates) {
+    sqlite3 *db {};
+    const auto path = database.u8string();
+    ASSERT_EQ(sqlite3_open_v2(reinterpret_cast<const char *>(path.c_str()), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    const auto code = sqlite3_exec(db,
+                                   "CREATE TRIGGER a BEFORE UPDATE ON host BEGIN SELECT RAISE(IGNORE); END;"
+                                   "CREATE TRIGGER b BEFORE UPDATE ON commands BEGIN SELECT RAISE(IGNORE); END;",
+                                   nullptr,
+                                   nullptr,
+                                   nullptr);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    ASSERT_EQ(code, SQLITE_OK);
+    command_journal_t journal(database, key);
+    EXPECT_THROW(journal.checkpoint(json::object()), std::runtime_error);
+    EXPECT_THROW(deliver(journal), std::runtime_error);
+    EXPECT_TRUE(journal.last_completed().empty());
+    EXPECT_THROW(deliver(journal), std::runtime_error);
+    EXPECT_EQ(calls, (std::vector<std::string> {"ack", "open", "ack", "lookup"}));
   }
 }  // namespace
 #endif

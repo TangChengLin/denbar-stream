@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -20,7 +21,7 @@ namespace denbar::instance {
   using receipt_t = std::function<void(const json &)>;  ///< Emit only the v1 acknowledgement payload.
   using executor_t = std::function<std::string(bool)>;  ///< Reconcile when true, execute once when false. Empty reason means success.
 
-  /** @brief Single-owner command ledger. Only its serial control worker may dispatch commands. */
+  /** @brief One gateway dispatches commands. The lease watchdog may also read and commit checkpoints. */
   class command_journal_t {
   public:
     /**
@@ -54,10 +55,11 @@ namespace denbar::instance {
 
   private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db_ {nullptr, sqlite3_close};  ///< Exclusively locked database.
+    mutable std::mutex storage_;  ///< Guard each statement and its affected-row check, never a network callback.
     std::string key_;  ///< HMAC key held only in the instance process.
 
     /** @brief Execute a parameterized statement returning at most one text cell. */
-    std::optional<std::string> sql(const char *statement, std::initializer_list<std::string> values = {}) const;
+    std::optional<std::string> sql(const char *statement, std::initializer_list<std::string> values = {}, bool require_change = false) const;
     /** @brief Authenticate a canonical command payload independently of the transport envelope. */
     std::string mac(const std::string &value) const;
   };

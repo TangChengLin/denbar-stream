@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -30,10 +31,11 @@ def credentials(root):
 
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=local-test",
             "-keyout", "ca.key", "-out", "gateway-ca.pem", "-addext", "basicConstraints=critical,CA:TRUE")
-    for leaf in ["gateway", "host"]:
+    for leaf in ["gateway", "host", "wrong-name"]:
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + leaf,
                 "-keyout", leaf + "-key.pem", "-out", leaf + ".csr")
-        usage = "clientAuth" if leaf == "host" else "serverAuth\nsubjectAltName=IP:127.0.0.1"
+        usage = {"host": "clientAuth", "gateway": "serverAuth\nsubjectAltName=IP:127.0.0.1",
+                 "wrong-name": "serverAuth\nsubjectAltName=DNS:other.invalid"}[leaf]
         (root / "extensions").write_text("extendedKeyUsage=" + usage + "\n", encoding="ascii")
         openssl("x509", "-req", "-days", "1", "-in", leaf + ".csr", "-CA", "gateway-ca.pem",
                 "-CAkey", "ca.key", "-CAcreateserial", "-extfile", "extensions", "-out", leaf + ".pem")
@@ -42,6 +44,24 @@ def credentials(root):
     context.load_verify_locations(root / "gateway-ca.pem")
     context.verify_mode = ssl.CERT_REQUIRED
     return context
+
+
+def verify_server_name(root, binary, listener):
+    """A CA-signed certificate for a different host must not receive an upgrade or identity inventory."""
+    mismatch = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    mismatch.load_cert_chain(root / "wrong-name.pem", root / "wrong-name-key.pem")
+    process = subprocess.Popen([binary], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        raw, _ = listener.accept()
+        raw.settimeout(5)
+        try:
+            with mismatch.wrap_socket(raw, server_side=True):
+                raise RuntimeError("invalid server name accepted")
+        except ssl.SSLError as error:
+            require("ALERT" in str(error.reason), "missing TLS rejection")
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
 def upgrade(client):
@@ -84,6 +104,19 @@ def send(client, frame):
     client.sendall(header + data)
 
 
+def new_id():
+    """Use a fresh, schema-valid outer ULID for each simulated delivery."""
+    return "01J" + secrets.token_hex(12).upper()[:23]
+
+
+def reply(client, request, frames):
+    """Correlate only the actual hello or ping on this connection."""
+    response = {"v": 1, "id": new_id(), "type": request["type"] + ".result",
+                "ts": int(time.time() * 1000), "payload": {}, "re": request["id"], "code": 0, "msg": ""}
+    send(client, response)
+    frames.append(response)
+
+
 def check_schema(archive, frames):
     """Validate the captured wire and published examples using the checkout's AJV 2020 validator."""
     with ZipFile(archive) as bundle:
@@ -118,15 +151,9 @@ def exercise(root, binary, listener, context, frames, command, restart):
             previous = hello["payload"].get("lastCompletedCommandId")
             require(previous == (command["payload"]["commandId"] if restart else None), "completion recovery")
 
-            def reply(request):
-                response = {"v": 1, "id": "01J" + secrets.token_hex(12).upper()[:23],
-                            "type": request["type"] + ".result", "ts": int(time.time() * 1000),
-                            "payload": {}, "re": request["id"], "code": 0, "msg": ""}
-                send(client, response)
-                frames.append(response)
-
-            reply(hello)
+            reply(client, hello, frames)
             results = []
+            receipts = []
             pings = []
             health = []
             start = time.monotonic()
@@ -137,7 +164,7 @@ def exercise(root, binary, listener, context, frames, command, restart):
                 kind = frame["type"]
                 elapsed = time.monotonic() - start
                 if kind == "ping":
-                    reply(frame)
+                    reply(client, frame, frames)
                     pings.append(elapsed)
                 elif kind == "health":
                     health.append(elapsed)
@@ -148,20 +175,23 @@ def exercise(root, binary, listener, context, frames, command, restart):
                 elif kind == "cmd.ack":
                     require(sent is not None and elapsed - sent < 5, "late or unexpected receipt")
                     require(frame["payload"]["commandId"] == command["payload"]["commandId"], "ack correlation")
+                    receipts.append(elapsed - sent)
                     sent = None
                 elif kind == "cmd.result":
-                    require(sent is None and frame["payload"]["reason"] == "capability_unavailable", "unsafe acceptance")
+                    require(sent is None and len(receipts) == len(results) + 1 and frame["payload"]["success"] is False
+                            and frame["payload"]["reason"] == "capability_unavailable", "unsafe acceptance")
                     results.append(frame["payload"])
                 else:
                     raise RuntimeError("unpublished message")
                 if health and len(results) < 2 and sent is None and kind != "cmd.ack":
-                    command["id"] = "01J" + secrets.token_hex(12).upper()[:23]
+                    command["id"] = new_id()
                     send(client, command)
                     frames.append(dict(command))
                     sent = elapsed
                 if len(results) == 2 and (restart or (len(health) >= 2 and elapsed - health[1] > 16)):
                     break
-            require(len(results) == 2 and results[0] == results[1], "result replay")
+            require(len(results) == len(receipts) == 2 and results[0] == results[1], "result replay")
+            print(f"Receipt maximum {max(receipts) * 1000:.0f} ms, restart={restart}")
             if not restart:
                 require(len(health) == 2 and 4.5 < health[1] - health[0] < 6.5, "health cadence")
                 require(len(pings) >= 20 and all(0.7 < b - a < 1.6 for a, b in zip(pings, pings[1:])), "ping cadence")
@@ -171,6 +201,77 @@ def exercise(root, binary, listener, context, frames, command, restart):
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def reconnect(root, binary, listener, context, frames, prepare):
+    """Exercise real reconnect after a command before hello and after an unobserved result."""
+    previous = prepare["payload"]["commandId"]
+    recycle = {"commandId": new_id(), "sessionId": prepare["payload"]["sessionId"]}
+    restore = {"commandId": new_id()}
+    process = subprocess.Popen([binary], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for attempt in range(3):
+            raw, _ = listener.accept()
+            raw.settimeout(7)
+            with context.wrap_socket(raw, server_side=True) as client:
+                upgrade(client)
+                hello = receive(client)
+                frames.append(hello)
+                require(hello["type"] == "hello" and hello["payload"]["lastCompletedCommandId"] == previous,
+                        "incorrect recovery after transport loss")
+
+                def deliver(kind, payload):
+                    frame = {"v": 1, "id": new_id(), "ts": int(time.time() * 1000),
+                             "type": kind, "payload": payload}
+                    send(client, frame)
+                    frames.append(frame)
+
+                def expect(kind, command_id, reason=None):
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        frame = receive(client)
+                        frames.append(frame)
+                        if frame["type"] == "ping":
+                            reply(client, frame, frames)
+                        elif frame["type"] not in ("health", "event"):
+                            expected = {"commandId": command_id}
+                            if reason is not None:
+                                expected.update(success=False, reason=reason)
+                            require(frame["type"] == kind and frame["payload"] == expected,
+                                    "unexpected receipt, result or side effect")
+                            return
+                    raise RuntimeError("command timeout")
+
+                if attempt == 0:
+                    deliver("cmd.recycle", recycle)
+                    try:
+                        require(not client.recv(1), "command accepted before registration")
+                    except (ConnectionResetError, ssl.SSLEOFError):
+                        pass
+                    continue
+                reply(client, hello, frames)
+                deliver("cmd.recycle", recycle)
+                expect("cmd.ack", recycle["commandId"])
+                if attempt == 1:
+                    # Drop the connection before reading the result. The next hello must carry this command.
+                    previous = recycle["commandId"]
+                    continue
+                expect("cmd.result", previous, "capability_unavailable")
+                deliver("cmd.recycle", dict(recycle, sessionId=new_id()))
+                expect("cmd.result", previous, "command_conflict")
+                deliver("cmd.restore", restore)
+                expect("cmd.ack", restore["commandId"])
+                expect("cmd.result", restore["commandId"], "unsupported_command")
+    finally:
+        process.terminate()
+        out, error = process.communicate(timeout=10)
+    require(not out and not error, "unexpected gateway logging")
+    with sqlite3.connect((root / "commands.db").as_uri() + "?mode=ro", uri=True) as journal:
+        rows = journal.execute("SELECT kind,completed FROM commands ORDER BY completed").fetchall()
+        require(rows == [("cmd.prepare", 1), ("cmd.recycle", 2), ("cmd.restore", 3)], "duplicate ledger effect")
+        require(journal.execute("SELECT state FROM host").fetchone() == ("null",), "unexpected lease")
+    journal.close()
+    print("Reconnect OK: two reconnects, early command rejected, result recovered, conflict and restore denied")
 
 
 def main():
@@ -183,12 +284,21 @@ def main():
         listener.listen()
         listener.settimeout(12)
         url = f"wss://127.0.0.1:{listener.getsockname()[1]}/ws/instance"
+        for invalid in [{"gateway": {"boxUrl": url}}, {"gateway": {"instanceUrl": url.replace("wss:", "ws:")}}]:
+            (root / "role.json").write_text(json.dumps(invalid))
+            rejected = subprocess.run([binary, "--check-role"], cwd=root, capture_output=True, timeout=5)
+            require(rejected.returncode == 1 and not rejected.stdout, "invalid role accepted")
         (root / "role.json").write_text(json.dumps({"gateway": {"instanceUrl": url}}))
         subprocess.run([binary, "--check-role"], cwd=root, check=True)
+        require(not (root / "commands.db").exists(), "preflight has side effects")
         subprocess.run([binary, "--enroll"], cwd=root, check=True)
+        repeated = subprocess.run([binary, "--enroll"], cwd=root, capture_output=True, timeout=5)
+        require(repeated.returncode == 1, "journal overwritten")
         (root / "instance.json").write_text(json.dumps({"assetId": "fixture", "gpuModel": "simulation",
             "privateIp": "192.0.2.1", "desktopVersion": "synthetic"}))
         context = credentials(root)
+        verify_server_name(root, binary, listener)
+        print("Preflight OK, repeat enrollment and wrong TLS server name rejected")
         command = {"v": 1, "type": "cmd.prepare", "ts": int(time.time() * 1000),
                    "payload": {"commandId": "01J00000000000000000000001", "sessionId": "01J00000000000000000000002",
                                "gameId": "LAB_DESKTOP", "pin": "0" + str(secrets.randbelow(1000)).zfill(3)}}
@@ -196,6 +306,7 @@ def main():
         for restart in [False, True]:
             exercise(root, binary, listener, context, frames, command, restart)
         print("mTLS WSS OK: 2 process starts, 4 receipts, durable rejection without negotiated capability")
+        reconnect(root, binary, listener, context, frames, command)
         if len(sys.argv) == 3:
             check_schema(sys.argv[2], frames)
 

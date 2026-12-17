@@ -13,7 +13,8 @@
 #include <openssl/hmac.h>
 
 namespace denbar::instance {
-  std::optional<std::string> command_journal_t::sql(const char *statement, std::initializer_list<std::string> values) const {
+  std::optional<std::string> command_journal_t::sql(const char *statement, std::initializer_list<std::string> values, bool require_change) const {
+    std::lock_guard guard(storage_);
     sqlite3_stmt *raw = nullptr;
     if (sqlite3_prepare_v2(db_.get(), statement, -1, &raw, nullptr) != SQLITE_OK) {
       throw std::runtime_error("journal statement unavailable");
@@ -33,7 +34,7 @@ namespace denbar::instance {
       }
       status = sqlite3_step(raw);
     }
-    if (status != SQLITE_DONE) {
+    if (status != SQLITE_DONE || (require_change && sqlite3_changes(db_.get()) != 1)) {
       throw std::runtime_error("journal unavailable or busy");
     }
     return result;
@@ -65,7 +66,7 @@ namespace denbar::instance {
     if (provision) {
       sql("CREATE TABLE commands(id TEXT PRIMARY KEY, kind TEXT NOT NULL, session TEXT NOT NULL, tag TEXT NOT NULL, result TEXT, completed INTEGER UNIQUE)");
       sql("CREATE TABLE host(singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL, state TEXT NOT NULL)");
-      sql("INSERT INTO host VALUES(1,?,'null')", {mac("denbar-instance-v1")});
+      sql("INSERT INTO host VALUES(1,?,'null')", {mac("denbar-instance-v1")}, true);
     }
     if (sql("PRAGMA quick_check") != "ok" || sql("SELECT token FROM host") != mac("denbar-instance-v1")) {
       throw std::runtime_error("unrecognized instance journal");
@@ -84,10 +85,7 @@ namespace denbar::instance {
   }
 
   void command_journal_t::checkpoint(const json &state) {
-    sql("UPDATE host SET state=? WHERE singleton=1", {state.dump()});
-    if (sqlite3_changes(db_.get()) != 1) {
-      throw std::runtime_error("missing host checkpoint");
-    }
+    sql("UPDATE host SET state=? WHERE singleton=1", {state.dump()}, true);
   }
 
   json command_journal_t::dispatch(const json &message, const receipt_t &acknowledge, const executor_t &execute) {
@@ -102,7 +100,7 @@ namespace denbar::instance {
     }
     // An interrupted INSERT is either durable or invisible. An interrupted HTTP POST is never repeated.
     if (!seen) {
-      sql("INSERT INTO commands(id,kind,session,tag) VALUES(?,?,?,?)", {id, kind, session, tag});
+      sql("INSERT INTO commands(id,kind,session,tag) VALUES(?,?,?,?)", {id, kind, session, tag}, true);
     }
     acknowledge({{"commandId", id}});
     if (const auto cached = sql("SELECT result FROM commands WHERE id=?", {id})) {
@@ -114,10 +112,7 @@ namespace denbar::instance {
     if (!reason.empty()) {
       result["reason"] = reason;
     }
-    sql("UPDATE commands SET result=?, completed=(SELECT COALESCE(MAX(completed),0)+1 FROM commands) WHERE id=? AND result IS NULL", {result.dump(), id});
-    if (sqlite3_changes(db_.get()) != 1) {
-      throw std::runtime_error("command completion not durable");
-    }
+    sql("UPDATE commands SET result=?, completed=(SELECT COALESCE(MAX(completed),0)+1 FROM commands) WHERE id=? AND result IS NULL", {result.dump(), id}, true);
     return result;
   }
 }  // namespace denbar::instance

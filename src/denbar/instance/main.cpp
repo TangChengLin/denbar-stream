@@ -5,9 +5,11 @@
 // local includes
 #include "gateway.h"
 #include "lease.h"
+#include "residue.h"
 #include "windows_probe.h"
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
@@ -19,6 +21,11 @@
 // lib includes
 #include <openssl/rand.h>
 #include <windows.h>
+
+#ifdef DENBAR_LAB_GAME
+  // local includes
+  #include "../launcher/broker.h"
+#endif
 
 namespace denbar::instance {
   namespace {
@@ -35,6 +42,14 @@ namespace denbar::instance {
 #endif
     }
 
+#ifdef DENBAR_TEST_PEER
+    /** @brief Even a leftover journal in the test directory grants no access to an installed media service. */
+    request_t management(const json &) {
+      return [](const std::string &, const std::string &, const json &, const std::string &) -> reply_t {
+        throw std::runtime_error("test peer cannot access installed credentials");
+      };
+    }
+#else
     /** @brief Resolve a UTF-8 path only from the protected local deployment. */
     fs::path deployment_path(const json &deployment, const char *field) {
       const auto bytes = deployment.at(field).get<std::string>();
@@ -49,6 +64,7 @@ namespace denbar::instance {
         return loopback(settings.at("managementSha256"), account.at("username"), account.at("password"))(method, target, body, token);
       };
     }
+#endif
 
     /** @brief Create a secret once in a protected, pre-provisioned directory, or load the existing one. */
     std::string journal_key(bool provision) {
@@ -58,9 +74,13 @@ namespace denbar::instance {
         if (fs::exists(directory() / "commands.db") || RAND_bytes(reinterpret_cast<unsigned char *>(key.data()), key.size()) != 1) {
           throw std::runtime_error("cannot enroll instance");
         }
-        std::unique_ptr<void, decltype(&CloseHandle)> file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr), CloseHandle);
+        const auto raw = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) {
+          throw std::runtime_error("cannot create instance key");
+        }
+        std::unique_ptr<void, decltype(&CloseHandle)> file(raw, CloseHandle);
         DWORD written {};
-        if (file.get() == INVALID_HANDLE_VALUE || !WriteFile(file.get(), key.data(), key.size(), &written, nullptr) || written != key.size() || !FlushFileBuffers(file.get())) {
+        if (!WriteFile(file.get(), key.data(), key.size(), &written, nullptr) || written != key.size() || !FlushFileBuffers(file.get())) {
           throw std::runtime_error("cannot protect instance key");
         }
       } else {
@@ -77,6 +97,7 @@ namespace denbar::instance {
       std::mutex lock;  ///< Protects the timestamp, evidence and telemetry.
       std::chrono::steady_clock::time_point at {};  ///< Local monotonic sample time.
       json health;  ///< No fabricated GPU data on probe failure.
+      host_t observed;  ///< Independent evidence, including residual state during cleanup.
       bool passed {};  ///< Current readiness independent of process liveness.
 
       /** @brief Refuse stale evidence even when a driver or desktop probe hangs. */
@@ -96,8 +117,9 @@ namespace denbar::instance {
     }
 
     /** @brief Keep expensive GPU, local HTTPS and capture checks off the gateway worker. */
-    void sample_host(std::stop_token stop, const json &settings, sample_t &sample) {
+    void sample_host(std::stop_token stop, const json &settings, const host_t &enrollment, sample_t &sample) {
       while (!stop.stop_requested()) {
+        auto observed = enrollment;
         json health;
         bool passed = false;
         try {
@@ -110,6 +132,7 @@ namespace denbar::instance {
           const auto gpu = gpu_sample();
           const auto deployment = read_json(program_data() / "DenbarStream" / "deployment.json");
           const auto running = media_running(deployment_path(deployment, "installRoot") / "denbar-stream.exe");
+          observed.media_running = running;
           if (!gpu.is_null()) {
             health = {{"sunshineRunning", running}, {"clientConnected", false}, {"gpuTemperatureC", gpu.at("gpuTemperatureC")}, {"gpuUtilizationPercent", gpu.at("gpuUtilizationPercent")}};
           }
@@ -117,19 +140,28 @@ namespace denbar::instance {
             local_media_client_t media(management(settings));
             const auto state = media.observe();
             health["clientConnected"] = state.at("connected").get<bool>();
-            passed = state.at("hostId") == settings.at("hostId") && state.at("encrypted") == true && state.at("idle") == true && state.at("persistent") == true &&
-                     state.at("desktop") == true && state.at("inputReady") == true && state.at("inputsIdle") == true &&
-                     state.at("appId") == "0" && state.at("pairingIdle") == true && media.clients().empty() &&
-                     gpu.at("gpuModel") == settings.at("gpuModel") && console_ready(settings.at("userSid"));
+            observed.telemetry = gpu.at("gpuModel") == settings.at("gpuModel") && has_address(observed.address);
+            observed.input_ready = state.at("inputReady") == true && state.at("inputInitialized") == true;
+            observed.clean = residue_free(settings.value("residueRoots", json(nullptr)));
+            const auto digest = fingerprint(observed.certificate);
+            const bool available = observed.telemetry && observed.input_ready && observed.clean &&
+                                   !digest.empty() && state.at("mediaSha256") == digest && state.at("httpPort") == observed.http_port && state.at("httpsPort") == observed.https_port &&
+                                   state.at("hostId") == settings.at("hostId") && state.at("encrypted") == true && state.at("idle") == true && state.at("persistent") == true &&
+                                   state.at("desktop") == true && state.at("inputsIdle") == true && state.at("connected") == false &&
+                                   state.at("appId") == "0" && state.at("streams") == 0 && state.at("pairingIdle") == true && media.clients().empty();
+            observed.captured = available && console_ready(settings.at("userSid"));
+            passed = observed.captured;
           }
 #endif
         } catch (const std::exception &) {
           // An unreadable active stream is unknown, not a confirmed disconnect.
           health = nullptr;
+          observed = enrollment;
         }
         {
           std::lock_guard guard(sample.lock);
           sample.health = std::move(health);
+          sample.observed = std::move(observed);
           sample.passed = passed;
           sample.at = std::chrono::steady_clock::now();
         }
@@ -160,30 +192,71 @@ namespace denbar::instance {
         throw std::invalid_argument("invalid host inventory");
       }
       inventory["games"] = json::array({{{"gameId", "LAB_DESKTOP"}, {"version", settings.at("desktopVersion")}}});
+      std::string version;
+#ifdef DENBAR_LAB_GAME
+      const auto sid = settings.at("userSid").get<std::string>();
+      auto games = windows_game(sid);
+      version = installed_game(sid);
+      if (!version.empty()) {
+        inventory["games"].push_back({{"gameId", "LAB_GAME_01"}, {"version", version}});
+      }
+#endif
       sample_t sample;
       // No v1 field can switch this authority on. Only a separately agreed lab adapter may negotiate it.
       lab_t authority;
       local_media_client_t media(management(settings));
-      const auto boot = new_id();
+      const host_t enrollment {settings.at("assetId"), new_id(), settings.value("hostId", ""), settings.at("privateIp"), settings.value("mediaSha256", ""), settings.value("boxSource", ""), settings.value("tester", ""), settings.at("desktopVersion"), version};
       lease_t lease(journal, media, authority, [&] {
         std::lock_guard guard(sample.lock);
-        const bool ready = sample.fresh() && sample.passed;
-        return host_t {settings.at("assetId"), boot, settings.at("hostId"), settings.at("privateIp"), settings.at("mediaSha256"),
-                       settings.at("boxSource"), settings.at("tester"), settings.at("desktopVersion"), "", ready, ready, ready, ready, false};
+        return sample.fresh() ? sample.observed : enrollment;
       });
+#ifdef DENBAR_LAB_GAME
+      lease.attach_game(games);
+#endif
       std::jthread worker([&](std::stop_token token) {
-        sample_host(token, settings, sample);
+        sample_host(token, settings, enrollment, sample);
       });
+      // Keep the lease clock running during DNS, TLS, registration and reconnect backoff.
+      std::mutex policy;
+      std::atomic_bool eligible {lease.available()};
+      std::chrono::steady_clock::time_point last_sample {};
+      bool attested = false;
+      std::jthread watchdog([&](std::stop_token token) {
+        while (!token.stop_requested()) {
+          auto interval = 250ms;
+          {
+            std::lock_guard guard(policy);
+            std::chrono::steady_clock::time_point at;
+            {
+              std::lock_guard snapshot(sample.lock);
+              at = sample.at;
+            }
+            if (authority.negotiated && at != last_sample) {
+              last_sample = at;
+              attested = lease.announce();
+            }
+            if (!lease.available() && !lease.poll()) {
+              interval = 1000ms;
+            }
+            eligible.store(lease.available() && (!authority.negotiated || attested));
+          }
+          pause(token, interval);
+        }
+      });
+      const auto check = [&] {
+        std::lock_guard guard(sample.lock);
+        return sample.fresh() && sample.passed && eligible.load();
+      };
       connection_t connection {root, host, port, inventory, [&] {
                                  std::lock_guard guard(sample.lock);
                                  return sample.fresh() ? sample.health : json(nullptr);
                                },
-                               [&] {
-                                 std::lock_guard guard(sample.lock);
-                                 return sample.fresh() && sample.passed && journal.checkpoint().is_null();
-                               },
+                               check,
                                [&](const json &frame, bool replay) {
-                                 return lease.execute(frame, replay);
+                                 std::lock_guard guard(policy);
+                                 const auto reason = lease.execute(frame, replay);
+                                 eligible.store(lease.available() && (!authority.negotiated || attested));
+                                 return reason;
                                }};
       std::mt19937 rng(std::random_device {}());
       int delay = 1;
@@ -194,10 +267,20 @@ namespace denbar::instance {
         } catch (const std::exception &) {
           // Neither wire payloads nor exception text may cross the service logging boundary.
         }
+        {
+          std::lock_guard guard(policy);
+          if (authority.negotiated) {
+            lease.disconnected();
+          }
+          eligible.store(lease.available());
+          attested = false;
+          last_sample = {};
+        }
         if (registered) {
           delay = 1;
         }
-        pause(stop, std::chrono::milliseconds(std::uniform_int_distribution<int>(delay * 900, std::min(30000, delay * 1100))(rng)));
+        const auto wait = std::chrono::milliseconds(std::uniform_int_distribution<int>(delay * 900, std::min(30000, delay * 1100))(rng));
+        pause(stop, wait);
         delay = std::min(delay * 2, 30);
       }
     }

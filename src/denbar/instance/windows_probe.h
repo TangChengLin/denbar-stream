@@ -18,6 +18,8 @@ namespace denbar::instance {
   bool console_ready(const std::string &sid);
   /** @brief Return true only for the actual managed media executable at the expected path. */
   bool media_running(const std::filesystem::path &image);
+  /** @brief Check the enrolled address against preferred IPv4 addresses of active local adapters. */
+  bool has_address(const std::string &ip);
   /** @brief Read NVIDIA GPU identity, degrees Celsius and utilization, or null on any error. */
   json gpu_sample();
 }  // namespace denbar::instance

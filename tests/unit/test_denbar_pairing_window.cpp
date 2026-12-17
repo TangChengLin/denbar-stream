@@ -28,7 +28,9 @@
   #include <windows.h>
 
   // local includes
-  #include <src/denbar/instance/local_media_client.h>
+  #include <src/denbar/instance/lease.h>
+  #include <src/input.h>
+  #include <src/platform/virtualhid_input.h>
 #endif
 
 // local includes
@@ -214,7 +216,7 @@ namespace {
       if (owns_directory) {
         std::filesystem::remove(launcher);
         std::filesystem::remove(launcher.parent_path());
-        for (const auto *name : {"host.pem", "host-key.pem", "box.pem", "box-key.pem", "state.json", "apps.json"}) {
+        for (const auto *name : {"host.pem", "host-key.pem", "box.pem", "box-key.pem", "state.json", "apps.json", "instance.db"}) {
           std::filesystem::remove(directory / name);
         }
         std::filesystem::remove(directory);
@@ -442,6 +444,135 @@ namespace {
   };
 
 #ifdef _WIN32
+  /** @brief Send the very same preparation through the journal and real management sockets before and after restart. */
+  TEST_F(DenbarPairingWindowWire, InstanceReplayAcrossRestartOpensOneRealWindowThenDeniesOldClient) {
+    using namespace denbar::instance;
+    auto platform = platf::input();
+    ASSERT_TRUE(platform);
+    platf::virtualhid::get_input_context(platform) = platf::virtualhid::input_context_t {lvh::BackendKind::fake};
+    input::testing::set_platform_input(std::move(platform));
+    const auto reset_input = util::fail_guard([] {
+      input::testing::set_platform_input({});
+    });
+    std::ofstream(config::nvhttp.file_state) << R"({"fixture":true})";
+    config::stream.lan_encryption_mode = config::ENCRYPTION_MODE_MANDATORY;
+    config::stream.wan_encryption_mode = config::ENCRYPTION_MODE_MANDATORY;
+    std::ifstream input(config::nvhttp.cert);
+    const std::string pem {std::istreambuf_iterator<char>(input), {}};
+    const auto transport = test_loopback(::fingerprint(pem), config::sunshine.username, password, net::map_port(confighttp::PORT_HTTPS));
+    int posts {}, deletes {}, unpairs {}, receipts {}, opened {}, authorized {}, refusals {};
+    local_media_client_t media([&](const auto &method, const auto &target, const json &body, const auto &token) {
+      if (method == "POST" && target == window_path) {
+        ++posts;
+        EXPECT_TRUE(body.size() == 5 && body.at("address") == "192.0.2.2" && body.at("entryType") == "desktop");
+        // Translate the simulated LAN only at the test socket boundary. Production rejects loopback sources.
+        auto local = body;
+        local["address"] = "127.0.0.1";
+        return transport(method, target, local, token);
+      }
+      deletes += method == "DELETE" && target == window_path;
+      unpairs += method == "POST" && target == "/api/clients/unpair";
+      return transport(method, target, body, token);
+    });
+    const auto idle = media.observe();
+    ASSERT_EQ(idle.at("persistent"), true);
+    ASSERT_EQ(idle.at("inputReady"), true);
+    ASSERT_EQ(idle.at("inputInitialized"), true);
+    host_t host {"fixture", new_id(), idle.at("hostId"), "192.0.2.1", ::fingerprint(pem), "192.0.2.2", "tester", "1", "", true, true, true, true, true};
+    host.http_port = net::map_port(nvhttp::PORT_HTTP);
+    host.https_port = net::map_port(nvhttp::PORT_HTTPS);
+    ASSERT_EQ(idle.at("mediaSha256"), host.certificate);
+    const context_t ctx {new_id(), new_id(), new_id(), host.boot, host.asset, host.host, host.tester, host.source, ::fingerprint(box.x509), "LAB_DESKTOP", "desktop", "7608024", host.desktop, utc_ms() + 120000, 60};
+    auto cleanup = util::fail_guard([&] {
+      nvhttp::close_pairing_window(ctx.session);
+    });
+    const auto pin = "0" + crypto::rand_alphabet(3, "0123456789");
+    auto command = envelope("cmd.prepare", {{"commandId", ctx.command}, {"sessionId", ctx.session}, {"gameId", ctx.game}, {"pin", pin}});
+    const auto key = crypto::rand(32);
+    const auto ledger = directory / "instance.db";
+    lab_t lab;
+    lab.negotiated = true;
+    lab.evidence = [](const host_t &, const json &) {
+      return true;
+    };
+    lab.context = [&](const std::string &id, const std::string &session) {
+      EXPECT_EQ(id, ctx.command);
+      EXPECT_EQ(session, ctx.session);
+      return ctx;
+    };
+    lab.report = [&](const binding_t &owner, std::string_view phase) {
+      EXPECT_EQ(owner.session, ctx.session);
+      if (phase == "window_open") {
+        ++opened;
+        EXPECT_EQ(receipts, 1);
+        return owner.uuid.empty() && media.window(owner.session).body.at("status") == "waiting";
+      }
+      ++authorized;
+      return phase == "authorized" && !owner.uuid.empty() && media.window(owner.session).body.at("clientUuid") == owner.uuid;
+    };
+    lab.event = [](const json &) {
+      ADD_FAILURE() << "No stream exists in this fixture";
+    };
+    lab.save_required = [](const binding_t &) {
+      return false;
+    };
+    lab.denied = [&](const binding_t &) {
+      ++refusals;
+      nvhttp::test_support::reset_client_state();
+      nvhttp::test_support::reload_client_state();
+      return box_request("/applist").get<int>("<xmlattr>.status_code") == 401;
+    };
+    lab.cleanup = [](const binding_t &, const cleanup_t &proof) {
+      return proof.complete();
+    };
+    const auto deliver = [&](command_journal_t &journal, lease_t &lease, const json &raw) {
+      const auto frame = inbound(raw.dump());
+      const auto result = journal.dispatch(frame, [&](const json &) {
+        ++receipts;
+      },
+                                           [&](bool replay) {
+                                             return lease.execute(frame, replay);
+                                           });
+      return result.at("success").get<bool>();
+    };
+    {
+      command_journal_t journal(ledger, key, true);
+      lease_t lease(journal, media, lab, [&] {
+        return host;
+      });
+      ASSERT_TRUE(deliver(journal, lease, command));
+      command["id"] = new_id();
+      ASSERT_TRUE(deliver(journal, lease, command));
+    }
+    command_journal_t journal(ledger, key);
+    lease_t lease(journal, media, lab, [&] {
+      return host;
+    });
+    ASSERT_TRUE(lease.reconcile());
+    command["id"] = new_id();
+    ASSERT_TRUE(deliver(journal, lease, command));
+    EXPECT_EQ(posts, 1);
+    EXPECT_EQ(receipts, 3);
+    EXPECT_EQ(opened, 1);
+    EXPECT_EQ(authorized, 0);
+    ASSERT_NO_FATAL_FAILURE(exchange(pin, true, true));
+    ASSERT_TRUE(lease.poll());
+    ASSERT_TRUE(lease.poll());
+    ASSERT_EQ(authorized, 1);
+    const auto apps = box_request("/applist");
+    EXPECT_EQ(apps.count("App"), 1u);
+    EXPECT_EQ(apps.get<std::string>("App.ID"), "7608024");
+    const auto recycle = envelope("cmd.recycle", {{"commandId", new_id()}, {"sessionId", ctx.session}});
+    ASSERT_TRUE(deliver(journal, lease, recycle));
+    EXPECT_TRUE(deliver(journal, lease, recycle));
+    EXPECT_EQ(deletes, 1);
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_EQ(refusals, 1);
+    EXPECT_EQ(posts, 1);
+    EXPECT_TRUE(media.clients().empty());
+    EXPECT_TRUE(lease.recheck(ctx.session, ctx.lease, host.boot, host.tester));
+  }
+
   /** @brief Drive real mTLS pairing and targeted revocation through the instance's pinned adapter. */
   TEST_F(DenbarPairingWindowWire, InstancePinsBeforeBasicAndRevokesOnlyItsDesktopClient) {
     using namespace denbar::instance;

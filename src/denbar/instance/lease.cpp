@@ -11,6 +11,19 @@
 
 namespace denbar::instance {
   namespace {
+    /** @brief Accept only the original session endpoint's explicit missing-window response. */
+    bool window_absent(const reply_t &reply) {
+      return reply.status == 404 && reply.body.is_object() && reply.body.value("error", "") == "pairing window not found";
+    }
+
+    /** @brief Compare live host evidence to the enrolled media identity and discovery endpoints. */
+    bool same_media(const host_t &host, const json &media) {
+      const auto digest = fingerprint(host.certificate);
+      return !host.host.empty() && media.at("hostId") == host.host && !digest.empty() && media.at("mediaSha256") == digest &&
+             host.http_port > 0 && host.https_port > 0 && host.http_port != host.https_port && media.at("httpPort") == host.http_port &&
+             media.at("httpsPort") == host.https_port && !media.at("generation").get<std::string>().empty();
+    }
+
     /** @brief Require the exact role-exclusive business and media mapping. */
     bool installed(const context_t &ctx, const host_t &host, const json &media) {
       if (ctx.game == "LAB_DESKTOP") {
@@ -74,16 +87,88 @@ namespace denbar::instance {
       journal_.checkpoint(state_);
     } catch (...) {
       blocked_ = true;
+      // A failed write must never promote an in-memory phase, especially "verified" or "cleaned".
+      state_["phase"] = "frozen";
+      state_["withdrawn"] = false;
+      // A window may already exist. With storage unavailable, allow only a reduction of the
+      // original durable grant. Never report cleanup, close an app or clear the checkpoint.
+      try {
+        const auto durable = journal_.checkpoint();
+        const bool original = !durable.is_null() && durable.at("command") == state_.at("command") && durable.at("session") == state_.at("session");
+        state_ = durable;
+        if (original) {
+          if (games_ && durable.contains("launch")) {
+            try {
+              games_->freeze(durable.at("launch").get<std::string>(), false);
+            } catch (const std::exception &) {
+              // Keep withdrawing the original media identity even when the launcher is unavailable.
+            }
+          }
+          const auto observation = media_.observe();
+          if (observation.at("hostId") == durable.at("host") && observation.at("mediaSha256") == durable.at("mediaDigest")) {
+            const auto session = durable.at("session").get<std::string>();
+            const auto window = media_.window(session);
+            if (window.status == 200 && window.body.at("entryType") == durable.at("role")) {
+              media_.close(session);
+            }
+            const auto clients = media_.clients();
+            if (clients.size() == 1 && owned(clients.front(), durable) && (durable.at("uuid") != "" || durable.at("client") == fingerprint(clients.front().at("certificateSha256")))) {
+              media_.unpair(clients.front().at("uuid"));
+            }
+          }
+        }
+      } catch (...) {
+        // Keep the original persistence error and quarantine on any ambiguity.
+      }
       throw;
     }
   }
 
   bool lease_t::idle(const host_t &host, const json &media) const {
     return host.captured && host.media_running && host.input_ready && host.telemetry && host.clean && unicast(host.address) && !host.address.starts_with("127.") &&
-           !fingerprint(host.certificate).empty() && !host.boot.empty() && media.at("hostId") == host.host && !media.at("generation").get<std::string>().empty() &&
+           !host.boot.empty() && same_media(host, media) &&
            media.at("persistent") == true && media.at("idle") == true && media.at("streams") == 0 && media.at("connected") == false &&
-           media.at("appId") == "0" && media.at("pairingIdle") == true && media.at("inputsIdle") == true && media.at("inputReady") == true &&
+           media.at("appId") == "0" && media.at("pairingIdle") == true && media.at("inputsIdle") == true && media.at("inputReady") == true && media.at("inputInitialized") == true &&
            media.at("encrypted") == true && media.at("desktop") == true && media_.clients().empty();
+  }
+
+  bool lease_t::announce() {
+    if (!authority_.capable()) {
+      return false;
+    }
+    try {
+      const auto host = probe_();
+      const auto media = media_.observe();
+      if (!authority_.evidence(host, media)) {
+        blocked_ = true;
+        return false;
+      }
+      if (!state_.is_null()) {
+        if (blocked_ && state_.at("phase") != "cleaned" && state_.at("phase") != "frozen" && state_.at("phase") != "verified") {
+          reconcile();
+        }
+        return false;
+      }
+      return !blocked_ && idle(host, media);
+    } catch (const std::exception &) {
+      blocked_ = true;
+      return false;
+    }
+  }
+
+  void lease_t::disconnected() {
+    authority_.negotiated = false;
+    if (!state_.is_null()) {
+      blocked_ = true;
+      try {
+        // An outstanding invitation is not an established stream. An active grant still has a hard expiry.
+        if (state_.at("phase") == "waiting" || state_.at("phase") == "opening" || state_.at("phase") == "reporting" || state_.at("phase") == "authorizing" || state_.at("phase") == "arming") {
+          revoke();
+        }
+      } catch (const std::exception &) {
+        // Preserve the original durable marker for recovery on an isolated host.
+      }
+    }
   }
 
   std::string lease_t::execute(const json &message, bool replay) {
@@ -92,7 +177,7 @@ namespace denbar::instance {
     if (type != "cmd.prepare" && type != "cmd.recycle") {
       return "unsupported_command";
     }
-    if (!authority_.negotiated) {
+    if (!authority_.negotiated || (type == "cmd.prepare" && !authority_.capable())) {
       return "capability_unavailable";
     }
     try {
@@ -142,26 +227,25 @@ namespace denbar::instance {
       return "host_not_ready";
     }
     const auto ctx = authority_.context(command, session);
+    if (ctx.game == "LAB_GAME_01" && (!games_ || host.game.empty() || media.at("game") != true)) {
+      return "game_launcher_unavailable";
+    }
     if (ctx.command != command || ctx.session != session || payload.at("gameId") != ctx.game || !matches(ctx, host, media)) {
       return "context_mismatch";
     }
     const auto fresh = media_.observe();
     const auto current = probe_();
-    if (!authority_.negotiated || !idle(current, fresh) || fresh.at("generation") != media.at("generation") ||
-        current.certificate != host.certificate || current.address != host.address || !matches(ctx, current, fresh)) {
+    if (!authority_.capable() || !idle(current, fresh) || fresh.at("generation") != media.at("generation") || current.certificate != host.certificate || current.address != host.address || !matches(ctx, current, fresh)) {
       blocked_ = true;
       return "host_changed";
     }
     auto commit = [&] {
       const auto now = now_();
-      if (!authority_.negotiated || now < started || now - issued >= 90000 || ctx.expires <= now || ctx.expires - now < 1000) {
+      if (!authority_.capable() || now < started || now - issued >= 90000 || ctx.expires <= now || ctx.expires - now < 1000) {
         return 0;
       }
       const auto seconds = static_cast<int>(std::min<std::int64_t>({120, ctx.limit, (ctx.expires - now) / 1000}));
-      state_ = {{"session", session}, {"command", command}, {"lease", ctx.lease}, {"boot", ctx.boot}, {"host", ctx.host}, {"media", media.at("generation")},
-                {"role", ctx.role}, {"app", ctx.app}, {"client", fingerprint(ctx.client)}, {"uuid", ""}, {"deadline", now + seconds * 1000},
-                {"expires", ctx.expires}, {"tester", host.tester}, {"asset", host.asset}, {"mediaDigest", fingerprint(host.certificate)},
-                {"version", ctx.version}, {"run", ""}, {"connected", false}, {"frame", false}};
+      state_ = {{"session", session}, {"command", command}, {"lease", ctx.lease}, {"boot", ctx.boot}, {"host", ctx.host}, {"media", media.at("generation")}, {"role", ctx.role}, {"app", ctx.app}, {"client", fingerprint(ctx.client)}, {"uuid", ""}, {"deadline", now + seconds * 1000}, {"expires", ctx.expires}, {"tester", host.tester}, {"asset", host.asset}, {"mediaDigest", fingerprint(host.certificate)}, {"source", ctx.source}, {"address", host.address}, {"httpPort", host.http_port}, {"httpsPort", host.https_port}, {"version", ctx.version}, {"run", ""}, {"connected", false}, {"frame", false}};
       save("opening");
       return seconds;
     };
@@ -186,7 +270,7 @@ namespace denbar::instance {
     save("reporting");
     const auto valid = [&] {
       const auto now = now_();
-      return authority_.negotiated && now >= started && now - issued < 90000 && now < state_.at("deadline").get<std::int64_t>();
+      return authority_.capable() && now >= started && now - issued < 90000 && now < state_.at("deadline").get<std::int64_t>();
     };
     bool acknowledged = false;
     try {
@@ -204,15 +288,19 @@ namespace denbar::instance {
 
   bool lease_t::revoke() {
     blocked_ = true;
-    save("frozen");
+    if (state_.at("phase") != "frozen" || state_.value("withdrawn", false)) {
+      state_["withdrawn"] = false;
+      save("frozen");
+    }
+    freeze_game(false);
     const auto owner = binding();
     const auto current = media_.observe();
-    if (current.at("hostId") != state_.at("host")) {
+    if (current.at("hostId") != state_.at("host") || current.at("mediaSha256") != state_.at("mediaDigest")) {
       return false;
     }
     if (!state_.value("closed", false)) {
       const auto before = media_.window(owner.session);
-      if (before.status == 200 && before.body.at("entryType") != owner.role) {
+      if (before.status == 200 ? before.body.at("entryType") != owner.role : !window_absent(before)) {
         return false;
       }
       if (before.status == 200 && before.body.at("status") == "paired") {
@@ -223,8 +311,16 @@ namespace denbar::instance {
         state_["uuid"] = uuid;
         save("frozen");
       }
-      const auto closed = media_.close(owner.session);
-      if ((closed.status != 404 && (closed.status != 200 || closed.body.at("status") != "closed")) || media_.window(owner.session).status != 404) {
+      // Recover a lost DELETE reply by querying the original session before touching the endpoint again.
+      if (!state_.value("windowCloseIssued", false) || before.status == 200) {
+        state_["windowCloseIssued"] = true;
+        save("frozen");
+        const auto closed = media_.close(owner.session);
+        if (closed.status != 404 && (closed.status != 200 || closed.body.at("status") != "closed")) {
+          return false;
+        }
+      }
+      if (!window_absent(media_.window(owner.session))) {
         return false;
       }
       state_["closed"] = true;
@@ -242,8 +338,11 @@ namespace denbar::instance {
       }
       state_["uuid"] = uuid;
       state_["unpairIssued"] = true;
+      state_["unpairRejected"] = false;
       save("frozen");
       if (!media_.unpair(uuid)) {
+        state_["unpairRejected"] = true;
+        save("frozen");
         return false;
       }
       state_["unpaired"] = true;
@@ -253,34 +352,36 @@ namespace denbar::instance {
       return false;
     }
     const auto after = media_.observe();
-    if (after.at("hostId") != state_.at("host") || after.at("persistent") != true || after.at("pairingIdle") != true) {
+    if (after.at("hostId") != state_.at("host") || after.at("mediaSha256") != state_.at("mediaDigest") || after.at("persistent") != true || after.at("pairingIdle") != true || state_.value("unpairRejected", false)) {
       return false;
     }
     // A missing UUID alone cannot prove a lost POST committed. Require a durable clean snapshot plus an independent refusal.
-    return state_.at("uuid") == "" || state_.value("unpaired", false) || (state_.value("unpairIssued", false) && authority_.denied(binding()));
+    if (state_.at("uuid") != "" && !state_.value("unpaired", false) && !(state_.value("unpairIssued", false) && authority_.negotiated && authority_.denied(binding()))) {
+      return false;
+    }
+    // This marker only suppresses redundant local retries. Cleanup and recheck still require fresh evidence.
+    state_["withdrawn"] = true;
+    save("frozen");
+    return true;
   }
 
   bool lease_t::reconcile() {
     blocked_ = true;
-    if (state_.is_null() || !authority_.negotiated) {
+    if (state_.is_null() || !authority_.capable()) {
       return false;
     }
     try {
       const auto owner = binding();
       const auto host = probe_();
       const auto media = media_.observe();
-      if (state_.at("phase") == "opening" || state_.at("phase") == "reporting" || state_.at("phase") == "authorizing") {
+      if (state_.at("phase") == "opening" || state_.at("phase") == "reporting" || state_.at("phase") == "authorizing" || state_.at("phase") == "arming") {
         if (media.at("generation") == state_.at("media") && media.at("hostId") == state_.at("host")) {
           revoke();
         }
         return false;
       }
       const auto ctx = authority_.context(owner.command, owner.session);
-      if ((state_.at("phase") != "waiting" && state_.at("phase") != "authorized") || host.boot != owner.boot || ctx.lease != owner.lease ||
-          ctx.command != owner.command || ctx.session != owner.session || ctx.role != owner.role || ctx.expires != state_.at("expires") ||
-          state_.at("asset") != host.asset || state_.at("version") != ctx.version || state_.at("tester") != host.tester ||
-          state_.at("mediaDigest") != fingerprint(host.certificate) || !host.media_running || !host.input_ready ||
-          fingerprint(ctx.client) != state_.at("client").get<std::string>() || !matches(ctx, host, media) || media.at("generation") != state_.at("media")) {
+      if ((state_.at("phase") != "waiting" && state_.at("phase") != "authorized") || host.boot != owner.boot || ctx.lease != owner.lease || ctx.command != owner.command || ctx.session != owner.session || ctx.role != owner.role || ctx.expires != state_.at("expires") || state_.at("asset") != host.asset || state_.at("version") != ctx.version || state_.at("tester") != host.tester || state_.at("mediaDigest") != fingerprint(host.certificate) || !same_media(host, media) || !host.media_running || !host.input_ready || state_.at("source") != ctx.source || state_.at("address") != host.address || fingerprint(ctx.client) != state_.at("client").get<std::string>() || !matches(ctx, host, media) || media.at("generation") != state_.at("media")) {
         return false;
       }
       blocked_ = false;
@@ -296,32 +397,46 @@ namespace denbar::instance {
   }
 
   bool lease_t::poll() {
-    if (!authority_.negotiated && !state_.is_null()) {
-      blocked_ = true;
+    if (state_.is_null()) {
+      return false;
     }
-    if (blocked_ || state_.is_null()) {
+    if (!authority_.capable() && !blocked_) {
+      disconnected();
+      return false;
+    }
+    if (blocked_) {
+      try {
+        const auto &phase = state_.at("phase");
+        const bool invite = phase == "waiting" || phase == "opening" || phase == "reporting" || phase == "authorizing" || phase == "arming";
+        if ((invite && (!authority_.capable() || now_() >= state_.at("deadline").get<std::int64_t>())) || (phase == "authorized" && now_() >= state_.at("expires").get<std::int64_t>()) || (phase == "frozen" && !state_.value("withdrawn", false))) {
+          revoke();
+        }
+      } catch (const std::exception &) {
+        // A failed offline revocation cannot be reported as a successful recycle.
+      }
       return false;
     }
     try {
       const auto owner = binding();
       const auto media = media_.observe();
-      if (media.at("generation") != state_.at("media") || media.at("hostId") != state_.at("host") || media.at("persistent") != true ||
-          media.at("encrypted") != true || now_() >= state_.at("expires").get<std::int64_t>()) {
+      if (media.at("generation") != state_.at("media") || media.at("hostId") != state_.at("host") || media.at("persistent") != true || media.at("mediaSha256") != state_.at("mediaDigest") || media.at("httpPort") != state_.at("httpPort") || media.at("httpsPort") != state_.at("httpsPort") || media.at("encrypted") != true || now_() >= state_.at("expires").get<std::int64_t>()) {
         revoke();
         return false;
       }
-      const auto window = media_.window(owner.session);
+      auto window = media_.window(owner.session);
       if (window.status != 200 || window.body.at("entryType") != owner.role || (owner.uuid.empty() && now_() >= owner.deadline)) {
         revoke();
         return false;
       }
-      const auto status = window.body.at("status");
-      if (owner.uuid.empty() && (status == "waiting" || status == "pairing")) {
-        return true;
-      }
       const auto clients = media_.clients();
-      if (status != "paired" || clients.size() != 1 || !owned(clients.front(), state_) || window.body.at("clientUuid") != clients.front().at("uuid") ||
-          clients.front().at("enabled") != true || fingerprint(clients.front().at("certificateSha256")) != state_.at("client").get<std::string>()) {
+      if (owner.uuid.empty() && (window.body.at("status") == "waiting" || window.body.at("status") == "pairing")) {
+        if (clients.empty()) {
+          return true;
+        }
+        // The handshake can complete between the window and list reads. Confirm it without another POST.
+        window = media_.window(owner.session);
+      }
+      if (window.status != 200 || window.body.at("entryType") != owner.role || window.body.at("status") != "paired" || clients.size() != 1 || !owned(clients.front(), state_) || window.body.at("clientUuid") != clients.front().at("uuid") || clients.front().at("enabled") != true || fingerprint(clients.front().at("certificateSha256")) != state_.at("client").get<std::string>()) {
         revoke();
         return false;
       }
@@ -334,16 +449,27 @@ namespace denbar::instance {
         } catch (const std::exception &) {
           // The client must not retain permission when report delivery is ambiguous.
         }
-        if (!acknowledged || !authority_.negotiated || now_() >= owner.deadline) {
+        if (!acknowledged || !authority_.capable() || now_() >= owner.deadline) {
+          revoke();
+          return false;
+        }
+        if (owner.role == "game" && !arm_game()) {
           revoke();
           return false;
         }
         save("authorized");
       }
+      if (owner.role == "game") {
+        // Observing a pending broker can start the title. Only the selected media entry may consume that permit.
+        const bool selected = media.at("appId") != "0";
+        if ((selected && (media.at("appId") != state_.at("app") || media.at("appOwner") != owner.session)) || ((selected || state_.contains("gamePid")) && !poll_game()) || (media.at("connected") == true && !state_.contains("gamePid"))) {
+          revoke();
+          return false;
+        }
+      }
       if (media.at("connected") == true) {
         const auto run = media.at("runId").get<std::string>();
-        if (media.at("streams") != 1 || run.empty() || media.at("appOwner") != owner.session || media.at("appId") != state_.at("app") ||
-            fingerprint(media.at("certificateSha256")) != state_.at("client").get<std::string>()) {
+        if (media.at("streams") != 1 || run.empty() || media.at("appOwner") != owner.session || media.at("appId") != state_.at("app") || fingerprint(media.at("certificateSha256")) != state_.at("client").get<std::string>()) {
           revoke();
           return false;
         }
@@ -370,6 +496,13 @@ namespace denbar::instance {
       return true;
     } catch (const std::exception &) {
       blocked_ = true;
+      try {
+        if (state_.at("phase") != "frozen") {
+          revoke();
+        }
+      } catch (const std::exception &) {
+        // Failure to inspect trust blocks reuse. Do not issue another unpair from this path.
+      }
       return false;
     }
   }

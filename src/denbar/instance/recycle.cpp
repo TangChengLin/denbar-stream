@@ -6,6 +6,17 @@
 #include "lease.h"
 
 namespace denbar::instance {
+  namespace {
+    /** @brief A new process, tenant or network enrollment cannot inherit cleanup authority. */
+    bool original_host(const host_t &host, const json &media, const json &state) {
+      return state.at("asset") == host.asset && state.at("host") == host.host && state.at("boot") == host.boot &&
+             state.at("tester") == host.tester && state.at("address") == host.address && state.at("source") == host.source &&
+             state.at("mediaDigest") == fingerprint(host.certificate) && media.at("mediaSha256") == state.at("mediaDigest") &&
+             media.at("generation") == state.at("media") && media.at("hostId") == host.host &&
+             media.at("httpPort") == state.at("httpPort") && media.at("httpsPort") == state.at("httpsPort");
+    }
+  }  // namespace
+
   bool lease_t::retry_cleanup() {
     blocked_ = true;
     if (state_.is_null() || !state_.contains("recycle") || !authority_.negotiated) {
@@ -15,13 +26,11 @@ namespace denbar::instance {
       return true;
     }
     cleanup_t proof;
-    try {
-      const auto previous = binding();
+    const auto inspect = [&] {
       if (!revoke()) {
         proof.window_closed = state_.value("closed", false);
         proof.revoked = false;
-        authority_.cleanup(binding(), proof);
-        return false;
+        return;
       }
       proof.window_closed = true;
       const auto owner = binding();
@@ -31,9 +40,8 @@ namespace denbar::instance {
       proof.inputs_idle = snapshot.at("inputsIdle").get<bool>();
       proof.save_required = state_.at("savePending") == true ? std::optional<bool>(true) : authority_.save_required(owner);
       const auto host = probe_();
-      const bool same = state_.at("host") == host.host && host.boot == previous.boot && state_.at("tester") == host.tester &&
-                        snapshot.at("generation") == state_.at("media") && snapshot.at("hostId") == host.host;
-      if (same && proof.revoked == true && proof.save_required == false && proof.stream_stopped == true && proof.inputs_idle == true && host.clean) {
+      const bool same = original_host(host, snapshot, state_);
+      if (same && proof.revoked == true && proof.save_required == false && proof.stream_stopped == true && proof.inputs_idle == true && host.clean && freeze_game(true)) {
         proof.entry_closed = snapshot.at("appId") == "0";
         if (snapshot.at("appId") == state_.at("app") && snapshot.at("appOwner") == owner.session && !state_.contains("closeIssued")) {
           // A lost close response is resolved from a fresh snapshot. Never issue a second global close.
@@ -43,16 +51,24 @@ namespace denbar::instance {
         }
         const auto after = media_.observe();
         proof.entry_closed = proof.entry_closed == true && after.at("appId") == "0";
-        proof.clean = after.at("generation") == state_.at("media") && idle(probe_(), after);
+        // Capture and input availability are independently rechecked only on the authority's next request.
+        const auto verified = probe_();
+        proof.clean = original_host(verified, after, state_) && verified.clean && after.at("persistent") == true &&
+                      after.at("pairingIdle") == true && after.at("inputsIdle") == true && after.at("streams") == 0 &&
+                      after.at("idle") == true && after.at("connected") == false && media_.clients().empty();
       }
+    };
+    try {
+      inspect();
       if (proof.complete()) {
         save("verified");
       }
     } catch (const std::exception &) {
       // Missing fields stay unknown, including a post-close snapshot lost during a media restart.
+      proof.clean.reset();
     }
     try {
-      if (authority_.cleanup(binding(), proof) && proof.complete() && state_.at("phase") == "verified") {
+      if (authority_.negotiated && authority_.cleanup(binding(), proof) && proof.complete() && state_.at("phase") == "verified") {
         save("cleaned");
         return true;
       }
@@ -63,15 +79,13 @@ namespace denbar::instance {
   }
 
   bool lease_t::recheck(const std::string &session, const std::string &lease, const std::string &boot, const std::string &tester) {
-    if (!authority_.negotiated || state_.is_null() || state_.at("phase") != "cleaned" || state_.at("session") != session ||
-        state_.at("lease") != lease || state_.at("boot") != boot || state_.at("tester") != tester) {
+    if (!authority_.capable() || state_.is_null() || state_.at("phase") != "cleaned" || state_.at("session") != session || state_.at("lease") != lease || state_.at("boot") != boot || state_.at("tester") != tester) {
       return false;
     }
     try {
       const auto host = probe_();
       const auto media = media_.observe();
-      if (host.boot != boot || host.tester != tester || state_.at("host") != host.host || media.at("generation") != state_.at("media") ||
-          !idle(host, media) || !authority_.evidence(host, media)) {
+      if (!original_host(host, media, state_) || !idle(host, media) || !authority_.evidence(host, media)) {
         return false;
       }
       journal_.checkpoint(nullptr);

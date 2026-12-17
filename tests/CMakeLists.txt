@@ -271,6 +271,7 @@ if(WIN32)
     target_sources(${PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/command_journal.cpp
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/lease.cpp
+        ${CMAKE_SOURCE_DIR}/src/denbar/instance/game_lease.cpp
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/recycle.cpp
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/protocol.cpp
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/local_media_client.cpp)

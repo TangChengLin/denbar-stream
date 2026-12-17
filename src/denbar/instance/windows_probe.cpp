@@ -11,8 +11,13 @@
 #include <fstream>
 
 // lib includes
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+// The IP Helper adapter structures require the Winsock 2 declarations above.
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <iphlpapi.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
@@ -129,10 +134,14 @@ namespace denbar::instance {
   }
 
   bool media_running(const std::filesystem::path &image) {
-    handle_t snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0), CloseHandle);
+    const auto raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (raw == INVALID_HANDLE_VALUE) {
+      return false;
+    }
+    handle_t snapshot(raw, CloseHandle);
     PROCESSENTRY32W entry {};
     entry.dwSize = sizeof(entry);
-    if (snapshot.get() == INVALID_HANDLE_VALUE || !Process32FirstW(snapshot.get(), &entry)) {
+    if (!Process32FirstW(snapshot.get(), &entry)) {
       return false;
     }
     unsigned count {};
@@ -149,6 +158,35 @@ namespace denbar::instance {
       }
     } while (Process32NextW(snapshot.get(), &entry));
     return count == 1 && GetLastError() == ERROR_NO_MORE_FILES;
+  }
+
+  bool has_address(const std::string &ip) {
+    IN_ADDR expected {};
+    if (!unicast(ip) || ip.starts_with("127.") || InetPtonA(AF_INET, ip.c_str(), &expected) != 1) {
+      return false;
+    }
+    constexpr auto flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    ULONG size {};
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size) != ERROR_BUFFER_OVERFLOW || !size || size > 1024 * 1024) {
+      return false;
+    }
+    std::vector<unsigned char> data(size);
+    auto *adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(data.data());
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapter, &size) != NO_ERROR) {
+      return false;
+    }
+    for (; adapter; adapter = adapter->Next) {
+      if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+        continue;
+      }
+      for (auto *entry = adapter->FirstUnicastAddress; entry; entry = entry->Next) {
+        const auto *address = reinterpret_cast<sockaddr_in *>(entry->Address.lpSockaddr);
+        if (entry->DadState == IpDadStatePreferred && address && address->sin_family == AF_INET && address->sin_addr.s_addr == expected.s_addr) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   json gpu_sample() {

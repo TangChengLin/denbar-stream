@@ -23,6 +23,7 @@ add_executable(denbar-instance
     protocol.cpp
     command_journal.cpp
     lease.cpp
+    game_lease.cpp
     recycle.cpp
     local_media_client.cpp
     windows_probe.cpp)
@@ -31,9 +32,45 @@ target_compile_definitions(denbar-instance PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX 
 target_compile_options(denbar-instance PRIVATE -Wall -Wextra -Wa,-mbig-obj)
 target_link_libraries(denbar-instance PRIVATE
     Boost::headers OpenSSL::SSL OpenSSL::Crypto SQLite3::SQLite3 nlohmann_json::nlohmann_json
-    ws2_32 mswsock advapi32 userenv wtsapi32 d3d11 dxgi ole32 shell32)
+    ws2_32 mswsock iphlpapi advapi32 userenv wtsapi32 d3d11 dxgi ole32 shell32)
 option(DENBAR_TEST_PEER "Build a synthetic loopback-only WSS peer instead of the service" OFF)
+option(DENBAR_LAB_GAME "Build the isolated LAB_GAME_01 launcher and local broker" OFF)
+if(DENBAR_LAB_GAME AND DENBAR_TEST_PEER)
+    message(FATAL_ERROR "The synthetic peer cannot be used with the game broker")
+endif()
+if(DENBAR_LAB_GAME)
+    target_sources(denbar-instance PRIVATE ../launcher/broker.cpp)
+    target_compile_definitions(denbar-instance PRIVATE DENBAR_LAB_GAME)
+    target_link_libraries(denbar-instance PRIVATE user32)
+    # The passive launcher must not place a console window over the captured game.
+    add_executable(denbar-launcher WIN32 ../launcher/main.cpp)
+    target_compile_definitions(denbar-launcher PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(denbar-launcher PRIVATE -Wall -Wextra)
+    target_link_libraries(denbar-launcher PRIVATE shell32 advapi32 user32)
+endif()
 if(DENBAR_TEST_PEER)
     target_compile_definitions(denbar-instance PRIVATE DENBAR_TEST_PEER)
     set_target_properties(denbar-instance PROPERTIES OUTPUT_NAME denbar-instance-test-peer)
+else()
+    # Stage only named build outputs. Enrollment, credentials and SCM registration are host-local.
+    set(_instance_programs denbar-instance)
+    if(DENBAR_LAB_GAME)
+        list(APPEND _instance_programs denbar-launcher)
+    endif()
+    install(TARGETS ${_instance_programs} RUNTIME DESTINATION . COMPONENT DenbarInstance)
+    install(FILES "${STREAM_ROOT}/LICENSE" DESTINATION . COMPONENT DenbarInstance)
+    install(FILES "${STREAM_ROOT}/third-party/Simple-Web-Server/LICENSE"
+        DESTINATION licenses/Simple-Web-Server COMPONENT DenbarInstance)
+    if(EXISTS "${json_SOURCE_DIR}/LICENSE.MIT")
+        install(FILES "${json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses/json COMPONENT DenbarInstance)
+    endif()
+    if(MINGW)
+        get_filename_component(ucrt_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        foreach(dll IN ITEMS libcrypto-3-x64 libssl-3-x64 libsqlite3-0 libwinpthread-1 libgcc_s_seh-1 libstdc++-6)
+            install(FILES "${ucrt_bin}/${dll}.dll" DESTINATION . COMPONENT DenbarInstance)
+        endforeach()
+        foreach(package IN ITEMS boost openssl sqlite3 libwinpthread libgcc libstdc++)
+            install(DIRECTORY "${ucrt_bin}/../share/licenses/${package}" DESTINATION licenses COMPONENT DenbarInstance)
+        endforeach()
+    endif()
 endif()

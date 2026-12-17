@@ -5,6 +5,7 @@
 #pragma once
 
 // local includes
+#include "../launcher/game.h"
 #include "local_media_client.h"
 
 namespace denbar::instance {
@@ -24,6 +25,8 @@ namespace denbar::instance {
     bool input_ready {};  ///< Input self-check passed.
     bool telemetry {};  ///< Current real GPU telemetry.
     bool clean {};  ///< No unknown files, outstanding save or unrelated processes.
+    unsigned http_port = 47989;  ///< Enrolled GameStream discovery port.
+    unsigned https_port = 47984;  ///< Enrolled GameStream certificate port.
   };
 
   /** @brief Local normalized result of an approved context lookup, with no wire encoding. */
@@ -79,6 +82,11 @@ namespace denbar::instance {
     std::function<std::optional<bool>(const binding_t &)> save_required;  ///< Null for unknown ownership or unknown save requirement.
     std::function<bool(const binding_t &)> denied;  ///< Independent evidence that the former client was refused.
     std::function<bool(const binding_t &, const cleanup_t &)> cleanup;  ///< Confirm itemized cleanup.
+
+    /** @brief Admission and recheck both require the full negotiated lifecycle. */
+    bool capable() const {
+      return negotiated && evidence && context && report && event && save_required && denied && cleanup;
+    }
   };
 
   /** @brief Serialized policy worker. Every effect follows a durable ownership checkpoint. */
@@ -86,6 +94,18 @@ namespace denbar::instance {
   public:
     /** @brief Bind approved local resources without starting a new pairing window. */
     lease_t(command_journal_t &journal, local_media_client_t &media, lab_t &authority, std::function<host_t()> probe, std::function<std::int64_t()> now = utc_ms);
+    /** @brief Bind one trusted local process broker for an isolated game build. */
+    void attach_game(game_port_t &port);
+    /** @brief Submit a current host observation on registration, reconnection or a change in eligibility. */
+    bool announce();
+
+    /** @brief Quarantine and all outstanding cleanup states preclude a new lease. */
+    bool available() const {
+      return !blocked_ && state_.is_null();
+    }
+
+    /** @brief Forget negotiated capability and freeze any outstanding invitation on loss of signaling. */
+    void disconnected();
     /** @brief Execute a validated command after its durable receipt. An empty reason indicates success. */
     std::string execute(const json &message, bool replay);
     /** @brief Reconcile after restart or reconnect, never assuming the previous process survived. */
@@ -105,6 +125,14 @@ namespace denbar::instance {
     std::function<std::int64_t()> now_;  ///< UTC time, injectable for tests.
     json state_;  ///< Only the explicitly selected public lease fields.
     bool blocked_ {};  ///< Sticky quarantine on ambiguous ownership or persistence failure.
+    game_port_t *games_ {};  ///< No game capability exists in the desktop-only service.
+
+    /** @brief Persist a unique generation before authorizing a single launcher. */
+    bool arm_game();
+    /** @brief Follow the true process and close dispatch on exit or unrecognized identity. */
+    bool poll_game();
+    /** @brief Cancel any unconsumed permit. Allow graceful stop only after no-save evidence. */
+    bool freeze_game(bool stop);
 
     /** @brief Validate installation, lease, source and deadlines before the one permitted POST. */
     std::string prepare(const json &payload, std::int64_t issued);

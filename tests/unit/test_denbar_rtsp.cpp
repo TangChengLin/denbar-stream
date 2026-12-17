@@ -22,6 +22,7 @@ extern "C" {
 // local includes
 #include "src/config.h"
 #include "src/denbar/host.h"
+#include "src/denbar/media_observation.h"
 #include "src/input.h"
 #include "src/rtsp.h"
 #include "src/stream.h"
@@ -256,6 +257,35 @@ TEST_F(DenbarRtsp, RejectedRepeatedAnnounceNeverReleasesAnActiveTransport) {
   EXPECT_EQ(gate.state(), denbar::admission_state_e::active);
 }
 
+/** @brief A freshly allocated transport carries a copy of the native peer and run, without connection or frame evidence. */
+TEST_F(DenbarRtsp, PendingAndAllocatedTransportsCannotPublishDelivery) {
+  session.client_cert = "first-test-identity";
+  session.run_id = "first-test-run";
+  stream::config_t stream_config {};
+  stream_config.monitor.run_id = session.run_id;
+  const auto first = stream::session::alloc(stream_config, session);
+  ASSERT_TRUE(first);
+  session.client_cert = "second-test-identity";
+  stream_config.monitor.run_id.clear();
+  const auto second = stream::session::alloc(stream_config, session);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(launch));
+  EXPECT_TRUE(rtsp_stream::observations().empty());
+  const auto original = stream::session::observe(*first);
+  EXPECT_EQ(original.run, "first-test-run");
+  EXPECT_EQ(original.certificate, "first-test-identity");
+  EXPECT_FALSE(original.connected);
+  EXPECT_FALSE(original.sent);
+  const auto unmonitored = stream::session::observe(*second);
+  EXPECT_TRUE(unmonitored.run.empty());
+  EXPECT_EQ(unmonitored.certificate, session.client_cert);
+  EXPECT_FALSE(unmonitored.connected);
+  EXPECT_FALSE(unmonitored.sent);
+  EXPECT_TRUE(rtsp_stream::observations().empty());
+  EXPECT_TRUE(session.admission->is_reserved());
+}
+
+/** @brief A failed startup must release admission and leave no observable delivery slot before retry. */
 TEST_F(DenbarRtsp, ActivatedStartFailureClearsTheRealPendingQueueBeforeRetry) {
   config::stream.lan_encryption_mode = config::ENCRYPTION_MODE_NEVER;
   unsigned observed = 0;
@@ -267,6 +297,7 @@ TEST_F(DenbarRtsp, ActivatedStartFailureClearsTheRealPendingQueueBeforeRetry) {
   EXPECT_TRUE(announce("16000", "20000", "", true).starts_with("RTSP/1.0 500"));
   EXPECT_EQ(observed, 1u);
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
+  EXPECT_TRUE(rtsp_stream::observations().empty());
   const auto token = gate.reserve("retry");
   ASSERT_TRUE(token);
   auto next = std::make_shared<rtsp_stream::launch_session_t>();

@@ -53,6 +53,21 @@ TEST(DenbarStreamMetrics, DeliveryEvidenceSeparatesTheControlChannelFromComplete
   EXPECT_EQ(metrics.delivery(), (std::pair {false, true}));
 }
 
+/** @brief An earlier ENet connection survives the video ping, while sends before capture cannot mark a first frame. */
+TEST(DenbarStreamMetrics, ControlCanConnectBeforeVideoStarts) {
+  denbar::stream_metrics_t metrics;
+  metrics.control_connected(true);
+  metrics.record_send(true, false);
+  EXPECT_EQ(metrics.delivery(), (std::pair {true, false}));
+  metrics.start({});
+  EXPECT_EQ(metrics.delivery(), (std::pair {true, false}));
+  metrics.record_send(true, false);
+  EXPECT_EQ(metrics.delivery(), (std::pair {true, true}));
+  metrics.control_connected(false);
+  metrics.start({});
+  EXPECT_EQ(metrics.delivery(), (std::pair {false, true}));
+}
+
 TEST(DenbarStreamMetrics, StartsOnlyAfterVideoPingAndReportsAtTenSeconds) {
   denbar::stream_metrics_t metrics;
   const denbar::stream_metrics_t::clock::time_point origin {};

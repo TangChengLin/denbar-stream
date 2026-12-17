@@ -203,7 +203,19 @@ def exercise(root, binary, listener, context, frames, command, restart):
         process.wait(timeout=10)
 
 
-def reconnect(root, binary, listener, context, frames, prepare):
+def published_commands(archive):
+    """Read exactly the six published instance request fixtures without extracting their contents."""
+    with ZipFile(archive) as bundle:
+        commands = []
+        for action in ("prepare", "recycle", "content", "maintain", "reboot", "restore"):
+            kind = "cmd." + action
+            command = json.loads(bundle.read("docs/protocol/examples/instance/" + kind + ".json"))
+            require(command["type"] == kind, "unexpected published command type")
+            commands.append(command)
+        return commands
+
+
+def reconnect(root, binary, listener, context, frames, prepare, examples):
     """Exercise real reconnect after a command before hello and after an unobserved result."""
     previous = prepare["payload"]["commandId"]
     recycle = {"commandId": new_id(), "sessionId": prepare["payload"]["sessionId"]}
@@ -262,16 +274,29 @@ def reconnect(root, binary, listener, context, frames, prepare):
                 deliver("cmd.restore", restore)
                 expect("cmd.ack", restore["commandId"])
                 expect("cmd.result", restore["commandId"], "unsupported_command")
+                for command in examples:
+                    reason = ("capability_unavailable" if command["type"] in ("cmd.prepare", "cmd.recycle")
+                              else "unsupported_command")
+                    command_id = command["payload"]["commandId"]
+                    for request in (command, dict(command, id=new_id())):
+                        send(client, request)
+                        frames.append(request)
+                        expect("cmd.ack", command_id)
+                        expect("cmd.result", command_id, reason)
     finally:
         process.terminate()
         out, error = process.communicate(timeout=10)
     require(not out and not error, "unexpected gateway logging")
     with sqlite3.connect((root / "commands.db").as_uri() + "?mode=ro", uri=True) as journal:
         rows = journal.execute("SELECT kind,completed FROM commands ORDER BY completed").fetchall()
-        require(rows == [("cmd.prepare", 1), ("cmd.recycle", 2), ("cmd.restore", 3)], "duplicate ledger effect")
+        expected = [("cmd.prepare", 1), ("cmd.recycle", 2), ("cmd.restore", 3)]
+        expected.extend((command["type"], i) for i, command in enumerate(examples, 4))
+        require(rows == expected, "duplicate ledger effect")
         require(journal.execute("SELECT state FROM host").fetchone() == ("null",), "unexpected lease")
     journal.close()
     print("Reconnect OK: two reconnects, early command rejected, result recovered, conflict and restore denied")
+    if examples:
+        print(f"Published replay OK: {len(examples)} commands, two receipts each, one completion each, no lease")
 
 
 def main():
@@ -306,7 +331,8 @@ def main():
         for restart in [False, True]:
             exercise(root, binary, listener, context, frames, command, restart)
         print("mTLS WSS OK: 2 process starts, 4 receipts, durable rejection without negotiated capability")
-        reconnect(root, binary, listener, context, frames, command)
+        examples = published_commands(sys.argv[2]) if len(sys.argv) == 3 else []
+        reconnect(root, binary, listener, context, frames, command, examples)
         if len(sys.argv) == 3:
             check_schema(sys.argv[2], frames)
 

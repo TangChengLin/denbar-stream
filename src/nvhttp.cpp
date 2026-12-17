@@ -11,6 +11,7 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -28,6 +29,7 @@
 #include "config.h"
 #include "denbar/host.h"
 #include "denbar/listener.h"
+#include "denbar/media_observation.h"
 #include "denbar/profile_store.h"
 #include "denbar/protocol.h"
 #include "display_device.h"
@@ -450,7 +452,7 @@ namespace nvhttp {
     }
 
     const pt::ptree empty_root;
-    if (replacement && !same_client_state(persisted_client_root, std::as_const(root).get_child("root", empty_root))) {
+    if ((replacement || revoked_uuid) && !same_client_state(persisted_client_root, std::as_const(root).get_child("root", empty_root))) {
       // Refuse to replace identities written by a different instance or administrator since our last read.
       return false;
     }
@@ -1970,6 +1972,70 @@ namespace nvhttp {
     return uuid;
   }
 
+  namespace {
+    std::string application_owner;  ///< Session name captured at launch while the lifecycle mutex is held.
+
+    /** @brief Refuse temporary, unreadable, externally changed or read-only client state. */
+    bool durable_trust() {
+      if (config::sunshine.flags[config::flag::FRESH_STATE]) {
+        return false;
+      }
+      std::lock_guard lock {client_auth_mutex()};
+      std::lock_guard file_lock {http::state_file_mutex()};
+      try {
+        std::fstream file(config::nvhttp.file_state, std::ios::in | std::ios::out);
+        if (!file) {
+          return false;
+        }
+        pt::ptree tree;
+        pt::read_json(file, tree);
+        const pt::ptree empty;
+        return tree.count("root") <= 1 && same_client_state(persisted_client_root, std::as_const(tree).get_child("root", empty));
+      } catch (const std::exception &) {
+        return false;
+      }
+    }
+  }  // namespace
+
+  nlohmann::json instance_state() {
+    static const auto generation = uuid_util::uuid_t::generate().string();
+    std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
+    const auto app = proc::proc.running();
+    const auto slots = rtsp_stream::observations();
+    const auto &apps = proc::proc.get_apps();
+    const auto desktop = registered_entry(apps, pairing_entry_e::desktop);
+    const auto game = registered_entry(apps, pairing_entry_e::game);
+    const bool encrypted = config::stream.lan_encryption_mode == config::ENCRYPTION_MODE_MANDATORY && config::stream.wan_encryption_mode == config::ENCRYPTION_MODE_MANDATORY;
+    nlohmann::json result {
+      {"status", true},
+      {"hostId", http::unique_id},
+      {"generation", generation},
+      {"httpPort", net::map_port(PORT_HTTP)},
+      {"httpsPort", net::map_port(PORT_HTTPS)},
+      {"encrypted", encrypted},
+      {"desktop", config::stream.require_registered_app && desktop && desktop->id == "7608024"},
+      {"game", config::stream.require_registered_app && game && game->id == "1811640719" && launcher_available(*game)},
+      {"appId", std::to_string(app)},
+      {"appOwner", app ? application_owner : ""},
+      {"inputReady", config::input.keyboard && config::input.mouse},
+      {"inputsIdle", input::retained_inputs_idle()},
+      {"idle", slots.empty() && denbar::session_gate().state() == denbar::admission_state_e::idle},
+      {"connected", false},
+      {"streams", slots.size()},
+    };
+    if (slots.size() == 1) {
+      const auto &slot = slots.front();
+      result["connected"] = slot.connected;
+      result["frameSent"] = slot.sent;
+      result["runId"] = slot.run;
+      result["certificateSha256"] = certificate_sha256(crypto::x509(slot.certificate).get());
+    }
+    std::lock_guard sessions {map_id_sess_mutex()};
+    result["pairingIdle"] = !pairing_window && map_id_sess.empty();
+    result["persistent"] = durable_trust();
+    return result;
+  }
+
   nlohmann::json get_all_clients() {
     nlohmann::json named_cert_nodes = nlohmann::json::array();
     std::lock_guard lock {client_auth_mutex()};
@@ -2228,6 +2294,7 @@ namespace nvhttp {
 
         return;
       }
+      application_owner = identity->entry ? identity->name : "";
     }
 
     tree.put("root.<xmlattr>.status_code", 200);
@@ -2278,19 +2345,17 @@ namespace nvhttp {
       }
     });
 
-    auto current_appid = proc::proc.running();
-    if (current_appid == 0) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", 503);
-      tree.put("root.<xmlattr>.status_message", "No running app to resume");
-
-      return;
-    }
-
     const auto identity = request_identity(request);
     if (!identity) {
       tree.put("root.<xmlattr>.status_code", 401);
       tree.put("root.resume", 0);
+      return;
+    }
+    const auto current_appid = proc::proc.running();
+    if (current_appid == 0) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "No running app to resume");
       return;
     }
     const auto access = app_access(*identity, config::stream.require_registered_app || identity->entry.has_value());

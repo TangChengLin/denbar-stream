@@ -26,6 +26,7 @@ extern "C" {
 
 // local includes
 #include "src/config.h"
+#include "src/denbar/media_observation.h"
 #include "src/input.h"
 #include "src/platform/virtualhid_input.h"
 #include "src/utility.h"
@@ -657,7 +658,9 @@ TEST_F(InputGamepadSessionTest, ReusesGamepadsAcrossPauseAndDestroysThemOnTermin
   EXPECT_EQ(input::testing::gamepad_id(resumed, 0), original_id);
   EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad + 1);
 
+  EXPECT_FALSE(input::retained_inputs_idle());
   input::terminate_gamepads(session_id);
+  EXPECT_TRUE(input::retained_inputs_idle());
   EXPECT_EQ(input::testing::gamepad_id(resumed, 0), -1);
   EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad);
 

@@ -25,6 +25,9 @@
 #ifdef _WIN32
   // lib includes
   #include <windows.h>
+
+  // local includes
+  #include <src/denbar/instance/local_media_client.h>
 #endif
 
 // local includes
@@ -120,6 +123,7 @@ namespace {
     std::jthread protocol_thread;  ///< Production HTTP pairing and certificate-protected HTTPS listeners.
     std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTPS>> management;  ///< Authenticated local adapter.
     SimpleWeb::CaseInsensitiveMultimap headers;  ///< Per-fixture Basic and CSRF credentials.
+    const std::string password = crypto::rand_alphabet(32);  ///< Ephemeral management secret for the pinned client.
 
     /** @brief Install temporary identities, start only the networking subsystems and authenticate the adapter. */
     void SetUp() override {
@@ -142,7 +146,6 @@ namespace {
       config::sunshine.flags.reset(config::flag::FRESH_STATE);
       config::sunshine.flags.reset(config::flag::PIN_STDIN);
       config::sunshine.username = "adapter";
-      const auto password = crypto::rand_alphabet(32);
       config::sunshine.salt = crypto::rand_alphabet(16);
       config::sunshine.password = util::hex(crypto::hash(password + config::sunshine.salt)).to_string();
       config::stream.require_registered_app = true;
@@ -436,6 +439,109 @@ namespace {
       }
     }
   };
+
+#ifdef _WIN32
+  /** @brief Drive real mTLS pairing and targeted revocation through the instance's pinned adapter. */
+  TEST_F(DenbarPairingWindowWire, InstancePinsBeforeBasicAndRevokesOnlyItsDesktopClient) {
+    using namespace denbar::instance;
+    const auto port = net::map_port(confighttp::PORT_HTTPS);
+    local_media_client_t wrong(test_loopback(std::string(64, '0'), config::sunshine.username, password, port));
+    EXPECT_THROW((void) wrong.clients(), std::exception);
+    std::ifstream input(config::nvhttp.cert);
+    const std::string pem {std::istreambuf_iterator<char>(input), {}};
+    local_media_client_t media(test_loopback(::fingerprint(pem), config::sunshine.username, password, port));
+    ASSERT_TRUE(media.clients().empty());
+    const auto idle = media.observe();
+    EXPECT_EQ(idle.at("idle"), true);
+    EXPECT_EQ(idle.at("desktop"), true);
+    EXPECT_EQ(idle.at("game"), true);
+    EXPECT_EQ(idle.at("streams"), 0);
+    EXPECT_EQ(idle.at("connected"), false);
+    EXPECT_EQ(idle.at("appId"), "0");
+    EXPECT_EQ(idle.at("pairingIdle"), true);
+    EXPECT_FALSE(idle.contains("certificateSha256"));
+    const auto id = new_id();
+    auto cleanup = util::fail_guard([&] {
+      nvhttp::close_pairing_window(id);
+    });
+    const auto pin = "0" + crypto::rand_alphabet(3, "0123456789");
+    const auto reply = media.open(id, "127.0.0.1", pin, "desktop", [] {
+      return 30;
+    });
+    ASSERT_EQ(reply.status, 201);
+    ASSERT_EQ(reply.body.at("status"), "waiting");
+    EXPECT_EQ(media.observe().at("pairingIdle"), false);
+    ASSERT_NO_FATAL_FAILURE(exchange(pin, true, true));
+    const auto paired = media.window(id);
+    ASSERT_EQ(paired.status, 200);
+    ASSERT_EQ(paired.body.at("status"), "paired");
+    const auto uuid = paired.body.at("clientUuid").get<std::string>();
+    const auto clients = media.clients();
+    ASSERT_EQ(clients.size(), 1u);
+    EXPECT_EQ(clients.at(0).at("name"), id);
+    EXPECT_EQ(clients.at(0).at("uuid"), uuid);
+    EXPECT_EQ(clients.at(0).at("certificateSha256"), ::fingerprint(box.x509));
+    EXPECT_EQ(clients.at(0).at("entryType"), "desktop");
+    EXPECT_EQ(clients.at(0).at("enabled"), true);
+    EXPECT_FALSE(clients.at(0).contains("directDesktopOrigin"));
+    EXPECT_EQ(media.close(id).status, 200);
+    EXPECT_EQ(media.close(id).status, 404);
+    ASSERT_EQ(media.clients().size(), 1u);
+    ASSERT_TRUE(media.unpair(uuid));
+    EXPECT_TRUE(media.clients().empty());
+    const auto cleared = media.observe();
+    EXPECT_EQ(cleared.at("generation"), idle.at("generation"));
+    EXPECT_EQ(cleared.at("persistent"), true);
+    EXPECT_EQ(cleared.at("pairingIdle"), true);
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    SimpleWeb::Client<SimpleWeb::HTTPS> reconnect(destination(nvhttp::PORT_HTTPS), true, (directory / "box.pem").string(), (directory / "box-key.pem").string(), config::nvhttp.cert);
+    reconnect.config.timeout = 5;
+    const auto rejected = parse_root(reconnect.request("GET", "/applist")->content.string());
+    EXPECT_EQ(rejected.get<int>("<xmlattr>.status_code"), 401);
+  }
+#endif
+
+  /** @brief The instance endpoint requires authentication and rejects ambiguous or external state as durable. */
+  TEST_F(DenbarPairingWindowWire, InstanceStateCannotAttestChangedOrTemporaryTrust) {
+    const auto endpoint = "/api/denbar/instance-state";
+    EXPECT_TRUE(management->request("GET", endpoint)->status_code.starts_with("401"));
+    const auto persistent = [&] {
+      return json::parse(management->request("GET", endpoint, "", headers)->content.string()).at("persistent").get<bool>();
+    };
+    std::ofstream(config::nvhttp.file_state) << R"({"fixture":true})";
+    EXPECT_TRUE(persistent());
+    config::sunshine.flags.set(config::flag::FRESH_STATE);
+    EXPECT_FALSE(persistent());
+    config::sunshine.flags.reset(config::flag::FRESH_STATE);
+    std::ofstream(config::nvhttp.file_state) << "unreadable state";
+    EXPECT_FALSE(persistent());
+    std::ofstream(config::nvhttp.file_state) << R"({"root":{"named_devices":[{"name":"foreign"}]}})";
+    EXPECT_FALSE(persistent());
+  }
+
+  /** @brief Replaying one ULID cannot renew a live window or import extra control-plane fields. */
+  TEST_F(DenbarPairingWindowWire, ManagedReplayCannotExtendOrChangeDesktopWindow) {
+    const std::string id = "01J00000000000000000000001";
+    auto cleanup = util::fail_guard([&] {
+      nvhttp::close_pairing_window(id);
+    });
+    json body {{"sessionId", id}, {"address", "127.0.0.1"}, {"pin", crypto::rand_alphabet(4, "0123456789")}, {"ttlSeconds", 1}, {"entryType", "desktop"}};
+    auto extra = body;
+    extra["attemptId"] = id;
+    EXPECT_TRUE(management->request("POST", window_path, extra.dump(), headers)->status_code.starts_with("400"));
+    ASSERT_TRUE(management->request("POST", window_path, body.dump(), headers)->status_code.starts_with("201"));
+    body["ttlSeconds"] = 120;
+    body["entryType"] = "game";
+    EXPECT_TRUE(management->request("POST", window_path, body.dump(), headers)->status_code.starts_with("409"));
+    nvhttp::expire_pair_sessions(std::chrono::steady_clock::now() + 2s);
+    const auto reply = management->request("GET", std::string(window_path) + "?sessionId=" + id, "", headers);
+    const auto state = json::parse(reply->content.string());
+    EXPECT_EQ(state.at("entryType"), "desktop");
+    EXPECT_EQ(state.at("status"), "expired");
+    EXPECT_FALSE(nvhttp::test_support::window_holds_pin());
+    EXPECT_TRUE(management->request("POST", window_path, body.dump(), headers)->status_code.starts_with("409"));
+  }
 
   /** @brief The instance receives the new UUID after native proof and the original box can reconnect. */
   TEST_F(DenbarPairingWindowWire, ApprovedBoxGetsOneUuidAndReconnectsWithItsCertificate) {
@@ -753,6 +859,19 @@ namespace {
     const json open {{"sessionId", session_id}, {"address", "127.0.0.1"}, {"pin", "0123"}, {"ttlSeconds", 30}};
     EXPECT_EQ(management->request("POST", window_path, open.dump(), headers)->status_code, "409 Conflict");
     EXPECT_TRUE(nvhttp::pairing_window_status(session_id).empty());
+  }
+
+  /** @brief A foreign trust update is never erased to make a targeted revocation appear successful. */
+  TEST_F(DenbarPairingWindowWire, UnpairDoesNotOverwriteAnExternalClient) {
+    const auto uuid = nvhttp::test_support::add_client("leased-box", box.x509, true);
+    ASSERT_FALSE(uuid.empty());
+    const auto external = R"({"root":{"uniqueid":"changed","named_devices":[{"name":"foreign"}]}})";
+    std::ofstream(config::nvhttp.file_state) << external;
+    const auto reply = management->request("POST", "/api/clients/unpair", json {{"uuid", uuid}}.dump(), headers);
+    EXPECT_TRUE(reply->status_code.starts_with("503"));
+    EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(box.x509));
+    std::ifstream disk(config::nvhttp.file_state);
+    EXPECT_EQ(json::parse(disk), json::parse(external));
   }
 
   /** @brief Revocation denies TLS and cancels pending RTSP immediately, and the same UUID can retry persistence. */

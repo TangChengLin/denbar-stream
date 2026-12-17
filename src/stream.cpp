@@ -26,6 +26,7 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "denbar/media_observation.h"
 #include "denbar/stream_metrics.h"
 #include "display_device.h"
 #include "globals.h"
@@ -789,9 +790,15 @@ namespace stream {
           }
           break;
         case ENET_EVENT_TYPE_CONNECT:
+          if (auto metrics = session->config.monitor.stream_metrics) {
+            metrics->control_connected(true);
+          }
           BOOST_LOG(info) << "CLIENT CONNECTED"sv;
           break;
         case ENET_EVENT_TYPE_DISCONNECT:
+          if (auto metrics = session->config.monitor.stream_metrics) {
+            metrics->control_connected(false);
+          }
           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
           // No more clients to send video data to ^_^
           if (session->state == session::state_e::RUNNING) {
@@ -2261,6 +2268,12 @@ namespace stream {
      */
     const std::string &client_cert(session_t &session) {
       return session.client_cert;
+    }
+
+    denbar::transport_t observe(const session_t &session) {
+      const auto &monitor = session.config.monitor;
+      const auto [connected, sent] = monitor.stream_metrics ? monitor.stream_metrics->delivery() : std::pair {false, false};
+      return {monitor.run_id, session.client_cert, connected && session.state.load() == state_e::RUNNING, sent};
     }
 
     /**

@@ -121,10 +121,21 @@ namespace denbar {
       ++pending_.send_failures;
       return;
     }
+    sent_ = true;
     ++pending_.sent;
     if (repeated) {
       ++pending_.repeated;
     }
+  }
+
+  void stream_metrics_t::control_connected(bool connected) {
+    std::lock_guard lock(mutex_);
+    connected_ = connected;
+  }
+
+  std::pair<bool, bool> stream_metrics_t::delivery() {
+    std::lock_guard lock(mutex_);
+    return {connected_, sent_};
   }
 
   std::optional<frame_window_t> stream_metrics_t::take_window(clock::time_point now) {

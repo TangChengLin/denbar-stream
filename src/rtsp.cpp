@@ -25,6 +25,7 @@ extern "C" {
 #include "config.h"
 #include "denbar/host.h"
 #include "denbar/listener.h"
+#include "denbar/media_observation.h"
 #include "denbar/protocol.h"
 #include "display_device.h"
 #include "globals.h"
@@ -622,6 +623,16 @@ namespace rtsp_stream {
       return (int) _session_slots->size();
     }
 
+    /** @brief Copy evidence without advancing the RTSP cleanup state machine. */
+    std::vector<denbar::transport_t> observations() {
+      auto lg = _session_slots.lock();
+      std::vector<denbar::transport_t> result;
+      for (const auto &slot : *_session_slots) {
+        result.emplace_back(stream::session::observe(*slot));
+      }
+      return result;
+    }
+
     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
 
     /**
@@ -787,6 +798,10 @@ namespace rtsp_stream {
     server.clear(false);
 
     return server.session_count();
+  }
+
+  std::vector<denbar::transport_t> observations() {
+    return server.observations();
   }
 
   void terminate_sessions() {

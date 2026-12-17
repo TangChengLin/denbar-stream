@@ -29,6 +29,7 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "denbar/media_observation.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
@@ -348,6 +349,7 @@ namespace input {
   struct retained_input_state_t {
     std::mutex mutex;  ///< Synchronizes retained session access across transport threads.
     retained_input_map_t inputs;  ///< Paused input sessions keyed by paired-client identity.
+    std::size_t pending_destruction {};  ///< Input tasks yet to finish releasing the devices.
   };
 
   /**
@@ -2342,17 +2344,34 @@ namespace input {
     }
   }
 
+  bool retained_inputs_idle() {
+    auto &state = retained_input_state();
+    std::lock_guard lock {state.mutex};
+    return state.inputs.empty() && state.pending_destruction == 0;
+  }
+
+  /** @brief Do not publish an empty map as clean until virtual gamepad destruction completes. */
+  void gamepads_destroyed() {
+    auto &state = retained_input_state();
+    std::lock_guard lock {state.mutex};
+    --state.pending_destruction;
+  }
+
   void terminate_gamepads() {
     retained_input_map_t inputs;
     {
       auto &state = retained_input_state();
       std::lock_guard lock {state.mutex};
       state.inputs.swap(inputs);
+      if (!inputs.empty()) {
+        ++state.pending_destruction;
+      }
     }
 
     if (!inputs.empty()) {
       dispatch_input_task([inputs = std::move(inputs)]() {
         destroy_gamepads(inputs);
+        gamepads_destroyed();
       });
     }
   }
@@ -2369,10 +2388,12 @@ namespace input {
 
       input = std::move(iter->second);
       state.inputs.erase(iter);
+      ++state.pending_destruction;
     }
 
     dispatch_input_task([input = std::move(input)]() {
       destroy_gamepads(input);
+      gamepads_destroyed();
     });
   }
 

@@ -12,6 +12,7 @@
 #include <optional>
 #include <stop_token>
 #include <string_view>
+#include <utility>
 
 // local includes
 #include "src/nvenc/nvenc_frame_timings.h"
@@ -99,6 +100,10 @@ namespace denbar {
      * @param repeated Whether the frame lacked a new capture timestamp.
      */
     void record_send(bool success, bool repeated);
+    /** @brief Record actual ENet control channel connection or teardown. */
+    void control_connected(bool connected);
+    /** @brief Return connection and complete-frame evidence independently of reporting windows. */
+    std::pair<bool, bool> delivery();
     /**
      * @brief Drain a window after at least ten seconds, including an empty observed window.
      * @param now Snapshot time, injectable for deterministic tests.
@@ -116,6 +121,8 @@ namespace denbar {
     std::mutex mutex_;  ///< Protects lifecycle, counters and accumulated durations.
     std::condition_variable_any wake_;  ///< Wakes the reporter on start or stop request.
     bool started_ {};  ///< False until the video ping has succeeded.
+    bool connected_ {};  ///< True after a control connect and before disconnect.
+    bool sent_ {};  ///< Sticky after the first complete successful send.
     clock::time_point window_started_ {};  ///< Origin for the current observation window.
     frame_window_t pending_;  ///< Counters not yet included in a completed snapshot.
     double nvenc_total_ms_ {};  ///< Sum of successful measured NVENC call durations.

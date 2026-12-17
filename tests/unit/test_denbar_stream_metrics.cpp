@@ -37,6 +37,22 @@ namespace {
   }
 }  // namespace
 
+/** @brief A successful full send remains observable after a reporter drains its own window. */
+TEST(DenbarStreamMetrics, DeliveryEvidenceSeparatesTheControlChannelFromCompleteFrames) {
+  denbar::stream_metrics_t metrics;
+  metrics.record_send(true, false);
+  EXPECT_EQ(metrics.delivery(), (std::pair {false, false}));
+  metrics.start({});
+  metrics.control_connected(true);
+  metrics.record_send(false, false);
+  EXPECT_EQ(metrics.delivery(), (std::pair {true, false}));
+  metrics.record_send(true, false);
+  ASSERT_TRUE(metrics.take_window(denbar::stream_metrics_t::clock::time_point {} + 10s));
+  EXPECT_EQ(metrics.delivery(), (std::pair {true, true}));
+  metrics.control_connected(false);
+  EXPECT_EQ(metrics.delivery(), (std::pair {false, true}));
+}
+
 TEST(DenbarStreamMetrics, StartsOnlyAfterVideoPingAndReportsAtTenSeconds) {
   denbar::stream_metrics_t metrics;
   const denbar::stream_metrics_t::clock::time_point origin {};

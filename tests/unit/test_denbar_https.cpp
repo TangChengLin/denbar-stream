@@ -128,6 +128,18 @@ TEST_F(DenbarHttps, DisableOrUnpairAfterHandshakeRejectsTheDelayedRequest) {
   EXPECT_TRUE(request(*next).ends_with("next"));
 }
 
+/** @brief A request delayed until after revocation cannot use a previous TLS handshake to resume. */
+TEST_F(DenbarHttps, RevokedHandshakeCannotResumeWhileAnotherClientIsAdmitted) {
+  auto old = connect("previous-lease");
+  const auto uuid = clients.back();
+  // Finish both handshakes before revocation. The single listener waits for close_notify on a rejected TLS connection.
+  auto current = connect("current-lease");
+  ASSERT_TRUE(nvhttp::unpair_client(uuid));
+  EXPECT_NE(request(*old, "/resume?rikey=00000000000000000000000000000000&rikeyid=1").find("status_code=\"401\""), std::string::npos);
+  EXPECT_FALSE(nvhttp::unpair_client(uuid));
+  EXPECT_TRUE(request(*current).ends_with("current-lease"));
+}
+
 TEST_F(DenbarHttps, RealLaunchAndCancelRespectTheSharedConfigurationGate) {
   auto &gate = denbar::session_gate();
   const auto token = gate.begin_config_update();

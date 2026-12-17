@@ -50,6 +50,7 @@
 #include "crypto.h"
 #include "denbar/host.h"
 #include "denbar/listener.h"
+#include "denbar/media_observation.h"
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
@@ -2918,6 +2919,15 @@ namespace confighttp {
     server.resource["^/api/denbar/profiles/apply$"]["POST"] = applyDenbarProfile;
     server.resource["^/api/denbar/host-profile$"]["GET"] = exportDenbarHostProfile;
     server.resource["^/api/denbar/diagnostics$"]["GET"] = getDenbarDiagnostics;
+    server.resource["^/api/denbar/instance-state$"]["GET"] = [](const resp_https_t &response, const req_https_t &request) {
+      if (!net::normalize_address(request->remote_endpoint().address()).is_loopback()) {
+        response->write(SimpleWeb::StatusCode::client_error_forbidden);
+        return;
+      }
+      if (authenticate(response, request)) {
+        send_denbar_response(response, SimpleWeb::StatusCode::success_ok, nvhttp::instance_state().dump());
+      }
+    };
     server.resource["^/api/denbar/direct-desktop$"]["POST"] = directDesktop;
     for (const auto method : {"GET", "POST", "DELETE"}) {
       server.resource["^/api/denbar/pairing-window$"][method] = pairingWindow;

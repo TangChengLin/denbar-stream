@@ -1,6 +1,6 @@
 # Windows 实例交接与隔离联调
 
-本仓交付版本、构建物、自动化结果、脱敏样例和三端待验条件见[本次验证记录](instance-validation.md)。
+本轮桌面联调以 [J1 登记与验收](j1-handoff.md)为准。此前本仓交付版本、构建物和自动化结果见[前次验证记录](instance-validation.md)。
 
 ## J0 对照基线
 
@@ -54,6 +54,7 @@ uv run --locked lb-update-clang-format
 | --- | --- |
 | `assetId`、`privateIp`、`gpuModel`、`desktopVersion` | 合成资产与安装清单。地址必须属于本机活动网卡，型号与 NVML 实测相同。缺实测温度或利用率不伪造数值。 |
 | `hostId`、`mediaSha256` | 盒子登记的 GameStream 主机 UUID 和媒体进程实际加载的叶证书 DER SHA-256。与管理端身份分开核对。 |
+| `httpPort`、`httpsPort` | 显式登记实际媒体监听端口，必须与发现响应和本机自检一致。请勿用默认值补齐。 |
 | `managementSha256` | 本机管理 HTTPS 叶证书的 DER SHA-256。两个摘要都用 64 位十六进制，无冒号。 |
 | `boxSource`、`tester`、`userSid` | 本机看到的盒子 IPv4、隔离测试者代号及普通 Windows 游戏用户 SID。只允许该用户的活动控制台。来源不可填主机地址或回环。 |
 | `residueRoots` | 合成账号本单允许使用的测试档案、下载与临时目录的绝对路径数组。仅允许已登记的本机固定盘空目录。缺失、不可读、非空或经过重解析点即拒绝。检查不遍历或删除玩家数据。它只证明列出的目录，无盘还原及任意用户配置的清洁性不在本次证据内。 |

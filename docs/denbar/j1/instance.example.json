@@ -1,0 +1,15 @@
+{
+  "assetId": "LAB-PC-01",
+  "hostId": "aabbccdd-1010-2020-3030-010203040506",
+  "privateIp": "192.0.2.1",
+  "httpPort": 48989,
+  "httpsPort": 48984,
+  "mediaSha256": "EA2FF9458DC96569F71AE4B74021967A68BDB453D4B92A867F891DB635F33B32",
+  "managementSha256": "4E04319D30D9032F08015041453F98D8C73E764D7FF2FDA57D85DBA8240289AB",
+  "boxSource": "192.0.2.2",
+  "gpuModel": "Synthetic GPU",
+  "desktopVersion": "fixture-1",
+  "tester": "synthetic-01",
+  "userSid": "<ordinary-test-account-SID>",
+  "residueRoots": []
+}

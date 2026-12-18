@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root status_code="200">
+  <uniqueid>aabbccdd-1010-2020-3030-010203040506</uniqueid>
+  <HttpsPort>48984</HttpsPort>
+  <ExternalPort>48989</ExternalPort>
+  <MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>
+  <LocalIP>192.0.2.1</LocalIP>
+  <ServerCodecModeSupport>786689</ServerCodecModeSupport>
+  <PairStatus>0</PairStatus>
+</root>

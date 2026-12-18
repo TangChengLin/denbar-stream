@@ -1,0 +1,53 @@
+{
+  "purpose": "offline D1 audit, synthetic time and identifiers, no Java wire format",
+  "sessionId": "01MA375K000000000000000001",
+  "commandId": "01MA375K020000000000000003",
+  "leaseId": "01MA375K010000000000000002",
+  "boot": "01MA375K030000000000000004",
+  "observedAt": "2026-12-18T00:00:01Z",
+  "expiresAt": "2026-12-18T00:02:01Z",
+  "ttlSeconds": 60,
+  "windowDeadline": "2026-12-18T00:01:01Z",
+  "address": "192.0.2.2",
+  "entryType": "desktop",
+  "waiting": {"http": 201, "body": {"status": "waiting"}},
+  "paired": {"status": "paired", "entryType": "desktop", "clientUuid": "11223344-1010-2020-3030-010203040506"},
+  "listed": {
+    "status": true,
+    "named_certs": [
+      {
+        "name": "01MA375K000000000000000001",
+        "uuid": "11223344-1010-2020-3030-010203040506",
+        "enabled": true,
+        "entryType": "desktop",
+        "certificateSha256": "C7A0320C315AE216CB78A53C1CD4A6733096E34697DDB566A7B3D240FEF4DAD1"
+      }
+    ]
+  },
+  "order": [
+    "durable receipt", "cmd.ack", "validated context", "durable deadline",
+    "201 waiting", "window_open", "window_open acknowledged", "cmd.result success",
+    "native pairing", "paired", "named_certs checked", "authorized", "authorized acknowledged"
+  ],
+  "replay": {"deliveries": 3, "envelopes": 3, "journalReopens": 1, "windowPosts": 1, "deadlineExtended": false},
+  "separateSimulatedStream": [
+    {"kind": "CLIENT_CONNECTED", "reason": "enet_control"},
+    {"kind": "FIRST_FRAME", "reason": "complete_video_send"}
+  ],
+  "physicalPresentationVerified": false,
+  "exit": {
+    "delete": {"sessionId": "01MA375K000000000000000001"},
+    "unpair": {"uuid": "11223344-1010-2020-3030-010203040506"},
+    "status": true,
+    "listedAfterReload": {"status": true, "named_certs": []},
+    "oldCertificateXmlStatus": 401,
+    "connected": false,
+    "streams": 0,
+    "inputsIdle": true,
+    "saveRequired": false,
+    "appClosePosts": 1,
+    "appId": "0",
+    "manualReview": "test double",
+    "reusable": false
+  }
+}

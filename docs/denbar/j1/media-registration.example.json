@@ -1,0 +1,24 @@
+{
+  "purpose": "offline worksheet, synthetic values, no Java wire format",
+  "assetId": "LAB-PC-01",
+  "hostId": "aabbccdd-1010-2020-3030-010203040506",
+  "privateIp": "192.0.2.1",
+  "httpPort": 48989,
+  "httpsPort": 48984,
+  "mediaSha256": "EA2FF9458DC96569F71AE4B74021967A68BDB453D4B92A867F891DB635F33B32",
+  "boxSource": "192.0.2.2",
+  "clientSha256": "C7A0320C315AE216CB78A53C1CD4A6733096E34697DDB566A7B3D240FEF4DAD1",
+  "entry": {"gameId": "LAB_DESKTOP", "entryType": "desktop", "appId": "7608024", "version": "fixture-1"},
+  "encryption": {"scheme": "rtspenc", "controlV2": true, "video": true, "audio": true},
+  "candidate": {
+    "id": "LAB_1080P60",
+    "codec": "hevc",
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "bitrateKbps": 20000,
+    "measured": false,
+    "registeredByJava": false
+  },
+  "dispatchAllowed": false
+}

@@ -1,0 +1,5 @@
+{
+  "gateway": {
+    "instanceUrl": "wss://gateway.invalid/ws/instance"
+  }
+}

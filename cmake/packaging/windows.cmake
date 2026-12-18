@@ -10,7 +10,8 @@ install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION "." COMPONENT assets)
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/tools/denbar/"
         DESTINATION "tools/denbar" COMPONENT assets FILES_MATCHING PATTERN "*.ps1")
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/docs/denbar/"
-        DESTINATION "docs/denbar" COMPONENT assets FILES_MATCHING PATTERN "*.md" PATTERN "*.json")
+        DESTINATION "docs/denbar" COMPONENT assets FILES_MATCHING PATTERN "*.md" PATTERN "*.json"
+        PATTERN "j1/*.xml" PATTERN "j1/cases.tsv" PATTERN "j1/SHA256SUMS")
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/scripts/denbar/"
         DESTINATION "." COMPONENT assets FILES_MATCHING PATTERN "*.cmd")
 

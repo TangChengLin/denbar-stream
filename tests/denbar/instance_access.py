@@ -5,9 +5,11 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import secrets
+import select
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -267,6 +269,31 @@ def checkpoint(root):
     with closing(sqlite3.connect((root / "v1-simulator.db").as_uri() + "?mode=ro", uri=True)) as db:
         state = json.loads(db.execute("SELECT state FROM host").fetchone()[0])
     return state
+
+
+def journal_guards(root, binary, listener, server, frames):
+    """Reject a Windows read-only simulator file and a second writer before either reaches the gateway."""
+    def reject_start():
+        result = subprocess.run([binary, "--simulate-v1"], cwd=root, capture_output=True, timeout=5)
+        require(result.returncode == 1 and not result.stdout and not select.select([listener], [], [], 0)[0],
+                "unavailable simulator storage reached the gateway")
+
+    journal = root / "v1-simulator.db"
+    original = journal.read_bytes()
+    mode = journal.stat().st_mode
+    try:
+        journal.chmod(stat.S_IREAD)
+        require(journal.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY, "missing read-only attribute")
+        reject_start()
+        require(journal.read_bytes() == original, "read-only startup changed the database")
+    finally:
+        journal.chmod(mode)
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        wire = Wire(client, frames)
+        reject_start()
+        wire.next("ping")
+    require(checkpoint(root)["prepareCount"] == 0, "unexpected simulator work")
+    print("Read-only database and duplicate writer rejected before connection, original peer available")
 
 
 def independent_roots(binary, listener, gateway, issuer, server, role, frames):
@@ -566,6 +593,7 @@ def main():
         enroll(root, binary)
         reject_reuse(root, binary, role)
         frames = []
+        journal_guards(root, binary, listener, server, frames)
         handshakes(root, binary, listener, server, role, frames)
         registration(root, binary, listener, server, frames)
         lifecycle(root, binary, listener, server, frames)

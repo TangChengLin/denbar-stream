@@ -124,6 +124,11 @@ namespace denbar::instance {
         bool passed = false;
         try {
 #ifdef DENBAR_TEST_PEER
+          // Only the isolated peer can simulate a local service stop without installing SCM entries.
+          if (fs::exists(directory() / "stop-peer")) {
+            shutdown.request_stop();
+            return;
+          }
           if (!fs::exists(directory() / "pause-health")) {
             health = {{"sunshineRunning", true}, {"clientConnected", false}, {"gpuTemperatureC", 52}, {"gpuUtilizationPercent", 11}};
           }

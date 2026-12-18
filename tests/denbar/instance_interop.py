@@ -137,6 +137,16 @@ for (const frame of frames) {
     print(f"Schema OK: {len(schemas)} published instance schemas, {len(examples)} examples, {len(frames)} wire frames")
 
 
+def stop_peer(root, process):
+    """Request the same stop token used by SCM while a loopback read is outstanding."""
+    marker = root / "stop-peer"
+    marker.touch()
+    try:
+        require(process.wait(timeout=5) == 0, "unclean peer exit")
+    finally:
+        marker.unlink(missing_ok=True)
+
+
 def exercise(root, binary, listener, context, frames, command, restart):
     """Check correlation, redelivery, registration recovery, and independent heartbeat timers."""
     if not restart:
@@ -204,8 +214,12 @@ def exercise(root, binary, listener, context, frames, command, restart):
                 require(pings[-1] - health[-1] > 15, "independent ping")
                 (root / "pause-health").unlink()
                 print(f"Heartbeat OK: {len(pings)} pings, 2 health reports, >15s telemetry silence")
+            # Keep the first restart abrupt, then also check an orderly service stop with an open socket.
+            if restart:
+                stop_peer(root, process)
     finally:
-        process.terminate()
+        if process.poll() is None:
+            process.terminate()
         process.wait(timeout=10)
 
 
@@ -289,8 +303,10 @@ def reconnect(root, binary, listener, context, frames, prepare, examples):
                         frames.append(request)
                         expect("cmd.ack", command_id)
                         expect("cmd.result", command_id, reason)
+                stop_peer(root, process)
     finally:
-        process.terminate()
+        if process.poll() is None:
+            process.terminate()
         out, error = process.communicate(timeout=10)
     require(not out and not error, "unexpected gateway logging")
     with sqlite3.connect((root / "commands.db").as_uri() + "?mode=ro", uri=True) as journal:
@@ -303,6 +319,69 @@ def reconnect(root, binary, listener, context, frames, prepare, examples):
     print("Reconnect OK: two reconnects, early command rejected, result recovered, conflict and restore denied")
     if examples:
         print(f"Published replay OK: {len(examples)} commands, two receipts each, one completion each, no lease")
+
+
+def saturated_redelivery(root, binary, listener, context, frames, prepare):
+    """Bound a redelivery burst while the first execution is slow and recover its only result."""
+    (root / "slow-command").touch()
+    payload = dict(prepare["payload"], commandId=new_id(), sessionId=new_id())
+    process = subprocess.Popen([binary], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for attempt in range(2):
+            raw, _ = listener.accept()
+            raw.settimeout(7)
+            with context.wrap_socket(raw, server_side=True) as client:
+                upgrade(client)
+                hello = receive(client)
+                frames.append(hello)
+                require(hello["type"] == "hello", "missing burst registration")
+                if attempt:
+                    require(hello["payload"]["lastCompletedCommandId"] == payload["commandId"], "lost queued execution")
+                    (root / "slow-command").unlink()
+                reply(client, hello, frames)
+                for _ in range(1 if attempt else 18):
+                    request = dict(prepare, id=new_id(), ts=int(time.time() * 1000), payload=payload)
+                    send(client, request)
+                    frames.append(request)
+                acks = 0
+                started = time.monotonic()
+                while True:
+                    frame = receive(client)
+                    frames.append(frame)
+                    if frame["type"] == "ping":
+                        reply(client, frame, frames)
+                    elif frame["type"] == "cmd.ack":
+                        acks += 1
+                        require(frame["payload"] == {"commandId": payload["commandId"]} and
+                                time.monotonic() - started < 5, "burst receipt mismatch")
+                        if not attempt and acks == 17:
+                            # One active execution plus sixteen queued replays. No receipt for excess work.
+                            try:
+                                require(not client.recv(1), "unbounded redelivery queue")
+                            except (ConnectionResetError, ssl.SSLEOFError):
+                                pass
+                            break
+                    elif frame["type"] == "cmd.result":
+                        require(attempt and acks == 1 and frame["payload"] ==
+                                {"commandId": payload["commandId"], "success": False,
+                                 "reason": "capability_unavailable"}, "invalid burst result")
+                        break
+                    else:
+                        require(frame["type"] in ("event", "health"), "unexpected burst message")
+                if attempt:
+                    stop_peer(root, process)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        out, error = process.communicate(timeout=10)
+    require(not out and not error, "unexpected burst logging")
+    with sqlite3.connect((root / "commands.db").as_uri() + "?mode=ro", uri=True) as journal:
+        count = journal.execute("SELECT COUNT(*) FROM commands WHERE session=? AND completed IS NOT NULL",
+                                (payload["sessionId"],)).fetchone()
+        require(count == (1,) and journal.execute("SELECT state FROM host").fetchone() == ("null",),
+                "burst created an additional result or lease")
+    journal.close()
+    print("Burst OK: one active, sixteen queued, excess unacknowledged, one durable result after reconnect")
 
 
 def main():
@@ -342,6 +421,7 @@ def main():
         print("mTLS WSS OK: 2 process starts, 4 receipts, durable rejection without negotiated capability")
         examples = published_commands(sys.argv[2]) if len(sys.argv) == 3 else []
         reconnect(root, binary, listener, context, frames, command, examples)
+        saturated_redelivery(root, binary, listener, context, frames, command)
         if len(sys.argv) == 3:
             check_schema(sys.argv[2], frames)
 

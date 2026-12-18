@@ -123,6 +123,31 @@ function Get-DenbarJ1Instance {
     return @{version=(Get-Item -LiteralPath $exe).VersionInfo.ProductVersion;sha256=(Get-DenbarSha256 $exe)}
 }
 
+## @brief Check only the stored candidate tuple. No configuration label proves capture, encoding or Java approval.
+function Get-DenbarJ1ModeHint($Collection) {
+    if (!$Collection -or $Collection.schemaVersion -ne 1 -or !$Collection.activeProfileId -or
+        $Collection.profiles -isnot [array]) { return 'unknown' }
+    $active = @($Collection.profiles | Where-Object { $_.id -ceq $Collection.activeProfileId })
+    if ($active.Count -ne 1 -or $active[0].allowedModes -isnot [array] -or
+        $active[0].allowExperimental -isnot [bool] -or $active[0].requireHardware -isnot [bool]) { return 'unknown' }
+    $profile = $active[0]
+    if ($profile.capture -cne 'ddx' -or $profile.encoder -cne 'nvenc' -or !$profile.requireHardware) { return 'not_configured' }
+    $modes = @($profile.allowedModes | Where-Object {
+        $_.codec -ceq 'hevc' -and $_.width -eq 1920 -and $_.height -eq 1080 -and $_.fps -eq 60
+    })
+    if (!$modes.Count) { return 'not_configured' }
+    if ($modes.Count -ne 1) { return 'unknown' }
+    $mode = $modes[0]
+    foreach ($field in @('width','height','fps','maxBitrateKbps')) {
+        if ($mode.$field -isnot [int] -and $mode.$field -isnot [long]) { return 'unknown' }
+    }
+    if ($mode.maxBitrateKbps -lt 20000) { return 'not_configured' }
+    if ($mode.maxBitrateKbps -gt 200000 -or $mode.qualification -cnotin @('Verified','Experimental')) { return 'unknown' }
+    if ($mode.qualification -ceq 'Verified' -and !$mode.qualificationId) { return 'unknown' }
+    if ($mode.qualification -ceq 'Experimental' -and !$profile.allowExperimental) { return 'not_configured' }
+    return 'configured_only'
+}
+
 ## @brief Read the active deployment, verifying its manifest, private state and public certificate under Windows ACLs.
 function Get-DenbarJ1Installation {
     $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'DenbarStream'
@@ -150,10 +175,19 @@ function Get-DenbarJ1Installation {
     if (!$trust.uniqueid) { throw 'Missing protected media identity.' }
     $stored = if ($trust.named_devices -or $trust.devices) { 'present' } else { 'none_observed' }
     $mandatory = (Get-DenbarImageOption $settings 'lan_encryption_mode') -eq '2' -and (Get-DenbarImageOption $settings 'wan_encryption_mode') -eq '2'
+    $profile = Join-Path $state.configRoot 'denbar-profiles.json'
+    $profileHash = $null
+    $modeHint = 'unknown'
+    if (Test-Path -LiteralPath ($profile + '.journal')) { throw 'Pending profile transaction.' }
+    if (Test-Path -LiteralPath $profile -PathType Leaf) {
+        Test-DenbarWindowsProtection $profile $true $false
+        $profileHash = Get-DenbarSha256 $profile
+        $modeHint = Get-DenbarJ1ModeHint (Read-DenbarJson $profile)
+    }
     return @{hostId=$trust.uniqueid;httpPort=[int]$state.basePort;httpsPort=([int]$state.basePort - 5);leaf=$digest;processId=$child.pid;
         mediaVersion=(Get-Item -LiteralPath $child.path).VersionInfo.ProductVersion;mediaHash=(Get-DenbarSha256 $child.path);
         manifestHash=$state.manifestHash;sourceCommit=$manifest.build.sourceCommit;sourceDirty=$manifest.build.sourceDirty
-        encryptionRequired=$mandatory;storedTrust=$stored;instance=(Get-DenbarJ1Instance)}
+        encryptionRequired=$mandatory;storedTrust=$stored;instance=(Get-DenbarJ1Instance);profileHash=$profileHash;modeHint=$modeHint}
 }
 
 ## @brief Emit only the approved public mapping, with observed source distinguished from an expected address.
@@ -170,7 +204,7 @@ function New-DenbarJ1Report([string]$Asset,[string]$Address,[string]$ExpectedBox
         mediaVersion=$Local.mediaVersion;mediaExeSha256=$Local.mediaHash;instance=$Local.instance
         httpPort=$Info.httpPort;httpsPort=$Info.httpsPort;hostIdMatched=$true;leafMatched=$true
         codecFlags=$Info.codecs;hevcAdvertised=[bool]($Info.codecs -band 256);encryptionRequiredInConfig=$Local.encryptionRequired
-        storedTrust=$Local.storedTrust;boxSourceObserved=[bool]$seen;profileVerified=$false;dispatch='not_evaluated'
+        storedTrust=$Local.storedTrust;boxSourceObserved=[bool]$seen;hevc1080p60At20000=$Local.modeHint;profileVerified=$false;dispatch='not_evaluated'
     }
     if ($ShowPublicIdentity) {
         $result.assetId=$Asset
@@ -194,7 +228,7 @@ function Get-DenbarJ1Evidence([string]$Asset,[string]$Address,[string]$ExpectedB
         $connections = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.OwningProcess -eq $local.processId -and $_.RemoteAddress -ceq $ExpectedBox })
     }
     $after = Get-DenbarJ1Installation
-    foreach ($field in @('processId','manifestHash','mediaHash','hostId','leaf','httpPort','httpsPort','storedTrust','encryptionRequired')) {
+    foreach ($field in @('processId','manifestHash','mediaHash','hostId','leaf','httpPort','httpsPort','storedTrust','encryptionRequired','modeHint','profileHash')) {
         if ($after[$field] -cne $local[$field]) { throw 'Unstable deployment.' }
     }
     return New-DenbarJ1Report $Asset $Address $ExpectedBox $local $info $connections -ShowPublicIdentity:$ShowPublicIdentity

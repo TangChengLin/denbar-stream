@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "j1-isolated-probe",
+  "revision": "unmeasured-1",
+  "capture": "ddx",
+  "encoder": "nvenc",
+  "adapterName": "",
+  "outputId": "",
+  "requireHardware": true,
+  "allowExperimental": true,
+  "allowedModes": [
+    {
+      "codec": "hevc",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "maxBitrateKbps": 20000,
+      "qualification": "Experimental",
+      "qualificationId": ""
+    }
+  ]
+}

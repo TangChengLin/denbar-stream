@@ -16,6 +16,44 @@ function Assert-J1Refuses([scriptblock]$Check,[string]$Reason) {
 }
 
 $script:checks = 0
+$probePath = Join-Path $PSScriptRoot '../../docs/denbar/j1-desktop-profile.example.json'
+$probe = Read-DenbarJson $probePath
+$candidate = @{schemaVersion=1;activeProfileId=$probe.id;profiles=@($probe)}
+Assert-J1 ($probe.allowedModes.Count -eq 1 -and $probe.allowedModes[0].qualification -ceq 'Experimental' -and
+    !$probe.allowedModes[0].qualificationId) 'The discovery probe must never claim measured qualification.'
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'configured_only') 'The explicit laboratory profile should admit the test budget.'
+$defaults = Get-DenbarImageProfileText '' '' | ConvertFrom-Json
+Assert-J1 ((Get-DenbarJ1ModeHint $defaults) -ceq 'not_configured') 'High resolution modes do not imply 1080p60 support.'
+$retained = Get-DenbarImageProfileText ($candidate | ConvertTo-Json -Depth 12) '' | ConvertFrom-Json
+Assert-J1 ((Get-DenbarJ1ModeHint $retained) -ceq 'configured_only') 'A staged hardware image must preserve an explicitly supplied test mode.'
+foreach ($key in @('width','height','fps','codec','maxBitrateKbps','qualification')) {
+    $mode = $probe.allowedModes[0]
+    $old = $mode.$key
+    $mode.$key = if ($key -eq 'maxBitrateKbps') { 19999 } elseif ($key -eq 'qualification') { 'Verified' } else { 'invalid' }
+    Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -cne 'configured_only') 'Reject malformed profiles, insufficient budget and unsubstantiated qualification.'
+    $mode.$key = $old
+}
+$probe.allowExperimental = $false
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'not_configured') 'Disabled experiments cannot admit this probe.'
+$probe.allowExperimental = 'true'
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'unknown') 'String booleans are ambiguous.'
+$probe.allowExperimental = $true
+$probe.encoder = 'quicksync'
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'not_configured') 'Other GPU profiles cannot validate this host.'
+$probe.encoder = 'nvenc'
+$probe.allowedModes[0].maxBitrateKbps = '20000'
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'unknown') 'Do not coerce numeric strings.'
+$probe.allowedModes[0].maxBitrateKbps = 200001
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'unknown') 'Respect the native upper bound.'
+$probe.allowedModes[0].maxBitrateKbps = 20000
+$probe.allowedModes[0].qualification = 'Verified'
+$probe.allowedModes[0].qualificationId = 'opaque-reference'
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'configured_only') 'A qualification label alone never verifies this session.'
+$probe.allowedModes += $probe.allowedModes[0]
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'unknown') 'Duplicate tuples must fail closed.'
+Assert-J1 ((Get-DenbarJ1ModeHint $null) -ceq 'unknown') 'A missing profile must remain unknown.'
+$candidate.profiles += $probe
+Assert-J1 ((Get-DenbarJ1ModeHint $candidate) -ceq 'unknown') 'Duplicate active profiles must fail closed.'
 $identity = 'aabbccdd-1010-2020-3030-010203040506'
 $sample = '<root status_code="200"><uniqueid>'+ $identity +'</uniqueid><LocalIP>192.0.2.1</LocalIP>' +
     '<ExternalPort>48989</ExternalPort><HttpsPort>48984</HttpsPort><PairStatus>0</PairStatus>' +
@@ -106,6 +144,7 @@ $snapshot.service.state = 'Stopped'
 Assert-J1Refuses { Get-DenbarJ1Process $paths $snapshot } 'Stopped SCM service was accepted.'
 
 $installation = @{hostId=$identity;httpPort=48989;httpsPort=48984;leaf=$digest;processId=11;mediaVersion='0.0.0-test';mediaHash=('A' * 64);
+                  profileHash=('D' * 64);modeHint='configured_only';
                   manifestHash=('B' * 64);sourceCommit=('a' * 40);encryptionRequired=$true;storedTrust='present';instance=$null}
 $incoming = [pscustomobject]@{OwningProcess=11;LocalPort=48984;LocalAddress='192.0.2.1';RemoteAddress='192.0.2.2';State='Established'}
 $arguments = @{Asset='synthetic-01';Address='192.0.2.1';ExpectedBox='192.0.2.2';Local=$installation;Info=$info;Connections=@($incoming)}
@@ -115,6 +154,7 @@ foreach ($secret in @($digest,$identity,'private-host','192.0.2.','synthetic-01'
     Assert-J1 (!$text.Contains($secret)) 'Default report leaked identifying material.'
 }
 Assert-J1 ($redacted.boxSourceObserved -and $redacted.hevcAdvertised -and !$redacted.profileVerified -and $redacted.storedTrust -eq 'present') 'Coverage of redacted evidence is incomplete.'
+Assert-J1 ($redacted.hevc1080p60At20000 -ceq 'configured_only' -and !$redacted.profileVerified) 'Never substitute a configured tuple for hardware acceptance.'
 $shown = New-DenbarJ1Report @arguments -ShowPublicIdentity
 Assert-J1 ($shown.hostId -ceq $identity -and $shown.assetId -ceq 'synthetic-01' -and $shown.mediaSha256 -ceq $digest -and $shown.boxSource -ceq '192.0.2.2') 'Explicit public mapping missing.'
 foreach ($key in @('OwningProcess','LocalPort','RemoteAddress','LocalAddress','State')) {
@@ -158,7 +198,7 @@ Assert-J1Refuses { Get-DenbarJ1Evidence 'fixture' '127.0.0.1' '' } 'Loopback can
 Assert-J1Refuses { Get-DenbarJ1Evidence '' '192.0.2.1' '' } 'Do not guess the asset.'
 Assert-J1Refuses { Get-DenbarJ1Evidence 'fixture' '192.0.2.1' '192.0.2.1' } 'Refuse the wrong peer before probing.'
 Assert-J1 ($script:reads -eq 0) 'Bad input must not cause network traffic or inventory access.'
-foreach ($script:changed in @('leaf','processId','mediaHash','hostId','httpPort','httpsPort','manifestHash','storedTrust','encryptionRequired')) {
+foreach ($script:changed in @('leaf','processId','mediaHash','hostId','httpPort','httpsPort','manifestHash','storedTrust','encryptionRequired','modeHint','profileHash')) {
     $script:reads = 0
     Assert-J1Refuses { Get-DenbarJ1Evidence 'fixture' '192.0.2.1' '192.0.2.2' } 'Changed inventory must not yield a verified identity.'
 }

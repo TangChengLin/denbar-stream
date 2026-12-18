@@ -38,9 +38,10 @@ namespace denbar::instance {
      * @param message Validated and normalized instance command.
      * @param acknowledge Send only after the command is durable.
      * @param execute Policy task owning its input for the lifetime of this receipt.
+     * @param conflict Optional synchronous isolation callback. A lost result must not erase a conflict.
      * @return Deferred result. Run returned tasks serially in receive order while the journal is alive.
      */
-    pending_command_t accept(const json &message, const receipt_t &acknowledge, executor_t execute);
+    pending_command_t accept(const json &message, const receipt_t &acknowledge, executor_t execute, const std::function<void()> &conflict = {});
 
     /**
      * @brief Persist the business command before acknowledgement and save its result before transmission.

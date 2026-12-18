@@ -61,10 +61,12 @@ def execute(binary, test_name, flag, items):
     """Send newline-delimited JSON through an inherited pipe only, collecting allowlisted numeric properties."""
     with tempfile.TemporaryDirectory(prefix="native-", dir=BUILD) as directory:
         xml = Path(directory) / "out.xml"
+        profile = BUILD / ("r1-replay-gcov-" + sha256(binary.read_bytes()).hexdigest()[:16])
         payload = b"".join(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n" for row in items)
         result = subprocess.run([binary, "--gtest_filter=" + test_name, "--gtest_shuffle=0", "--gtest_output=xml:" + str(xml)],
                                 cwd=binary.parent, input=payload, capture_output=True, timeout=180,
-                                env={**os.environ, "GCOV_PREFIX": str(BUILD / "r1-replay-gcov"), flag: str(len(items))})
+                                env={**os.environ, "GCOV_PREFIX": str(profile), flag: str(len(items))})
+        require(b"libgcov profiling error" not in result.stderr, "incompatible coverage profile")
         require(xml.is_file(), "native test did not produce a report")
         cases = ElementTree.parse(xml).findall(".//testcase")
         require(len(cases) == (1 if flag == "DENBAR_R1_CODEC" else len(items)), "native test not executed")

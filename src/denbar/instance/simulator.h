@@ -6,6 +6,7 @@
 
 // standard includes
 #include <atomic>
+#include <mutex>
 
 // local includes
 #include "protocol.h"
@@ -51,6 +52,9 @@ namespace denbar::instance {
     command_journal_t &journal_;  ///< Never shared with the installed service or direct trust.
     std::function<std::int64_t()> clock_;  ///< Absolute UTC for the original command deadline.
     std::atomic_bool held_ {};  ///< Cross-thread self-check latch.
-    json state_;  ///< Only the policy worker mutates the virtual image.
+    std::mutex storage_;  ///< Serializes a gateway conflict with the virtual image commit.
+    json state_;  ///< Non-sensitive durable simulation checkpoint.
+    /** @brief Commit a failed reconciliation while owning the simulation mutex. */
+    void isolate();
   };
 }  // namespace denbar::instance

@@ -36,14 +36,22 @@ namespace denbar::instance {
   }
 
   void simulator_t::quarantine() {
+    // Publish unavailability even if an in-flight virtual commit has not yet returned.
+    held_.store(true);
+    std::lock_guard guard(storage_);
+    isolate();
+  }
+
+  void simulator_t::isolate() {
     held_.store(true);
     state_["phase"] = "quarantined";
     journal_.checkpoint(state_);
   }
 
   std::string simulator_t::execute(const json &frame, bool reconcile, const std::function<bool()> &check) {
+    std::lock_guard guard(storage_);
     if (!ready() || reconcile) {
-      quarantine();
+      isolate();
       return "reconciliation_required";
     }
     const auto &kind = frame.at("type");
@@ -57,7 +65,7 @@ namespace denbar::instance {
       return now < issued || now - issued >= (kind == "cmd.prepare" ? 90000 : 600000);
     };
     if (expired()) {
-      quarantine();
+      isolate();
       return "command_expired";
     }
     if (!check()) {
@@ -94,11 +102,11 @@ namespace denbar::instance {
     journal_.checkpoint(next);
     state_ = std::move(next);
     if (!check()) {
-      quarantine();
+      isolate();
       return "self_check_failed";
     }
     if (expired()) {
-      quarantine();
+      isolate();
       return "command_expired";
     }
     return {};

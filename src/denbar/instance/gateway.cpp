@@ -100,17 +100,13 @@ namespace denbar::instance {
           },
                                               [&connection, frame](bool reconcile) {
                                                 return connection.execute(frame, reconcile);
-                                              }));
+                                              },
+                                              connection.conflict));
         }
         read = socket.async_read(input, asio::use_future);
       }
       if (active.valid() && active.wait_for(0s) == std::future_status::ready) {
-        const auto result = active.get();
-        const auto reason = result.value("reason", "");
-        if (connection.conflict && (reason == "command_conflict" || reason == "session_conflict")) {
-          connection.conflict();
-        }
-        send(envelope("cmd.result", result));
+        send(envelope("cmd.result", active.get()));
       }
       if (!active.valid() && !pending.empty()) {
         // Never touch the WebSocket from a policy worker. Only one task can mutate the lease at a time.

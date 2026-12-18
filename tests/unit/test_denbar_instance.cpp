@@ -370,6 +370,49 @@ namespace {
     EXPECT_FALSE(simulator_t(journal, owner).ready());
   }
 
+  /** @brief Neither a lost socket nor dropping a queued result may undo a conflict isolation. */
+  TEST_F(DenbarInstance, ConflictIsDurableBeforeTheWorkerOrSocketCanDisappear) {
+    command_journal_t journal(database, key);
+    const json owner {{"assetId", "synthetic"}};
+    simulator_t::enroll(journal, owner);
+    simulator_t policy(journal, owner, [] {
+      return 1001;
+    });
+    prepare["payload"]["gameId"] = "simulator-game";
+    EXPECT_EQ(policy.execute(prepare, false, [] {
+      return false;
+    }),
+              "self_check_failed");
+    int fences = 0;
+    const auto enqueue = [&](const json &frame) {
+      return journal.accept(frame, [](const json &) {
+      },
+                            [&](bool retry) {
+                              return policy.execute(prepare, retry, [] {
+                                return true;
+                              });
+                            },
+                            [&] {
+                              ++fences;
+                              policy.quarantine();
+                            });
+    };
+    const auto running = enqueue(prepare);
+    auto altered = prepare;
+    altered["payload"]["sessionId"] = new_id();
+    enqueue(altered);
+    EXPECT_EQ(fences, 1);
+    EXPECT_FALSE(policy.ready());
+    EXPECT_EQ(journal.checkpoint().at("phase"), "quarantined");
+    EXPECT_EQ(running().at("reason"), "reconciliation_required");
+    altered = prepare;
+    altered["payload"]["commandId"] = new_id();
+    const auto second = enqueue(altered);
+    EXPECT_EQ(fences, 2);
+    EXPECT_EQ(second().at("reason"), "session_conflict");
+    EXPECT_EQ(journal.checkpoint().at("prepareCount"), 0);
+  }
+
   /** @brief Enforce the original issue time, including time spent waiting in the work queue. */
   TEST_F(DenbarInstance, SimulatorEnforcesResultBudgetsAndOrder) {
     command_journal_t journal(database, key);

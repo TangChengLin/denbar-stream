@@ -227,6 +227,8 @@ class Wire:
             send(self.client, delivery)
         for _ in range(copies if failure != "command_conflict" else 0):
             require(self.next("cmd.ack") == {"commandId": cid} and time.monotonic() - start < 5, "receipt or deadline")
+        if failure == "command_conflict":
+            self.verdict(False)
         for _ in range(copies):
             body = self.next("cmd.result")
             require(body["commandId"] == cid and body["success"] is (failure is None)
@@ -307,12 +309,64 @@ def lifecycle(root, binary, listener, server, frames):
         wire.submit(restore)
         wire.submit({**prepare, "id": new_id(), "payload": {**prepare["payload"], "sessionId": new_id()}},
                     "command_conflict")
-        wire.verdict(False)
         wire.submit(command("prepare", new_id()), "reconciliation_required")
     held = checkpoint(root)
     require(held["phase"] == "quarantined" and held["imageGeneration"] == 1, "conflict not held")
     print("Simulation passed: four readiness faults, 15 s missing health, continuous ping, one prepare/recycle/restore,"
           " two restarts, conflict quarantine")
+
+
+def dropped_result(root, binary, listener, server, frames):
+    """Lose a successful result in flight and recover it via hello and redelivery on the same process."""
+    request = command("prepare", new_id())
+    delay = root / "slow-command"
+    delay.touch()
+    with peer(root, binary):
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            wire = Wire(client, frames)
+            send(client, request)
+            frames.append(request)
+            require(wire.next("cmd.ack")["commandId"] == request["payload"]["commandId"], "receipt before disconnect")
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            delay.unlink()
+            wire = Wire(client, frames, request["payload"]["commandId"])
+            wire.submit({**request, "id": new_id()})
+            wire.submit(command("recycle", request["payload"]["sessionId"]))
+            wire.submit(command("restore"))
+            expired = command("prepare", new_id(), 90000)
+            wire.submit(expired, "command_expired")
+            wire.verdict(False)
+            wire.submit({**expired, "id": new_id(), "ts": int(time.time() * 1000)}, "command_expired")
+    state = checkpoint(root)
+    require(state["phase"] == "quarantined" and state["prepareCount"] == state["recycleCount"] == state["imageGeneration"] == 1,
+            "lost result duplicated the effect or refreshed a deadline")
+    print("Lost result recovered on reconnect, expired result immutable after redelivery")
+
+
+def inflight_conflict(root, binary, listener, server, frames):
+    """An immediate disconnect must not erase a conflicting delivery queued behind a slow effect."""
+    request = command("prepare", new_id())
+    altered = deepcopy(request)
+    altered["id"] = new_id()
+    altered["payload"]["sessionId"] = new_id()
+    delay = root / "slow-command"
+    delay.touch()
+    with peer(root, binary):
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            wire = Wire(client, frames)
+            send(client, request)
+            frames.append(request)
+            wire.next("cmd.ack")
+            send(client, altered)
+            frames.append(altered)
+            wire.verdict(False)
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            delay.unlink()
+            wire = Wire(client, frames, request["payload"]["commandId"], healthy=False)
+            wire.submit({**request, "id": new_id()}, "reconciliation_required")
+    state = checkpoint(root)
+    require(state["phase"] == "quarantined" and not state["prepareCount"], "conflict disappeared after disconnect")
+    print("In-flight conflict held before execution and preserved after disconnect")
 
 
 def interrupted(root, binary, listener, server, frames):
@@ -391,12 +445,13 @@ def main():
         reject_handshakes(root, binary, listener, server)
         registration(root, binary, listener, server, frames)
         lifecycle(root, binary, listener, server, frames)
-        with tempfile.TemporaryDirectory(dir=binary.parent) as crash:
-            clean = Path(crash)
-            gateway, identity = provision(clean, listener.getsockname()[1])
-            (clean / "role.json").write_text(json.dumps(identity))
-            enroll(clean, binary)
-            interrupted(clean, binary, listener, gateway, frames)
+        for exercise in [interrupted, dropped_result, inflight_conflict]:
+            with tempfile.TemporaryDirectory(dir=binary.parent) as work:
+                clean = Path(work)
+                gateway, identity = provision(clean, listener.getsockname()[1])
+                (clean / "role.json").write_text(json.dumps(identity))
+                enroll(clean, binary)
+                exercise(clean, binary, listener, gateway, frames)
         with verified(ACCESS) as package:
             validate_frames(schemas(package), frames)
         print(f"AJV 2020 passed: {len(frames)} valid v1 loopback frames, no lab traffic")

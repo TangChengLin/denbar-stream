@@ -19,7 +19,7 @@ namespace denbar::instance {
     std::function<json()> health;  ///< Nonblocking telemetry snapshot, null when unavailable.
     std::function<bool()> check;  ///< Current self-check verdict, independent of SCM status.
     std::function<std::string(const json &, bool)> execute;  ///< Local command result reason, empty on success.
-    std::function<void()> conflict {};  ///< Optional isolation latch, called after a serialized conflict.
+    std::function<void()> conflict {};  ///< Optional isolation latch, called immediately on receipt of a conflict.
   };
 
   /**

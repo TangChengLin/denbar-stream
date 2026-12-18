@@ -97,7 +97,7 @@ namespace denbar::instance {
     return accept(message, acknowledge, execute)();
   }
 
-  pending_command_t command_journal_t::accept(const json &message, const receipt_t &acknowledge, executor_t execute) {
+  pending_command_t command_journal_t::accept(const json &message, const receipt_t &acknowledge, executor_t execute, const std::function<void()> &conflict) {
     const auto &payload = message.at("payload");
     const auto id = payload.at("commandId").get<std::string>();
     const auto kind = message.at("type").get<std::string>();
@@ -105,6 +105,9 @@ namespace denbar::instance {
     const auto tag = mac(kind + payload.dump());
     const auto seen = sql("SELECT tag FROM commands WHERE id=?", {id});
     if (seen && *seen != tag) {
+      if (conflict) {
+        conflict();
+      }
       return [id] {
         return json {{"commandId", id}, {"success", false}, {"reason", "command_conflict"}};
       };
@@ -113,13 +116,16 @@ namespace denbar::instance {
     if (!seen) {
       sql("INSERT INTO commands(id,kind,session,tag) VALUES(?,?,?,?)", {id, kind, session, tag}, true);
     }
+    const bool duplicate_session = kind == "cmd.prepare" && sql("SELECT id FROM commands WHERE kind='cmd.prepare' AND session=? ORDER BY rowid LIMIT 1", {session}) != id;
+    if (duplicate_session && conflict) {
+      conflict();
+    }
     acknowledge({{"commandId", id}});
-    return [this, id, kind, session, replay = seen.has_value(), execute = std::move(execute)] {
+    return [this, id, duplicate_session, replay = seen.has_value(), execute = std::move(execute)] {
       // A second receipt may be waiting before the original operation has completed.
       if (const auto cached = sql("SELECT result FROM commands WHERE id=?", {id})) {
         return json::parse(*cached);
       }
-      const bool duplicate_session = kind == "cmd.prepare" && sql("SELECT id FROM commands WHERE kind='cmd.prepare' AND session=? ORDER BY rowid LIMIT 1", {session}) != id;
       const auto reason = duplicate_session ? "session_conflict" : execute(replay);
       json result {{"commandId", id}, {"success", reason.empty()}};
       if (!reason.empty()) {

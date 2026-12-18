@@ -337,7 +337,13 @@ namespace denbar::instance {
   }  // namespace
 }  // namespace denbar::instance
 
-/** @brief Service entry, explicit journal enrollment and read-only role preflight. */
+/**
+ * @brief Service entry, explicit journal enrollment and read-only role preflight.
+ *
+ * @param argc Argument count including the program name.
+ * @param argv Program name and optional local diagnostic or enrollment switch.
+ * @return Zero on success, or one if initialization or the requested check fails.
+ */
 int main(int argc, char **argv) {
   using namespace denbar::instance;
   try {

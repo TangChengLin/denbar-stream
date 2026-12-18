@@ -2327,10 +2327,7 @@ namespace input {
     reset_gamepads(input);
   }
 
-  /**
-   * @brief Discard pending client input and finish releasing held controls before returning.
-   * @param input Retained input session whose control receiver has stopped.
-   */
+  // The control receiver has stopped. Discard pending input and release held controls before returning.
   void reset(std::shared_ptr<input_t> &input) {
     // The control receiver has stopped. Discard packets that would otherwise
     // be dispatched by a later batch after we released the held buttons.

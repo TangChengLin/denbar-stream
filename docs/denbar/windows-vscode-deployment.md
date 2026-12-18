@@ -128,7 +128,7 @@ Stop-Service -Name denbar-stream
 
 ## 完整 Nvidia profile：1080p60 与 1440p240
 
-完整磁盘示例见 [nvidia-phase1-profile.json](nvidia-phase1-profile.json)。它是服务端 `denbar-profiles.json` 格式：
+仓库中的 `docs/denbar/nvidia-phase1-profile.json` 提供完整磁盘示例，采用服务端 `denbar-profiles.json` 格式。
 顶层含 `schemaVersion`、`activeProfileId` 和 `profiles`。
 
 推荐在管理页面 `/denbar` 中应用配置：将示例的 `profiles[0]` 单个对象粘贴到编辑器，而不是整个磁盘封装。

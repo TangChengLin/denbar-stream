@@ -77,7 +77,12 @@ namespace {
   }
 }  // namespace
 
-/** @brief Only the registered service can supply a launch. Never run a fallback program. */
+/**
+ * @brief Only the registered service can supply a launch. Never run a fallback program.
+ *
+ * @param argc Argument count, which must include only the program name.
+ * @return Zero after a normal broker disconnect, or one when validation or control fails.
+ */
 int main(int argc, char **) {
   using namespace denbar::instance;
   if (argc != 1 || IsUserAnAdmin()) {

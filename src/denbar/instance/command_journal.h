@@ -51,10 +51,18 @@ namespace denbar::instance {
      */
     json dispatch(const json &message, const receipt_t &acknowledge, const executor_t &execute);
 
-    /** @brief Return the latest completed command in completion order for the next hello. */
+    /**
+     * @brief Look up the most recently persisted command result.
+     *
+     * @return Its command ID, or an empty string if no command has finished.
+     */
     std::string last_completed() const;
 
-    /** @brief Read the non-secret active lease checkpoint, or null before the first window. */
+    /**
+     * @brief Read the last durable lease checkpoint.
+     *
+     * @return The stored correlation and progress fields, or null if no lease is retained.
+     */
     json checkpoint() const;
 
     /**

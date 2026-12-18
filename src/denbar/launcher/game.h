@@ -44,7 +44,12 @@ namespace denbar::instance {
     std::function<bool(std::string_view, bool)> freeze;  ///< Cancel a pending permit or request graceful stop after no-save confirmation.
   };
 
-  /** @brief A protected manifest may identify one executable below Program Files, never an argument string. */
+  /**
+   * @brief Validate the form of a protected manifest's relative executable path.
+   *
+   * @param relative Slash-separated path under the approved installation root.
+   * @return True for a permitted relative executable name with no arguments.
+   */
   inline bool game_path(std::string_view relative) {
     if (!relative.ends_with(".exe") || relative.size() > 512 || !relative.contains('/') || relative.find_first_of("\\:\"*?<>|\r\n\t") != relative.npos || relative.contains('\0')) {
       return false;

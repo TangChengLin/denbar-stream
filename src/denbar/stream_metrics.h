@@ -100,9 +100,17 @@ namespace denbar {
      * @param repeated Whether the frame lacked a new capture timestamp.
      */
     void record_send(bool success, bool repeated);
-    /** @brief Record actual ENet control channel connection or teardown. */
+    /**
+     * @brief Record actual ENet control channel connection or teardown.
+     *
+     * @param connected Whether the control peer has established the channel.
+     */
     void control_connected(bool connected);
-    /** @brief Return connection and complete-frame evidence independently of reporting windows. */
+    /**
+     * @brief Inspect live delivery independently of drained reporting windows.
+     *
+     * @return Control connection state followed by successful complete video delivery.
+     */
     std::pair<bool, bool> delivery();
     /**
      * @brief Drain a window after at least ten seconds, including an empty observed window.

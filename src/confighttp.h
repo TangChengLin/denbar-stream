@@ -34,17 +34,9 @@ namespace confighttp {
   using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
 
   void restart(const resp_https_t &response, const req_https_t &request);
-  /**
-   * @brief Close the current application on an authenticated management request.
-   * @param response HTTP response.
-   * @param request Management request with CSRF protection.
-   */
+  /** @brief Close the current application on an authenticated management request. */
   void closeApp(const resp_https_t &response, const req_https_t &request);
-  /**
-   * @brief Revoke all client certificates and stop their media sessions.
-   * @param response HTTP response.
-   * @param request Management request with CSRF protection.
-   */
+  /** @brief Revoke all client certificates and stop their media sessions. */
   void unpairAll(const resp_https_t &response, const req_https_t &request);
 
   // Main server start function
@@ -56,11 +48,7 @@ namespace confighttp {
   void applyDenbarProfile(const resp_https_t &response, const req_https_t &request);
   void exportDenbarHostProfile(const resp_https_t &response, const req_https_t &request);
   void getDenbarDiagnostics(const resp_https_t &response, const req_https_t &request);
-  /**
-   * @brief Open, inspect or close a one-use Moonlight pairing window for a local instance controller.
-   * @param response HTTPS response.
-   * @param request Authenticated loopback management request.
-   */
+  /** @brief Open, inspect or close a one-use Moonlight pairing window for a local instance controller. */
   void pairingWindow(const resp_https_t &response, const req_https_t &request);
   void getConfig(const resp_https_t &response, const req_https_t &request);
   void saveConfig(const resp_https_t &response, const req_https_t &request);

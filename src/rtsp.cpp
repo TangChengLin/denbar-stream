@@ -623,7 +623,11 @@ namespace rtsp_stream {
       return (int) _session_slots->size();
     }
 
-    /** @brief Copy evidence without advancing the RTSP cleanup state machine. */
+    /**
+     * @brief Copy evidence without advancing the RTSP cleanup state machine.
+     *
+     * @return Snapshots of the currently owned stream slots.
+     */
     std::vector<denbar::transport_t> observations() {
       auto lg = _session_slots.lock();
       std::vector<denbar::transport_t> result;

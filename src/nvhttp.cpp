@@ -947,7 +947,11 @@ namespace nvhttp {
            });
   }
 
-  /** @brief Access the current lease's deadline thread while holding the pairing mutex. */
+  /**
+   * @brief Access the current lease's deadline thread while holding the pairing mutex.
+   *
+   * @return The thread responsible for expiring the current invitation.
+   */
   std::jthread &window_timer() {
     static std::jthread worker;
     return worker;
@@ -970,7 +974,11 @@ namespace nvhttp {
     }
   }
 
-  /** @brief Read the protected game entry and check its launcher without modifying a running application. */
+  /**
+   * @brief Read the protected game entry and check its launcher without modifying a running application.
+   *
+   * @return True if the registered game has an available launcher.
+   */
   bool registered_game_launcher_available();
 
   std::expected<void, pairing_window_error_e> open_pairing_window(std::string session_id, std::string address, std::string pin, std::chrono::seconds ttl, pairing_entry_e entry) {
@@ -1276,6 +1284,9 @@ namespace nvhttp {
    * @param sess Pairing session that owns the request state.
    * @param tree XML property tree used for the response body.
    * @param client_pairing_secret Client pairing secret.
+   * @param exclusive_deadline Final instant before which the managed handshake must complete, if scoped.
+   * @param entry Host-selected role for managed pairing, absent for manual pairing.
+   * @return The persisted client UUID, or an empty string if the pairing was rejected.
    */
   std::string clientpairingsecret(pair_session_t &sess, pt::ptree &tree, const std::string &client_pairing_secret, std::optional<std::chrono::steady_clock::time_point> exclusive_deadline, std::optional<pairing_entry_e> entry) {
     if (sess.last_phase != PAIR_PHASE::SERVERCHALLENGERESP) {
@@ -2629,7 +2640,7 @@ namespace nvhttp {
   /**
    * @brief Find the stored certificate record for an authenticated TLS peer.
    *
-   * @param cert_pem PEM-encoded client certificate to look up.
+   * @param cert_pem Canonical PEM obtained from the verified TLS peer.
    * @return Matching record while holding the authorization mutex, or null for an unknown identity.
    */
   const named_cert_t *get_client_record(std::string_view cert_pem);
@@ -2882,11 +2893,6 @@ namespace nvhttp {
     return {};
   }
 
-  /**
-   * @brief Find the full stored record for an already verified certificate under the authorization lock.
-   * @param cert_pem Canonical PEM obtained from the TLS peer.
-   * @return Matching record, valid only while the caller retains the authorization lock.
-   */
   const named_cert_t *get_client_record(const std::string_view cert_pem) {
     const client_t &client = client_root;
     for (const auto &named_cert : client.named_devices) {

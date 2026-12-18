@@ -145,7 +145,7 @@ Git 连通性和子模块提交核对通过，工程文件中的原源码目录�
 
 验证结果：Release 配置/构建和 CPack 打包通过；原生测试 967 项，956 通过、11 条件跳过、零失败；
 Web 224 项通过；部署完整性与真实 TCP/UDP 端口冲突检查 9 项通过。独立只读审查提出的解压完整性、UDP 冲突和预检命令问题已修复并复查。
-新文档见 [Windows 开发与部署指南](windows-vscode-deployment.md)，完整实验 profile 见 [Nvidia profile](nvidia-phase1-profile.json)。
+新文档见 [Windows 开发与部署指南](windows-vscode-deployment.md)，完整实验配置见仓库中的 `docs/denbar/nvidia-phase1-profile.json`。
 
 **清理尚未完成：** 自动执行审批返回 `blocked by policy`，拦截了原目录残留和 `C:/Program Files/msys64` 的删除，没有提供更具体原因。
 原目录目前仅残留空 Git 目录和 169 个已复制校验的只读依赖文件；另一套 MSYS2 也仍在磁盘上，均不用于当前构建。

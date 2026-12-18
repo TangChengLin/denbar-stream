@@ -34,7 +34,12 @@ namespace denbar::instance {
      */
     void enroll_ports(const json &settings);
 
-    /** @brief Check strict integer equality against the media process serving this host. */
+    /**
+     * @brief Check strict integer equality against the media process serving this host.
+     *
+     * @param media Observation read from the pinned media process.
+     * @return True if both observed ports match their distinct enrollment values.
+     */
     bool matches_ports(const json &media) const;
   };
 
@@ -77,7 +82,11 @@ namespace denbar::instance {
     std::optional<bool> entry_closed;  ///< No application still running.
     std::optional<bool> clean;  ///< No unclassified residual data.
     std::optional<bool> save_required;  ///< Explicit no-save decision required.
-    /** @brief Require all evidence, including an explicit negative save decision. */
+    /**
+     * @brief Require all evidence, including an explicit negative save decision.
+     *
+     * @return True only when every cleanup item is known and satisfactory.
+     */
     bool complete() const;
   };
 
@@ -93,7 +102,11 @@ namespace denbar::instance {
     std::function<bool(const binding_t &, const cleanup_t &)> cleanup;  ///< Confirm itemized cleanup for the recheck lifecycle.
     std::function<bool(const binding_t &, const cleanup_t &)> manual_review;  ///< Local D1 review of cleanup, with no route back to dispatch.
 
-    /** @brief Require exactly one agreed cleanup path before opening a window. */
+    /**
+     * @brief Require exactly one agreed cleanup path before opening a window.
+     *
+     * @return True when all negotiated callbacks and one cleanup method are present.
+     */
     bool capable() const {
       return negotiated && evidence && context && report && event && save_required && denied && (bool(cleanup) != bool(manual_review));
     }
@@ -102,29 +115,75 @@ namespace denbar::instance {
   /** @brief Serialized policy worker. Every effect follows a durable ownership checkpoint. */
   class lease_t {
   public:
-    /** @brief Bind approved local resources without starting a new pairing window. */
+    /**
+     * @brief Bind approved local resources without starting a new pairing window.
+     *
+     * @param journal Persistent receipt and checkpoint store.
+     * @param media Pinned loopback client for the local media service.
+     * @param authority Capability and callbacks for the current registration.
+     * @param probe Supplier of recent local host observations.
+     * @param now UTC clock in milliseconds for deadline checks.
+     */
     lease_t(command_journal_t &journal, local_media_client_t &media, lab_t &authority, std::function<host_t()> probe, std::function<std::int64_t()> now = utc_ms);
-    /** @brief Bind one trusted local process broker for an isolated game build. */
+    /**
+     * @brief Bind one trusted local process broker for an isolated game build.
+     *
+     * @param port Broker that owns the approved launch and actual process handle.
+     */
     void attach_game(game_port_t &port);
-    /** @brief Submit a current host observation on registration, reconnection or a change in eligibility. */
+    /**
+     * @brief Submit a current host observation on registration, reconnection or a change in eligibility.
+     *
+     * @return True when the host is idle and the authority accepts the evidence.
+     */
     bool announce();
 
-    /** @brief Quarantine and all outstanding cleanup states preclude a new lease. */
+    /**
+     * @brief Check the local lease gate before evaluating host readiness.
+     *
+     * @return True if no lease or unresolved cleanup blocks a new assignment.
+     */
     bool available() const {
       return !blocked_ && state_.is_null();
     }
 
     /** @brief Forget negotiated capability and freeze any outstanding invitation on loss of signaling. */
     void disconnected();
-    /** @brief Execute a validated command after its durable receipt. An empty reason indicates success. */
+    /**
+     * @brief Execute a validated command after its durable receipt.
+     *
+     * @param message Normalized command envelope.
+     * @param replay Whether an earlier receipt exists without a recorded result.
+     * @return An empty string on success, otherwise a non-sensitive rejection reason.
+     */
     std::string execute(const json &message, bool replay);
-    /** @brief Reconcile after restart or reconnect, never assuming the previous process survived. */
+    /**
+     * @brief Reconcile after restart or reconnect, never assuming the previous process survived.
+     *
+     * @return True when the original lease is still valid and its current state is confirmed.
+     */
     bool reconcile();
-    /** @brief Recheck paired identity and current transport, emitting only ordered, proven events. */
+    /**
+     * @brief Recheck paired identity and current transport, emitting only ordered, proven events.
+     *
+     * @return True while the known invitation or authorization can continue.
+     */
     bool poll();
-    /** @brief Resume frozen cleanup for the original lease and UUID, with no new application launch. */
+    /**
+     * @brief Resume frozen cleanup for the original lease and UUID, with no new application launch.
+     *
+     * @return True only after successful cleanup and its required review.
+     */
     bool retry_cleanup();
-    /** @brief Accept an explicit one-time post-cleanup request for this boot, lease and tester. */
+    /**
+     * @brief Accept an explicit one-time post-cleanup request for this boot, lease and tester.
+     *
+     * @param session Session that completed cleanup.
+     * @param lease Previously verified lease identifier.
+     * @param boot Host startup marker from that lease.
+     * @param tester The same enrolled test subject.
+     * @return True after the authority accepts fresh evidence and the checkpoint is cleared.
+     */
     bool recheck(const std::string &session, const std::string &lease, const std::string &boot, const std::string &tester);
 
   private:
@@ -137,26 +196,72 @@ namespace denbar::instance {
     bool blocked_ {};  ///< Sticky quarantine on ambiguous ownership or persistence failure.
     game_port_t *games_ {};  ///< No game capability exists in the desktop-only service.
 
-    /** @brief Persist a unique generation before authorizing a single launcher. */
+    /**
+     * @brief Persist a unique generation before authorizing a single launcher.
+     *
+     * @return True when the broker accepted the scoped permit.
+     */
     bool arm_game();
-    /** @brief Follow the true process and close dispatch on exit or unrecognized identity. */
+    /**
+     * @brief Follow the true process and close dispatch on exit or unrecognized identity.
+     *
+     * @return True while the approved launch can continue.
+     */
     bool poll_game();
-    /** @brief Cancel any unconsumed permit. Allow graceful stop only after no-save evidence. */
+    /**
+     * @brief Cancel any unconsumed permit. Allow graceful stop only after no-save evidence.
+     *
+     * @param stop Whether an owned game may also be asked to exit.
+     * @return True if no launch can start and any required stop is confirmed.
+     */
     bool freeze_game(bool stop);
 
-    /** @brief Validate installation, lease, source and deadlines before the one permitted POST. */
+    /**
+     * @brief Validate installation, lease, source and deadlines before the one permitted POST.
+     *
+     * @param payload Normalized preparation fields.
+     * @param issued UTC command time in milliseconds.
+     * @return An empty string after the window report is confirmed, otherwise a rejection reason.
+     */
     std::string prepare(const json &payload, std::int64_t issued);
-    /** @brief Return correlation data without exposing a PIN or certificate. */
+    /**
+     * @brief Collect non-secret correlation data for the current lease.
+     *
+     * @return The durable command, lease, session, startup, role, client and deadline identifiers.
+     */
     binding_t binding() const;
-    /** @brief Persist the current checkpoint, blocking dispatch if it cannot be saved. */
+    /**
+     * @brief Persist the current checkpoint, blocking dispatch if it cannot be saved.
+     *
+     * @param phase Lease phase to associate with the durable checkpoint.
+     */
     void save(std::string_view phase);
-    /** @brief Freeze before resolving the window/authorization race. */
+    /**
+     * @brief Freeze before resolving the window/authorization race.
+     *
+     * @return True when the scoped window and local trust are confirmed absent.
+     */
     bool revoke();
-    /** @brief Never allow another lifecycle to inherit an outstanding invitation or cleanup. */
+    /**
+     * @brief Never allow another lifecycle to inherit an outstanding invitation or cleanup.
+     *
+     * @return True when the current capability is complete and matches the recorded cleanup method.
+     */
     bool same_lifecycle() const;
-    /** @brief Verify a stable host and empty managed state before accepting work. */
+    /**
+     * @brief Verify a stable host and empty managed state before accepting work.
+     *
+     * @param host Recent observations from the registered machine.
+     * @param media Authenticated local media snapshot.
+     * @return True if the host is ready and no managed work or trust remains.
+     */
     bool idle(const host_t &host, const json &media) const;
-    /** @brief Emit a media event only for the bound run and session. */
+    /**
+     * @brief Emit a media event only for the bound run and session.
+     *
+     * @param kind Published v1 event kind.
+     * @param source Local observation that justifies this event.
+     */
     void event(const std::string &kind, const std::string &source);
   };
 }  // namespace denbar::instance

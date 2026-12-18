@@ -591,7 +591,11 @@ namespace stream {
     session::capture_hook_t capture_hook {};  ///< Per-stream test source fixed before worker startup.
 #endif
 
-    /** @brief Only hardware-backed workers need operating system display and streaming adjustments. */
+    /**
+     * @brief Check whether the stream uses the platform display and streaming callbacks.
+     *
+     * @return True for every production session and for tests using real capture.
+     */
     bool use_platform_callbacks() const {
 #ifdef SUNSHINE_TESTS
       return !capture_hook;

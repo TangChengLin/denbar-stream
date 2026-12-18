@@ -1,6 +1,6 @@
 # Windows 受管串流服务
 
-RK3576 的受管桌面开局、只读身份核验和独立实例服务边界见 [J1 交接](j1-handoff.md)。本页单文件安装不包含实例服务。
+RK3576 的受管桌面开局、只读身份核验和独立实例服务边界见随包的 `docs/denbar/j1-handoff.md`。本页单文件安装不包含实例服务。
 
 ## 单文件安装
 
@@ -143,7 +143,7 @@ Get-DenbarHostCertificateFingerprint -ConfigRoot $record.configRoot
 
 ## RK3576 免网页配对
 
-受管实验的起点是 RK3576 盒子 → PC 界面 →「云桌面」→ 点击「开始」。打开页面不分配也不开窗。点击后盒子向 Java 发送 `session.start`，Windows 仅从 Java 接收 `cmd.prepare`。盒子不访问管理接口。实例服务先持久化命令关联，再确认接收，核验当次启动、独占租约、角色、版本、期限、预登记的客户证书摘要和盒子实际来源地址。实验协商、可用范围和回退见[实例交接说明](instance-handoff.md)。
+受管实验的起点是 RK3576 盒子 → PC 界面 →「云桌面」→ 点击「开始」。打开页面不分配也不开窗。点击后盒子向 Java 发送 `session.start`，Windows 仅从 Java 接收 `cmd.prepare`。盒子不访问管理接口。实例服务先持久化命令关联，再确认接收，核验当次启动、独占租约、角色、版本、期限、预登记的客户证书摘要和盒子实际来源地址。实验协商、可用范围和回退见随包的 `docs/denbar/instance-handoff.md`。
 
 1. 实例服务固定访问 `https://127.0.0.1:47990`，先核验服务端叶证书 DER SHA-256，再带 Basic 凭据读取 `GET /api/csrf-token`。每次变更在 `X-CSRF-Token` 请求头发送令牌，使用 `Content-Type: application/json`。管理凭据只留本机。
 2. 向 `POST /api/denbar/pairing-window` 提交本局参数。桌面请求示意为 `{"sessionId":"01J7N61P4N6S2PF71DHW8QJW3P","address":"192.0.2.20","pin":"<PIN>","ttlSeconds":60,"entryType":"desktop"}`。沿用 Java 的 26 位会话 ULID，使用主机实际看到的盒子来源 IPv4 和保留前导零的四位字符串。桌面必须显式传 `desktop`，独立游戏入口才传 `game`。授权剩余时间向下取整，最多 120 秒，不足一秒拒绝。HTTP 201 且 `waiting` 仅表示开窗。记录截止，向 Java 报 `window_open` 并等确认，再回准备成功。Java 此时才向盒子下发目标。409、响应丢失先查原局，不重开或延长窗口。
@@ -154,7 +154,7 @@ Get-DenbarHostCertificateFingerprint -ConfigRoot $record.configRoot
 
 收局先冻结入口、撤销边界 ACL，按原会话关窗并复查配对竞争。向 `POST /api/clients/unpair` 只提交 `{"uuid":"<本局 clientUuid>"}`。若持久化失败，接口返回 HTTP 503 和 `status:false`，本进程已禁用该证书并请求终止其串流，但磁盘可能仍保留旧授权。保持主机排空和边界封禁，修复状态文件的可写性及存储，使用**原 UUID** 重试。收到 `status:true` 后复核列表中 UUID 已消失、原证书不能重连、流与手柄已停止。仅在确认归属、无需保档、无未知残留后关闭原入口。先回报分项清理证据，D1 后保持停派。D2 仅在 Java 要求复检并且全部通过后允许同一测试者再开。回退或恢复到旧备份前同样先排空，恢复后重新对账，防止旧配对再次生效。
 
-现有盒子在屏幕生成并显示 PIN。要实现首次免人工连接，盒子应先通过认证通道上报这次 PIN，待主机开窗后再发起 Moonlight 握手。完成握手还需证明持有相应证书私钥。[RK3576 盒子端修改交接](rk3576-client-handoff.md)
+旧版手工配对会在屏幕显示 PIN。受管桌面由盒子通过已认证的控制通道关联本局 PIN，待 Java 确认开窗并下发目标后再发起 Moonlight 握手。完成握手还需证明持有相应证书私钥。盒子端交接见随包的 `docs/denbar/rk3576-client-handoff.md`。
 
 ## 按需启停和查询
 

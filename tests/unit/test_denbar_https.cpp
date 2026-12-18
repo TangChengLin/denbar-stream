@@ -11,6 +11,10 @@
 #include <future>
 #include <thread>
 
+// lib includes
+#include <boost/asio/ssl/host_name_verification.hpp>
+#include <openssl/ssl.h>
+
 // local includes
 #include "src/config.h"
 #include "src/crypto.h"
@@ -38,7 +42,7 @@ protected:
     old_state = config::nvhttp.file_state;
     config::nvhttp.file_state = (directory / "state.json").string();
     nvhttp::test_support::reset_client_state();
-    const auto credentials = crypto::gen_creds("Denbar HTTPS test", 2048);
+    const auto credentials = crypto::gen_creds("localhost", 2048);
     std::ofstream(directory / "cert.pem") << credentials.x509;
     std::ofstream(directory / "key.pem") << credentials.pkey;
     server = nvhttp::test_support::make_https_server((directory / "cert.pem").string(), (directory / "key.pem").string(), scope, true);
@@ -74,6 +78,16 @@ protected:
   };
 
   /**
+   * @brief Open a fresh TLS socket without registering or replacing the client identity.
+   * @param client Fixture credentials and exact listener trust anchor.
+   */
+  void handshake(client_t &client) {
+    client.socket = std::make_unique<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>(client.io, client.context);
+    client.socket->lowest_layer().connect({boost::asio::ip::address_v4::loopback(), port});
+    client.socket->handshake(boost::asio::ssl::stream_base::client);
+  }
+
+  /**
    * @brief Pair a client and finish TLS without sending HTTP yet.
    * @param name Identity expected in the route response.
    * @return Client whose HTTP request can be sent after another client's handshake.
@@ -82,12 +96,12 @@ protected:
     const auto credentials = crypto::gen_creds(name, 2048);
     clients.push_back(nvhttp::test_support::add_client(name, credentials.x509, true));
     auto client = std::make_unique<client_t>();
-    client->context.set_verify_mode(boost::asio::ssl::verify_none);
+    client->context.load_verify_file((directory / "cert.pem").string());
+    client->context.set_verify_mode(boost::asio::ssl::verify_peer);
+    client->context.set_verify_callback(boost::asio::ssl::host_name_verification("localhost"));
     client->context.use_certificate_chain(boost::asio::buffer(credentials.x509));
     client->context.use_private_key(boost::asio::buffer(credentials.pkey), boost::asio::ssl::context::pem);
-    client->socket = std::make_unique<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>(client->io, client->context);
-    client->socket->lowest_layer().connect({boost::asio::ip::address_v4::loopback(), port});
-    client->socket->handshake(boost::asio::ssl::stream_base::client);
+    handshake(*client);
     return client;
   }
 
@@ -116,6 +130,20 @@ TEST_F(DenbarHttps, InterleavedHandshakesRetainTheirOwnTrustedClientIdentity) {
   auto b = connect("client-b");
   EXPECT_TRUE(request(*a).ends_with("client-a"));
   EXPECT_TRUE(request(*b).ends_with("client-b"));
+}
+
+/** @brief Reconnect with the original client certificate and a fresh TLS socket after targeted withdrawal. */
+TEST_F(DenbarHttps, OriginalCertificateCannotReenterAfterTargetedWithdrawal) {
+  auto previous = connect("previous-client");
+  EXPECT_NE(SSL_get_verify_mode(previous->socket->native_handle()) & SSL_VERIFY_PEER, 0);
+  EXPECT_TRUE(request(*previous).ends_with("previous-client"));
+  const auto original = clients.back();
+  auto current = connect("other-client");
+  ASSERT_TRUE(nvhttp::unpair_client(original));
+  EXPECT_TRUE(request(*current).ends_with("other-client"));
+  handshake(*previous);
+  EXPECT_TRUE(request(*previous).starts_with("HTTP/1.1 401"));
+  EXPECT_FALSE(nvhttp::unpair_client(original));
 }
 
 /** @brief Recheck current authorization after the handshake and before routing. */

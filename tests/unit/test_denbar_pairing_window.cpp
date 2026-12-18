@@ -20,6 +20,7 @@
 #include <vector>
 
 // lib includes
+#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <openssl/x509.h>
@@ -655,6 +656,8 @@ namespace {
     const auto pin = "0" + crypto::rand_alphabet(3, "0123456789");
     const auto session_id_ulid = new_id();
     std::string paired_uuid;
+    std::string authority_uuid;
+    int freezes {}, revoke_reports {};
     int posts {}, deletes {}, unpairs {}, closes {}, receipts {}, opened {}, authorized {}, refusals {}, reviews {};
     local_media_client_t media([&](const auto &method, const auto &target, const json &body, const auto &token) {
       if (method == "POST" && target == window_path) {
@@ -672,6 +675,7 @@ namespace {
         ++deletes;
         EXPECT_TRUE(body.size() == 1 && body.at("sessionId") == session_id_ulid);
         EXPECT_EQ(authorized, 1);
+        EXPECT_EQ(freezes, 1);
       } else if (method == "POST" && target == "/api/clients/unpair") {
         ++unpairs;
         EXPECT_TRUE(body.size() == 1 && body.at("uuid") == paired_uuid);
@@ -679,7 +683,8 @@ namespace {
       } else if (method == "POST" && target == "/api/apps/close") {
         ++closes;
         EXPECT_TRUE(body.is_null());
-        EXPECT_EQ(refusals, 1);
+        EXPECT_EQ(refusals, 2);
+        EXPECT_EQ(revoke_reports, 1);
       }
       return transport(method, target, body, token);
     });
@@ -701,7 +706,9 @@ namespace {
     EXPECT_EQ(info.get<unsigned>("HttpsPort"), host.https_port);
     EXPECT_EQ(info.get<int>("PairStatus"), 0);
     const auto started = utc_ms();
-    const context_t ctx {new_id(), session_id_ulid, new_id(), host.boot, host.asset, host.host, host.tester, host.source, ::fingerprint(box.x509), "LAB_DESKTOP", "desktop", "7608024", host.desktop, started + 120000, 60};
+    context_t ctx {new_id(), session_id_ulid, new_id(), host.boot, host.asset, host.host, host.tester, host.source, boost::algorithm::to_lower_copy(::fingerprint(box.x509)), "LAB_DESKTOP", "desktop", "7608024", host.desktop, started + 120000, 120};
+    host.registration = desktop_registration_t {"LAB_1080P60", ctx.client};
+    ctx.terms = desktop_terms_t {new_id(), "LAB_1080P60", started + 90000, started + 60000};
     auto cleanup = util::fail_guard([&] {
       nvhttp::test_support::use_synthetic_display(false);
       rtsp_stream::terminate_sessions_by_cert(box.x509);
@@ -709,6 +716,7 @@ namespace {
       nvhttp::close_pairing_window(ctx.session);
     });
     auto command = envelope("cmd.prepare", {{"commandId", ctx.command}, {"sessionId", ctx.session}, {"gameId", ctx.game}, {"pin", pin}});
+    command["ts"] = started;
     const auto key = crypto::rand(32);
     const auto ledger = directory / "instance.db";
     lab_t lab;
@@ -723,17 +731,36 @@ namespace {
     };
     lab.report = [&](const binding_t &owner, std::string_view phase) {
       EXPECT_EQ(owner.session, ctx.session);
+      EXPECT_EQ(owner.attempt, ctx.terms->attempt);
       if (phase == "window_open") {
         ++opened;
         EXPECT_EQ(receipts, 1);
-        EXPECT_LE(started + 60000, owner.deadline);
-        EXPECT_LE(owner.deadline, utc_ms() + 60000);
+        EXPECT_EQ(started + 60000, owner.deadline);
         EXPECT_LE(owner.deadline, ctx.expires);
         return owner.uuid.empty() && media.window(owner.session).body.at("status") == "waiting";
       }
+      if (phase == "revoked") {
+        ++revoke_reports;
+        return owner.uuid == authority_uuid && unpairs == 1 && refusals == 1 && closes == 0 && freezes == 1 && media.clients().empty();
+      }
+      if (phase != "authorized") {
+        return false;
+      }
       ++authorized;
-      paired_uuid = owner.uuid;
-      return phase == "authorized" && !owner.uuid.empty() && media.window(owner.session).body.at("clientUuid") == owner.uuid;
+      paired_uuid = media.window(owner.session).body.at("clientUuid").get<std::string>();
+      authority_uuid = boost::algorithm::to_lower_copy(paired_uuid);
+      return !paired_uuid.empty() && owner.uuid == authority_uuid;
+    };
+    lab.freeze = [&](const binding_t &owner) {
+      ++freezes;
+      if (owner.uuid != paired_uuid || paired_uuid.empty() || !nvhttp::set_client_enabled(paired_uuid, false)) {
+        return false;
+      }
+      rtsp_stream::terminate_sessions_by_cert(box.x509);
+      const auto disabled = media.clients();
+      const auto stopped = media.observe();
+      return disabled.size() == 1 && disabled.front().at("uuid") == paired_uuid && disabled.front().at("enabled") == false &&
+             stopped.at("streams") == 0 && stopped.at("inputsIdle") == true;
     };
     std::vector<json> events;
     lab.event = [&](const json &message) {
@@ -774,7 +801,10 @@ namespace {
       command_journal_t journal(ledger, key, true);
       lease_t lease(journal, media, lab, [&] {
         return host;
-      });
+      },
+                    [&] {
+                      return opened ? utc_ms() : started;
+                    });
       ASSERT_TRUE(deliver(journal, lease, command));
       EXPECT_EQ(opened, 1);
       EXPECT_EQ(authorized, 0);
@@ -784,7 +814,10 @@ namespace {
     command_journal_t journal(ledger, key);
     lease_t lease(journal, media, lab, [&] {
       return host;
-    });
+    },
+                  [&] {
+                    return opened ? utc_ms() : started;
+                  });
     ASSERT_TRUE(lease.reconcile());
     command["id"] = new_id();
     ASSERT_TRUE(deliver(journal, lease, command));
@@ -858,7 +891,7 @@ namespace {
     ASSERT_EQ(connected.at("connected"), true);
     ASSERT_EQ(connected.at("frameSent"), false);
     ASSERT_EQ(connected.at("inputsIdle"), false);
-    ASSERT_EQ(connected.at("certificateSha256"), ctx.client);
+    ASSERT_EQ(connected.at("certificateSha256"), ::fingerprint(box.x509));
     ASSERT_EQ(connected.at("runId"), json::parse(runtime->diagnostics_json()).at("runId"));
     ASSERT_NO_FATAL_FAILURE(receive_encrypted_payload(resumed_secret, false));
     ASSERT_TRUE(lease.poll());
@@ -875,12 +908,33 @@ namespace {
     const auto diagnostics = json::parse(runtime->diagnostics_json());
     EXPECT_EQ(diagnostics.at("requestedMedia"), (json {{"codec", "hevc"}, {"width", 1920}, {"height", 1080}, {"targetFps", 60}, {"bitrateKbps", 20000}}));
     EXPECT_TRUE(diagnostics.at("encoderConfiguration").is_null());
+    // D1 must have withdrawn the original client before a generic recycle can close the desktop.
+    const desktop_update_t withdrawal {desktop_action_e::revoke, {ctx.command, ctx.session, ctx.lease, ctx.boot, ctx.role, authority_uuid, 0, ctx.terms->attempt}, 0};
+    ASSERT_TRUE(lease.apply(withdrawal));
+    ASSERT_TRUE(lease.apply(withdrawal));
+    EXPECT_EQ(freezes, 1);
+    EXPECT_EQ(revoke_reports, 1);
+    ASSERT_EQ(unpairs, 1);
+    ASSERT_EQ(refusals, 1);
+    ASSERT_TRUE(media.clients().empty());
+    EXPECT_EQ(closes, 0);
     const auto recycle = envelope("cmd.recycle", {{"commandId", new_id()}, {"sessionId", ctx.session}});
     ASSERT_TRUE(deliver(journal, lease, recycle));
     EXPECT_TRUE(deliver(journal, lease, recycle));
+    auto terminal = withdrawal;
+    terminal.action = desktop_action_e::closed;
+    ASSERT_TRUE(lease.apply(terminal));
+    EXPECT_TRUE(journal.checkpoint().value("terminal", false));
+    const auto evidence_by_kind = journal.checkpoint().at("lastMediaEvents");
+    ASSERT_EQ(evidence_by_kind.size(), 3u);
+    for (const auto &row : evidence_by_kind) {
+      EXPECT_EQ(row.at("runId"), connected.at("runId"));
+      EXPECT_EQ(row.at("sessionId"), ctx.session);
+    }
+    EXPECT_EQ(evidence_by_kind.at("CLIENT_DISCONNECTED").at("reason"), "withdrawal_verified");
     EXPECT_EQ(deletes, 1);
     EXPECT_EQ(unpairs, 1);
-    EXPECT_EQ(refusals, 1);
+    EXPECT_EQ(refusals, 2);
     EXPECT_EQ(reviews, 1);
     EXPECT_EQ(closes, 1);
     EXPECT_EQ(receipts, 5);
@@ -894,6 +948,8 @@ namespace {
     EXPECT_EQ(after.at("pairingIdle"), true);
     EXPECT_FALSE(lease.recheck(ctx.session, ctx.lease, host.boot, host.tester));
     EXPECT_FALSE(lease.available());
+    RecordProperty("d1RevokedBeforeRecycle", revoke_reports);
+    RecordProperty("d1LocalDisconnect", 1);
     // Only synthetic transport evidence is exportable. No raw request, credentials or local paths.
     const json evidence {
       {"scope", "loopback, synthetic audio and video, no hardware qualification"},

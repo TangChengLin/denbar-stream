@@ -48,6 +48,14 @@ namespace stream {
      * @param hook Receives stage 1 before resources, 2 after control registration, 3 after the audio worker.
      */
     void set_start_failure_hook(std::function<void(unsigned)> hook);
+
+    using capture_hook_t = void (*)(session_t *, bool);  ///< Synthetic packet producer called once per audio or video worker.
+
+    /**
+     * @brief Replace platform capture and desktop adjustments for loopback transport tests only.
+     * @param hook Producer receiving the stream and a video flag, or null to restore ordinary sessions.
+     */
+    void set_capture_hook(capture_hook_t hook);
 #endif
     /**
      * @brief Enumerates supported state options.

@@ -27,7 +27,9 @@
 | 目录与启动 | 只准 `LAB_DESKTOP → desktop → "7608024"`。授权后 [applist](j1/applist.xml) 必须唯一。[launch](j1/launch.xml) 取 `gamesession=1` 及原主机的 `rtspenc://` 地址，继续核对加密 RTSP、控制通道 v2、音频及视频协商。公开 HTTP 的 `PairStatus=0` 不能判断某证书是否已获授权。 |
 | `LAB_1080P60` | 实机同一会话确认 HEVC、1920×1080、60 fps、20000 kbps，请求参数、编码器实际设置、发送帧及盒子解码呈现分别留证。预算调整后的实际码率需另记。尚未实测，Java 尚未登记，不得发此档。 |
 
-只读复核脚本在目标 Windows 本机执行，变量由操作人从获准台账取得。无需管理凭据，默认隐藏地址、UUID 和叶摘要。`-ShowPublicIdentity` 只用于本机受控比对。没有同一进程的已建立连接时 `boxSourceObserved=false`，不从期望值补齐。该脚本不判断可派发性。
+全新受管镜像的默认候选为 2560×1440 300 fps 和 3840×2160 60 fps。策略按精确组合准入，不自动允许 1080p60。先检查现有主机策略，避免将历史保留的低档位当作所有机器的默认值。独立的[本机实验配置](j1-desktop-profile.example.json)是原有媒体策略格式的单个 profile，限 DDX、硬件 NVENC 和一项 HEVC 1920×1080 60 fps，上限 20000 kbps。其 `Experimental` 标记不能用于发证。这份配置不改变安装默认值，不是 Java 档位。只供负责人批准后在隔离镜像上测量。切换前禁派、排空并保留原活动策略，按现有配置事务核对当前 revision、重启和回退结果。正式登记前禁止对盒子下发 `LAB_1080P60`。
+
+只读复核脚本在目标 Windows 本机执行，变量由操作人从获准台账取得。无需管理凭据，默认隐藏地址、UUID 和叶摘要。`-ShowPublicIdentity` 只用于本机受控比对。没有同一进程的已建立连接时 `boxSourceObserved=false`，不从期望值补齐。`hevc1080p60At20000` 的 `configured_only` 只说明磁盘策略中有对应候选，`not_configured` 表示配置不符，`unknown` 表示未核实。仍需确认进程已加载同一修订。该脚本不判断可派发性。
 
 ```powershell
 .\tools\denbar\j1-evidence.ps1 -AssetId $asset -MediaIPv4 $localV4
@@ -56,13 +58,16 @@
 | 关窗撞上授权 | 关窗前后查询窗口与列表，媒体同时冻结原局授权。只按可证明属于本局的唯一 UUID 撤权。重新加载信任后仍须实际拒绝旧证书。仅窗口 404 不能证明撤权。 |
 | 失败或未知 | 503、`status=false`、落盘失败、迟到、丢响应、归属不明均隔离。核对原 UUID 与持久状态后再重试，未确认前不得报回收成功。禁止清库、杀未知应用或删除未知存档。 |
 
-[27 个用例与回归测试对应表](j1/cases.tsv)涵盖成功和拒绝。用[构建与测试命令](instance-handoff.md)生成本次完整 GoogleTest UTF-8 日志，再在仓库根目录运行下列命令。校验器按日志中的通过记录交叉核对，不接受只有测试名称的清单。
+[27 个用例与回归测试对应表](j1/cases.tsv)涵盖成功和拒绝。用[构建与测试命令](instance-handoff.md)生成本次完整 GoogleTest UTF-8 日志，再在仓库根目录运行下列命令。校验器按日志中的通过记录交叉核对，不接受只有测试名称的清单。输出 JSON 只从通过的测试 XML 中提取白名单字段，拒绝覆盖旧文件。
 
 ```powershell
 $msys = 'C:\msys64\msys2_shell.cmd'
-& $msys -defterm -here -no-start -ucrt64 -c './.venv/Scripts/python.exe tests/denbar/j1_samples.py cmake-build-workflow/j1-full-utf8.log'
+& $msys -defterm -here -no-start -ucrt64 -c 'cd cmake-build-denbar/tests && ./test_sunshine.exe --gtest_filter=DenbarPairingWindowWire.InstanceReplayAcrossRestartOpensOneRealWindowThenDeniesOldClient --gtest_output=xml:../../cmake-build-workflow/j1-active.xml'
+& $msys -defterm -here -no-start -ucrt64 -c './.venv/Scripts/python.exe tests/denbar/j1_samples.py cmake-build-workflow/j1-full-utf8.log --transport-xml cmake-build-workflow/j1-active.xml --transport-out cmake-build-workflow/j1-loopback.json'
 & $msys -defterm -here -no-start -ucrt64 -c 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/denbar/j1-evidence.Tests.ps1'
 ```
+
+回环端使用一次性本机证书、临时信任库和可重开的命令库，只有测试构建可替换采集源。盒子来源只在测试套接字边界从文档地址转成回环。实际操作了 HTTPS 管理认证、原生配对、加密启动与恢复、RTSP DESCRIBE 和 ANNOUNCE、ENet 控制连接、音频密文核对和视频数据报认证解密。合成音视频标记通过真实发送队列，未采集用户桌面，未调用真实编码器。第一次连接和首帧取自同一 runId。撤权后从磁盘重载信任，重新建立客户连接，分别验证应用目录与受保护发现均返回 XML 401。不得向其他端发送原始测试日志或完整测试 XML。
 
 ## J1 开始条件与回退
 

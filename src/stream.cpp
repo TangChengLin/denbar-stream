@@ -58,6 +58,7 @@ constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set r
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
 
+/** @brief Native control packet identifiers indexed by the registered message handlers. */
 static const std::array<short, 17> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
@@ -365,8 +366,15 @@ namespace stream {
    */
   using message_queue_queue_t = std::shared_ptr<safe::queue_t<std::tuple<socket_e, av_session_id_t, message_queue_t>>>;
 
-  // return bytes written on success
-  // return -1 on error
+  /**
+   * @brief Prepare one audio payload with the session's negotiated encryption.
+   * @param encrypted Whether to encrypt the encoded audio.
+   * @param plaintext Encoded audio frame.
+   * @param destination Buffer sized to include any required cipher padding.
+   * @param iv Per-packet initialization vector.
+   * @param cbc Session audio cipher.
+   * @return Bytes written or -1 on failure.
+   */
   static inline int encode_audio(bool encrypted, const audio::buffer_t &plaintext, uint8_t *destination, crypto::aes_t &iv, crypto::cipher::cbc_t &cbc) {
     // If encryption isn't enabled
     if (!encrypted) {
@@ -377,6 +385,10 @@ namespace stream {
     return cbc.encrypt(std::string_view {(char *) std::begin(plaintext), plaintext.size()}, destination, &iv);
   }
 
+  /**
+   * @brief Wait until startup has published either the running state or a rollback.
+   * @param state Shared state observed by the session workers.
+   */
   static inline void while_starting_do_nothing(std::atomic<session::state_e> &state) {
     while (state.load(std::memory_order_acquire) == session::state_e::STARTING) {
       std::this_thread::sleep_for(1ms);
@@ -575,6 +587,18 @@ namespace stream {
     safe::signal_t controlEnd;  ///< Signal raised when the control channel exits.
 
     std::atomic<session::state_e> state;  ///< Current lifecycle state observed by stream workers.
+#ifdef SUNSHINE_TESTS
+    session::capture_hook_t capture_hook {};  ///< Per-stream test source fixed before worker startup.
+#endif
+
+    /** @brief Only hardware-backed workers need operating system display and streaming adjustments. */
+    bool use_platform_callbacks() const {
+#ifdef SUNSHINE_TESTS
+      return !capture_hook;
+#else
+      return true;
+#endif
+    }
   };
 
   /**
@@ -648,7 +672,7 @@ namespace stream {
    */
   void end_broadcast(broadcast_ctx_t &ctx);
 
-  static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
+  static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);  ///< Shared transport lifetime owned by active sessions.
 
   /**
    * @brief Parse a control message from an ENet packet.
@@ -865,6 +889,15 @@ namespace stream {
       }
     };
 
+    /**
+     * @brief Prepare one video block for forwarding with optional Reed-Solomon parity.
+     * @param payload Video packets with space reserved for transport headers.
+     * @param blocksize Bytes per shard before any encryption prefix.
+     * @param fecpercentage Requested parity percentage.
+     * @param minparityshards Minimum parity count when FEC is enabled.
+     * @param prefixsize Space reserved per shard for encryption metadata.
+     * @return Data and parity shards with their storage and prefixes.
+     */
     static fec_t encode(const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
       auto payload_size = payload.size();
 
@@ -2193,6 +2226,17 @@ namespace stream {
       return;
     }
 
+#ifdef SUNSHINE_TESTS
+    if (session->capture_hook) {
+      if (const auto &metrics = session->config.monitor.stream_metrics) {
+        metrics->start();
+      }
+      session->capture_hook(session, true);
+      session->shutdown_event->view();
+      return;
+    }
+#endif
+
     // Enable local prioritization and QoS tagging on video traffic if requested by the client
     auto address = session->video.peer.address();
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
@@ -2238,6 +2282,14 @@ namespace stream {
       return;
     }
 
+#ifdef SUNSHINE_TESTS
+    if (session->capture_hook) {
+      session->capture_hook(session, false);
+      session->shutdown_event->view();
+      return;
+    }
+#endif
+
     // Enable local prioritization and QoS tagging on audio traffic if requested by the client
     auto address = session->audio.peer.address();
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
@@ -2248,6 +2300,12 @@ namespace stream {
 
   namespace session {
 #ifdef SUNSHINE_TESTS
+    static std::atomic<capture_hook_t> capture_hook {};  ///< Test capture boundary shared with the RTSP listener.
+
+    void set_capture_hook(capture_hook_t hook) {
+      capture_hook.store(hook);
+    }
+
     static thread_local std::function<void(unsigned)> start_failure_hook;  ///< Thread-local failure injection for actual startup paths.
 
     void set_start_failure_hook(std::function<void(unsigned)> hook) {
@@ -2319,7 +2377,7 @@ namespace stream {
       input::reset(session.input);
 
       // If this is the last session, invoke the platform callbacks
-      if (--running_sessions == 0) {
+      if (--running_sessions == 0 && session.use_platform_callbacks()) {
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
@@ -2369,7 +2427,7 @@ namespace stream {
         }
         session.input.reset();
         session.broadcast_ref = {};
-        if (counted && --running_sessions == 0) {
+        if (counted && --running_sessions == 0 && session.use_platform_callbacks()) {
           platf::streaming_will_stop();
         }
         session.state.store(state_e::STOPPED, std::memory_order_release);
@@ -2378,6 +2436,10 @@ namespace stream {
 #ifdef SUNSHINE_TESTS
         if (start_failure_hook) {
           start_failure_hook(1);
+        }
+        session.capture_hook = capture_hook.load();
+        if (session.capture_hook && addr_string != "127.0.0.1") {
+          return -1;
         }
 #endif
         session.input = input::alloc(session.mail, session.input_session_id);
@@ -2425,7 +2487,7 @@ namespace stream {
         // If this is the first session, invoke the platform callbacks
         const auto first_session = ++running_sessions == 1;
         counted = true;
-        if (first_session) {
+        if (first_session && session.use_platform_callbacks()) {
           platf::streaming_will_start();
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
           system_tray::update_tray_playing(proc::proc.get_last_run_app_name());

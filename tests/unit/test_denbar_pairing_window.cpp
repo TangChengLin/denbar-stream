@@ -6,6 +6,8 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
+#include <array>
 #include <barrier>
 #include <chrono>
 #include <cstdlib>
@@ -15,6 +17,7 @@
 #include <sstream>
 #include <thread>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <boost/algorithm/string/predicate.hpp>
@@ -25,9 +28,11 @@
 
 #ifdef _WIN32
   // lib includes
+  #include <rs.h>
   #include <windows.h>
 
   // local includes
+  #include <src/denbar/host.h>
   #include <src/denbar/instance/lease.h>
   #include <src/input.h>
   #include <src/platform/virtualhid_input.h>
@@ -43,7 +48,9 @@
 #include <src/network.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
+// stream.h needs rtsp_stream::launch_session_t from rtsp.h.
 #include <src/rtsp.h>
+#include <src/stream.h>
 #include <src/uuid.h>
 
 namespace {
@@ -68,8 +75,8 @@ namespace {
   }
 
   /**
-   * @brief Find an ephemeral base whose HTTPS and RTSP port offsets are also free on loopback.
-   * @return Base for the four fixture listeners.
+   * @brief Find an ephemeral base with free media and management ports on loopback.
+   * @return Base for the fixture's TCP and UDP listeners.
    */
   unsigned short available_base_port() {
     const auto loopback = boost::asio::ip::address_v4::loopback();
@@ -84,6 +91,12 @@ namespace {
         tcp::acceptor https(io, {loopback, static_cast<unsigned short>(base + nvhttp::PORT_HTTPS)});
         tcp::acceptor management(io, {loopback, static_cast<unsigned short>(base + confighttp::PORT_HTTPS)});
         tcp::acceptor rtsp(io, {loopback, static_cast<unsigned short>(base + rtsp_stream::RTSP_SETUP_PORT)});
+#ifdef _WIN32
+        using udp = boost::asio::ip::udp;
+        udp::socket video(io, {loopback, static_cast<unsigned short>(base + stream::VIDEO_STREAM_PORT)});
+        udp::socket control(io, {loopback, static_cast<unsigned short>(base + stream::CONTROL_PORT)});
+        udp::socket audio(io, {loopback, static_cast<unsigned short>(base + stream::AUDIO_STREAM_PORT)});
+#endif
         return base;
       } catch (const boost::system::system_error &e) {
         // Windows also reports WSAEACCES for offsets inside excluded port ranges.
@@ -217,7 +230,7 @@ namespace {
       if (owns_directory) {
         std::filesystem::remove(launcher);
         std::filesystem::remove(launcher.parent_path());
-        for (const auto *name : {"host.pem", "host-key.pem", "box.pem", "box-key.pem", "state.json", "apps.json", "instance.db"}) {
+        for (const auto *name : {"host.pem", "host-key.pem", "box.pem", "box-key.pem", "state.json", "apps.json", "instance.db", "profiles.json", "profiles.json.lock"}) {
           std::filesystem::remove(directory / name);
         }
         std::filesystem::remove(directory);
@@ -446,22 +459,35 @@ namespace {
 
 #ifdef _WIN32
   /**
-   * @brief Send an authenticated DESCRIBE to the actual pending launch and verify its encrypted response.
+   * @brief Send one encrypted RTSP request to the pending desktop and authenticate the response.
    * @param secret Per-launch random material known only to the synthetic client and the media fixture.
    * @param url Same-host encrypted RTSP address returned by the launch handler.
+   * @param start_stream Send ANNOUNCE after DESCRIBE to activate the actual session workers.
    */
-  void describe_encrypted_desktop(const std::string &secret, const std::string &url) {
+  void encrypted_desktop_request(const std::string &secret, const std::string &url, bool start_stream = false) {
     using header_t = rtsp_stream::encrypted_rtsp_header_t;
     const auto port = net::map_port(rtsp_stream::RTSP_SETUP_PORT);
     ASSERT_EQ(url, std::format("rtspenc://127.0.0.1:{}", port));
-    const auto request = "DESCRIBE " + url + " RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n";
+    const std::string body =
+      "v=0\r\ns=DenbarTest\r\na=x-nv-audio.surround.numChannels:2\r\n"
+      "a=x-nv-audio.surround.channelMask:3\r\na=x-nv-audio.surround.AudioQuality:1\r\n"
+      "a=x-nv-video[0].packetSize:1392\r\na=x-nv-video[0].clientViewportHt:1080\r\n"
+      "a=x-nv-video[0].clientViewportWd:1920\r\na=x-nv-video[0].maxFPS:60\r\n"
+      "a=x-nv-vqos[0].bw.maximumBitrateKbps:16000\r\na=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\n"
+      "a=x-nv-video[0].maxNumReferenceFrames:1\r\na=x-nv-vqos[0].bitStreamFormat:1\r\n"
+      "a=x-ml-video.configuredBitrateKbps:20000\r\na=x-nv-general.useReliableUdp:13\r\n"
+      "a=x-ss-general.encryptionEnabled:7\r\n";
+    const std::uint32_t sequence = start_stream ? 2 : 1;
+    const auto request = start_stream ?
+                           std::format("ANNOUNCE {} RTSP/1.0\r\nCSeq: 2\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}", url, body.size(), body) :
+                           "DESCRIBE " + url + " RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n";
     const crypto::aes_t key(secret.begin(), secret.end());
     crypto::cipher::gcm_t cipher(key, false);
     crypto::aes_t iv(12);
-    iv[0] = 1;
+    iv[0] = sequence;
     iv[10] = 'C';
     iv[11] = 'R';
-    header_t sent {util::endian::big<std::uint32_t>(header_t::ENCRYPTED_MESSAGE_TYPE_BIT | request.size()), util::endian::big<std::uint32_t>(1), {}};
+    header_t sent {util::endian::big<std::uint32_t>(header_t::ENCRYPTED_MESSAGE_TYPE_BIT | request.size()), util::endian::big<std::uint32_t>(sequence), {}};
     std::vector<std::uint8_t> payload(request.size());
     ASSERT_EQ(cipher.encrypt(request, sent.tag.data(), payload.data(), &iv), static_cast<int>(payload.size()));
     tcp::iostream peer;
@@ -482,7 +508,7 @@ namespace {
     header_t received {};
     ASSERT_TRUE(peer.read(reinterpret_cast<char *>(&received), sizeof(received)));
     ASSERT_TRUE(received.is_encrypted());
-    ASSERT_EQ(util::endian::big<std::uint32_t>(received.sequenceNumber), 1u);
+    ASSERT_EQ(util::endian::big<std::uint32_t>(received.sequenceNumber), sequence);
     ASSERT_LT(received.payload_length(), 65536u);
     std::string ciphertext(received.tag.begin(), received.tag.end());
     ciphertext.resize(received.tag.size() + received.payload_length());
@@ -491,15 +517,128 @@ namespace {
     std::vector<std::uint8_t> plaintext;
     ASSERT_EQ(cipher.decrypt(ciphertext, plaintext, &iv), 0);
     const std::string response(plaintext.begin(), plaintext.end());
-    EXPECT_TRUE(response.starts_with("RTSP/1.0 200"));
+    ASSERT_TRUE(response.starts_with("RTSP/1.0 200"));
+    if (start_stream) {
+      return;
+    }
     // Bit 0 is control v2, bit 1 video and bit 2 audio.
     EXPECT_TRUE(response.contains("a=x-ss-general.encryptionSupported:7\n"));
     EXPECT_TRUE(response.contains("a=x-ss-general.encryptionRequested:7\n"));
   }
 
+  constexpr std::string_view synthetic_video = "synthetic transport frame";  ///< A marker, never a captured or encoded desktop.
+  constexpr std::string_view synthetic_audio = "synthetic audio";  ///< A marker for the encrypted audio path.
+
+  /**
+   * @brief Queue one test payload per worker without touching the display, microphone or system audio.
+   * @param channel Session allocated by the production RTSP server.
+   * @param video_worker True for the video capture boundary.
+   */
+  void synthetic_capture(stream::session_t *channel, bool video_worker) {
+    if (video_worker) {
+      auto packet = std::make_unique<video::packet_raw_generic>(std::vector<std::uint8_t>(synthetic_video.begin(), synthetic_video.end()), 1, true);
+      packet->channel_data = channel;
+      packet->frame_timestamp = std::chrono::steady_clock::now();
+      mail::man->queue<video::packet_t>(mail::video_packets)->raise(std::move(packet));
+    } else {
+      audio::buffer_t sample {synthetic_audio.size()};
+      std::copy(synthetic_audio.begin(), synthetic_audio.end(), sample.begin());
+      mail::man->queue<audio::packet_t>(mail::audio_packets)->raise(channel, std::move(sample));
+    }
+  }
+
+  /**
+   * @brief Complete a real ENet handshake on the loopback control port.
+   * @param host Fixture-owned peer that remains live through revocation.
+   */
+  void connect_control(net::host_t &host) {
+    ENetAddress client {}, server {};
+    host = net::host_create(net::IPV4, client, 0);
+    ASSERT_TRUE(host);
+    ASSERT_EQ(enet_address_set_host(&server, "127.0.0.1"), 0);
+    ASSERT_EQ(enet_address_set_port(&server, net::map_port(stream::CONTROL_PORT)), 0);
+    ASSERT_NE(enet_host_connect(host.get(), &server, 1, 0), nullptr);
+    ENetEvent event {};
+    ASSERT_EQ(enet_host_service(host.get(), &event, 3000), 1);
+    ASSERT_EQ(event.type, ENET_EVENT_TYPE_CONNECT);
+    enet_host_flush(host.get());
+  }
+
+  /**
+   * @brief Request one local audio or video datagram and verify encryption with the resumed session key.
+   * @param secret Fresh key known only to the two synthetic endpoints.
+   * @param video_worker Select the video stream instead of the audio stream.
+   */
+  void receive_encrypted_payload(const std::string &secret, bool video_worker) {
+    using udp = boost::asio::ip::udp;
+    boost::asio::io_context io;
+    const auto loopback = boost::asio::ip::address_v4::loopback();
+    udp::socket peer(io, udp::endpoint(loopback, 0));
+    peer.connect({loopback, net::map_port(video_worker ? stream::VIDEO_STREAM_PORT : stream::AUDIO_STREAM_PORT)});
+    const auto limit = std::chrono::steady_clock::now() + 3s;
+    while (!peer.available() && std::chrono::steady_clock::now() < limit) {
+      peer.send(boost::asio::buffer("PING", 4));
+      std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_GT(peer.available(), 0u);
+    std::string packet(2048, '\0');
+    packet.resize(peer.receive(boost::asio::buffer(packet)));
+    const crypto::aes_t key(secret.begin(), secret.end());
+    if (video_worker) {
+      // Video has a 12-byte IV and a 4-byte frame number before the GCM tag and RTP data.
+      ASSERT_GT(packet.size(), 32u);
+      crypto::aes_t iv(packet.begin(), packet.begin() + 12);
+      ASSERT_EQ(iv[11], 'V');
+      crypto::cipher::gcm_t cipher(key, false);
+      std::vector<std::uint8_t> plaintext;
+      ASSERT_EQ(cipher.decrypt(std::string_view(packet).substr(16), plaintext, &iv), 0);
+      EXPECT_TRUE(std::string_view(reinterpret_cast<const char *>(plaintext.data()), plaintext.size()).contains(synthetic_video));
+    } else {
+      // The first audio packet uses the big-endian key ID and a zero RTP sequence.
+      crypto::aes_t iv(16);
+      iv[3] = 2;
+      crypto::cipher::cbc_t cipher(key);
+      std::array<std::uint8_t, 32> encrypted {};
+      const auto bytes = cipher.encrypt(synthetic_audio, encrypted.data(), &iv);
+      ASSERT_GT(bytes, 0);
+      ASSERT_EQ(packet.size(), 12u + bytes);
+      EXPECT_TRUE(std::equal(encrypted.begin(), encrypted.begin() + bytes, reinterpret_cast<const std::uint8_t *>(packet.data() + 12)));
+    }
+  }
+
   /** @brief Send the very same preparation through the journal and real management sockets before and after restart. */
   TEST_F(DenbarPairingWindowWire, InstanceReplayAcrossRestartOpensOneRealWindowThenDeniesOldClient) {
     using namespace denbar::instance;
+    reed_solomon_init();
+    const auto previous_runtime = denbar::get_host_runtime();
+    const auto candidate = json::parse(std::ifstream(std::filesystem::path(SUNSHINE_SOURCE_DIR) / "docs/denbar/j1-desktop-profile.example.json"));
+    const auto profiles = directory / "profiles.json";
+    std::ofstream(profiles) << json {{"schemaVersion", 1}, {"activeProfileId", candidate.at("id")}, {"profiles", json::array({candidate})}};
+    auto runtime = std::make_shared<denbar::host_runtime>(profiles, denbar::session_gate(), [] {
+    });
+    const auto profile = runtime->initialize().active;
+    ASSERT_TRUE(profile);
+    ASSERT_EQ(profile->allowed_modes.size(), 1u);
+    EXPECT_EQ(profile->allowed_modes.front().qualification, "Experimental");
+    EXPECT_TRUE(denbar::validate_request(*profile, {"hevc", 1920, 1080, 60, 20000}));
+    EXPECT_FALSE(denbar::validate_request(*profile, {"hevc", 1920, 1080, 60, 20001}));
+    EXPECT_FALSE(denbar::validate_request(*profile, {"h264", 1920, 1080, 60, 20000}));
+    EXPECT_FALSE(denbar::validate_launch(*profile, 1920, 1080, 120, false));
+    // Complete the fixture's startup barrier only. The desktop and encoder remain synthetic.
+    for (const auto component : {denbar::ready_component_e::video, denbar::ready_component_e::http, denbar::ready_component_e::https, denbar::ready_component_e::rtsp, denbar::ready_component_e::management}) {
+      runtime->ready(component);
+    }
+    ASSERT_EQ(denbar::session_gate().state(), denbar::admission_state_e::idle);
+    const auto previous_hevc = video::active_hevc_mode;
+    video::active_hevc_mode = 2;
+    denbar::set_host_runtime(runtime);
+    stream::session::set_capture_hook(synthetic_capture);
+    auto restore_runtime = util::fail_guard([&] {
+      stream::session::set_capture_hook(nullptr);
+      denbar::set_host_runtime(previous_runtime);
+      video::active_hevc_mode = previous_hevc;
+    });
+    config::stream.ping_timeout = 10s;
     auto platform = platf::input();
     ASSERT_TRUE(platform);
     platf::virtualhid::get_input_context(platform) = platf::virtualhid::input_context_t {lvh::BackendKind::fake};
@@ -596,20 +735,25 @@ namespace {
       paired_uuid = owner.uuid;
       return phase == "authorized" && !owner.uuid.empty() && media.window(owner.session).body.at("clientUuid") == owner.uuid;
     };
-    lab.event = [](const json &) {
-      ADD_FAILURE() << "No stream exists in this fixture";
+    std::vector<json> events;
+    lab.event = [&](const json &message) {
+      EXPECT_EQ(message.at("type"), "event");
+      EXPECT_EQ(message.at("payload").at("sessionId"), ctx.session);
+      events.push_back({{"kind", message.at("payload").at("kind")}, {"reason", message.at("payload").at("reason")}, {"utcMs", message.at("ts")}});
     };
     lab.save_required = [](const binding_t &) {
       return false;
     };
+    int old_catalog_status {}, old_discovery_status {};
     lab.denied = [&](const binding_t &owner) {
       ++refusals;
       EXPECT_EQ(owner.uuid, paired_uuid);
       EXPECT_EQ(unpairs, 1);
       nvhttp::test_support::reset_client_state();
       nvhttp::test_support::reload_client_state();
-      return media.clients().empty() && box_request("/applist").get<int>("<xmlattr>.status_code") == 401 &&
-             box_request("/serverinfo?uniqueid=fixture-box").get<int>("<xmlattr>.status_code") == 401;
+      old_catalog_status = box_request("/applist").get<int>("<xmlattr>.status_code");
+      old_discovery_status = box_request("/serverinfo?uniqueid=fixture-box").get<int>("<xmlattr>.status_code");
+      return media.clients().empty() && old_catalog_status == 401 && old_discovery_status == 401;
     };
     lab.manual_review = [&](const binding_t &, const cleanup_t &proof) {
       ++reviews;
@@ -676,13 +820,61 @@ namespace {
       rtsp.join();
       rtsp_stream::poll_pending_callbacks();
     });
-    ASSERT_NO_FATAL_FAILURE(describe_encrypted_desktop(secret, launch.get<std::string>("sessionUrl0")));
+    ASSERT_NO_FATAL_FAILURE(encrypted_desktop_request(secret, launch.get<std::string>("sessionUrl0")));
     const auto pending = media.observe();
     EXPECT_EQ(pending.at("appId"), ctx.app);
     EXPECT_EQ(pending.at("appOwner"), ctx.session);
     EXPECT_EQ(pending.at("idle"), false);
     EXPECT_EQ(pending.at("connected"), false);
     ASSERT_TRUE(lease.poll());
+    ASSERT_TRUE(events.empty());
+    // Abandon the first RTSP reservation without losing this desktop lease or opening another window.
+    rtsp_stream::terminate_sessions_by_cert(box.x509);
+    const auto resumed_secret = crypto::rand(16);
+    const auto resume_args = "/resume?uniqueid=fixture-box&mode=1920x1080x60&localAudioPlayMode=0&rikey=" + util::hex_vec(resumed_secret, true) + "&rikeyid=2&appid=";
+    EXPECT_EQ(box_request(resume_args + "1811640719&corever=1").get<int>("<xmlattr>.status_code"), 403);
+    EXPECT_EQ(box_request(resume_args + "7608024").get<int>("<xmlattr>.status_code"), 403);
+    const auto resumed = box_request(resume_args + "7608024&corever=1");
+    ASSERT_EQ(resumed.get<int>("<xmlattr>.status_code"), 200);
+    ASSERT_EQ(resumed.get<int>("resume"), 1);
+    const auto url = resumed.get<std::string>("sessionUrl0");
+    ASSERT_EQ(url, launch.get<std::string>("sessionUrl0"));
+    ASSERT_NO_FATAL_FAILURE(encrypted_desktop_request(resumed_secret, url));
+    ASSERT_NO_FATAL_FAILURE(encrypted_desktop_request(resumed_secret, url, true));
+    ASSERT_EQ(media.observe().at("streams"), 1);
+    ASSERT_TRUE(lease.poll());
+    ASSERT_TRUE(events.empty());
+    net::host_t control;
+    ASSERT_NO_FATAL_FAILURE(connect_control(control));
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (events.empty() && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(lease.poll());
+      std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.front().at("kind"), "CLIENT_CONNECTED");
+    EXPECT_EQ(events.front().at("reason"), "enet_control");
+    const auto connected = media.observe();
+    ASSERT_EQ(connected.at("connected"), true);
+    ASSERT_EQ(connected.at("frameSent"), false);
+    ASSERT_EQ(connected.at("inputsIdle"), false);
+    ASSERT_EQ(connected.at("certificateSha256"), ctx.client);
+    ASSERT_EQ(connected.at("runId"), json::parse(runtime->diagnostics_json()).at("runId"));
+    ASSERT_NO_FATAL_FAILURE(receive_encrypted_payload(resumed_secret, false));
+    ASSERT_TRUE(lease.poll());
+    ASSERT_EQ(events.size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(receive_encrypted_payload(resumed_secret, true));
+    ASSERT_TRUE(lease.poll());
+    ASSERT_TRUE(lease.poll());
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events.back().at("kind"), "FIRST_FRAME");
+    EXPECT_EQ(events.back().at("reason"), "complete_video_send");
+    const auto sending = media.observe();
+    EXPECT_EQ(sending.at("frameSent"), true);
+    EXPECT_EQ(sending.at("runId"), connected.at("runId"));
+    const auto diagnostics = json::parse(runtime->diagnostics_json());
+    EXPECT_EQ(diagnostics.at("requestedMedia"), (json {{"codec", "hevc"}, {"width", 1920}, {"height", 1080}, {"targetFps", 60}, {"bitrateKbps", 20000}}));
+    EXPECT_TRUE(diagnostics.at("encoderConfiguration").is_null());
     const auto recycle = envelope("cmd.recycle", {{"commandId", new_id()}, {"sessionId", ctx.session}});
     ASSERT_TRUE(deliver(journal, lease, recycle));
     EXPECT_TRUE(deliver(journal, lease, recycle));
@@ -702,6 +894,32 @@ namespace {
     EXPECT_EQ(after.at("pairingIdle"), true);
     EXPECT_FALSE(lease.recheck(ctx.session, ctx.lease, host.boot, host.tester));
     EXPECT_FALSE(lease.available());
+    // Only synthetic transport evidence is exportable. No raw request, credentials or local paths.
+    const json evidence {
+      {"scope", "loopback, synthetic audio and video, no hardware qualification"},
+      {"requested", diagnostics.at("requestedMedia")},
+      {"encoderConfiguration", diagnostics.at("encoderConfiguration")},
+      {"windowPosts", posts},
+      {"windowReports", opened},
+      {"authorizations", authorized},
+      {"runId", connected.at("runId")},
+      {"events", events},
+      {"streamsBefore", connected.at("streams")},
+      {"inputsIdleBefore", connected.at("inputsIdle")},
+      {"frameBeforeAudio", connected.at("frameSent")},
+      {"frameAfterVideo", sending.at("frameSent")},
+      {"closeWindows", deletes},
+      {"unpairs", unpairs},
+      {"closeApps", closes},
+      {"oldApplistXmlStatus", old_catalog_status},
+      {"oldServerinfoXmlStatus", old_discovery_status},
+      {"clientsAfter", media.clients().size()},
+      {"streamsAfter", after.at("streams")},
+      {"inputsIdleAfter", after.at("inputsIdle")},
+      {"appIdAfter", after.at("appId")},
+      {"available", lease.available()},
+    };
+    RecordProperty("j1Evidence", evidence.dump());
   }
 
   /** @brief Drive real mTLS pairing and targeted revocation through the instance's pinned adapter. */

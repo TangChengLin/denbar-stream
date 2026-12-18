@@ -388,6 +388,21 @@ TEST_F(DenbarRtsp, TargetedRevocationClearsOnlyItsOwnPendingTransport) {
   EXPECT_TRUE(rtsp_stream::launch_session_raise(launch));
 }
 
+/** @brief Reject synthetic capture on a non-loopback session before creating any input or UDP resources. */
+TEST_F(DenbarRtsp, SyntheticCaptureIsConfinedToLoopback) {
+  stream::config_t configuration {};
+  auto slot = stream::session::alloc(configuration, session);
+  stream::session::set_capture_hook([](stream::session_t *, bool) {
+    ADD_FAILURE() << "Unexpected capture outside loopback";
+  });
+  const auto restore = util::fail_guard([] {
+    stream::session::set_capture_hook(nullptr);
+  });
+  EXPECT_NE(stream::session::start(*slot, "192.0.2.2"), 0);
+  EXPECT_EQ(stream::session::state(*slot), stream::session::state_e::STOPPED);
+  EXPECT_EQ(rtsp_stream::session_count(), 0);
+}
+
 /** @brief Release partially started workers and bound sockets on startup failure. */
 TEST_F(DenbarRtsp, PartialWorkersAndPortConflictReleaseActualResourcesBeforeRetry) {
   const auto old_port = config::sunshine.port;

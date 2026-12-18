@@ -1,12 +1,12 @@
 """@file Cross-check the synthetic D1 handoff and its provenance against native GoogleTest results."""
 
+import argparse
 import csv
 from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 import re
-import sys
 import xml.etree.ElementTree as xml
 
 
@@ -85,20 +85,58 @@ def samples():
     return len(files)
 
 
+def transport_evidence(path):
+    """Accept only the explicit allowlist from a completed, passing loopback test."""
+    root = xml.parse(path).getroot()
+    check(root.tag == "testsuites" and root.get("failures") == "0" and root.get("errors") == "0", "failed native XML run")
+    target = "InstanceReplayAcrossRestartOpensOneRealWindowThenDeniesOldClient"
+    cases = root.findall(f"./testsuite[@name='DenbarPairingWindowWire']/testcase[@name='{target}']")
+    check(len(cases) == 1 and cases[0].get("result") == "completed" and not cases[0].findall("failure"), "missing transport test")
+    properties = cases[0].findall("./properties/property[@name='j1Evidence']")
+    check(len(properties) == 1, "missing transport evidence")
+    data = json.loads(properties[0].attrib["value"])
+    check(re.fullmatch("[A-Fa-f0-9]{32}", data["runId"]), "synthetic run id")
+    first, second = [item["utcMs"] for item in data["events"]]
+    check(type(first) is type(second) is int and 0 < first <= second < 10**14, "event clock")
+    expected = {
+        "scope": "loopback, synthetic audio and video, no hardware qualification",
+        "requested": {"codec": "hevc", "width": 1920, "height": 1080, "targetFps": 60, "bitrateKbps": 20000},
+        "encoderConfiguration": None, "windowPosts": 1, "windowReports": 1, "authorizations": 1, "runId": data["runId"],
+        "events": [{"kind": "CLIENT_CONNECTED", "reason": "enet_control", "utcMs": first},
+                   {"kind": "FIRST_FRAME", "reason": "complete_video_send", "utcMs": second}],
+        "streamsBefore": 1, "inputsIdleBefore": False, "frameBeforeAudio": False, "frameAfterVideo": True,
+        "closeWindows": 1, "unpairs": 1, "closeApps": 1, "oldApplistXmlStatus": 401, "oldServerinfoXmlStatus": 401,
+        "clientsAfter": 0, "streamsAfter": 0, "inputsIdleAfter": True, "appIdAfter": "0", "available": False,
+    }
+    check(json.dumps(data, sort_keys=True) == json.dumps(expected, sort_keys=True), "unexpected transport evidence")
+    return expected
+
+
 def main():
     """Require successful named tests from this run, never just a list of registered tests."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("logs", type=Path, nargs="+")
+    parser.add_argument("--transport-xml", type=Path)
+    parser.add_argument("--transport-out", type=Path)
+    args = parser.parse_args()
+    check(not args.transport_out or args.transport_xml, "native XML required for transport export")
     count = samples()
     with (SAMPLES / "cases.tsv").open(encoding="utf-8", newline="") as source:
         cases = list(csv.DictReader(source, delimiter="\t"))
     check(len({row["case"] for row in cases}) == len(cases) >= 26, "incomplete case matrix")
-    check(len(sys.argv) > 1, "supply at least one native GoogleTest log")
     passed = set()
-    for name in sys.argv[1:]:
-        log = Path(name).read_text(encoding="utf-8", errors="replace")
+    for name in args.logs:
+        log = name.read_text(encoding="utf-8", errors="replace")
         check("[  PASSED  ]" in log and "[  FAILED  ]" not in log, "incomplete or failing native run")
         passed.update(re.findall(r"^\[ +OK \] ([\w.]+) \(", log, re.MULTILINE))
     for row in cases:
         check(row["test"] in passed, "missing passing test for " + row["case"])
+    if args.transport_xml:
+        evidence = transport_evidence(args.transport_xml)
+        if args.transport_out:
+            with args.transport_out.open("x", encoding="utf-8", newline="\n") as output:
+                output.write(json.dumps(evidence, indent=2) + "\n")
+        print("J1 encrypted transport and targeted teardown verified, synthetic capture only")
     print(f"J1 fixture checks passed: {count} files, {len(cases)} scenarios with passing native coverage")
 
 

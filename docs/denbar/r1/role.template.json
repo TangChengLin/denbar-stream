@@ -1,0 +1,13 @@
+{
+  "gameCode": "simulator-game",
+  "rootCertificate": "root.crt",
+  "gateway": {
+    "instanceUrl": "wss://localhost:<PORT>/ws/instance"
+  },
+  "host": {
+    "assetId": "sim-host-001",
+    "privateIp": "198.18.0.1",
+    "certificate": "instance.crt",
+    "privateKey": "instance.key"
+  }
+}

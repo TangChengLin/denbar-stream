@@ -98,7 +98,7 @@ namespace denbar::instance {
     }
   }  // namespace
 
-  identity_t load_identity(const fs::path &role_path) {
+  identity_t load_identity(const std::filesystem::path &role_path) {
     const auto role = read_json(role_path);
     const auto &host = role.at("host");
     require_identity(role.is_object() && role.size() == 4 && host.is_object() && host.size() == 4 && role.at("gateway").size() == 1);

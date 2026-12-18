@@ -1,6 +1,6 @@
 # J0 与 J1 桌面联调交接
 
-[本轮构建、实测证据和复验命令](j1-validation.md)区分了旧版现场、未部署候选、回环传输与待验项目。给 Java 和 RK3576 的资料范围见[两端说明](j1-peer-brief.md)。
+[当前实例接入与离线回放](instance-r1.md)采用 Java 交接的 r1 资料。下文对应的[历史构建与验证](j1-validation.md)保留当时的现场观察和候选摘要。给 Java 和 RK3576 的历史资料范围见[两端说明](j1-peer-brief.md)。
 
 本次以盒子代码 `32c18f7`、交接 `05addf0` 为协调点。这里只交付 Windows 侧可独立核验的资料。J1 的入口固定为 RK3576 盒子 → PC → 云桌面 → 开始。打开页面无申请，Windows 无启动按钮。独立实验池、派发开关与公共协议均归 Java 负责人管理。J2 真机十局通过前不启用游戏。
 
@@ -18,7 +18,7 @@
 
 ## 登记与身份复核
 
-[登记表](j1/media-registration.example.json)、[本地配置模板](j1/instance.example.json) 和 [角色模板](j1/role.example.json) 用文档网段、非默认端口及合成身份。模板中的无效域名、用户 SID 和空残留目录清单刻意阻止直接投入使用。登记表是人工对照资料，不定义 Java 字段或线上信封。Windows 管理身份只在本机配置。
+[登记表](j1/media-registration.example.json)、[本地配置模板](j1/instance.example.json) 和 [旧角色样例](j1/role.example.json) 用文档网段、非默认端口及合成身份。旧角色样例不能用于 r1。现行 [instance 形状模板](r1/role.template.json) 也没有有效端口。登记表仅供人工对照，Windows 管理身份只在本机配置。
 
 | 资料 | 来源与拒绝条件 |
 | --- | --- |
@@ -42,9 +42,9 @@
 
 ## W1 与 W2 验证顺序
 
-采用[三端资料包](instance-handoff.md)内 v0.1、`v=1`，18 份 Schema 与 22 份实例样例。未提供 Java 提交号和已批准的实验样例。`lab.hostEvidence`、`lab.prepareContext`、`lab.pairingReport` 与 D1 人工复核仅由进程内测试替身提供。须由 Java 明确能力协商、报告确认、收局触发、撤权拒绝证据和回执顺序后才可接入。现有 v1 连接缺能力时拒绝实验准备，无开窗旁路。
+现行 [instance-access-r1](instance-r1.md) 为 v0.1、`v=1`，含 18 份 Schema 与 22 份实例样例。`lab.hostEvidence`、`lab.prepareContext`、`lab.pairingReport` 与 D1 人工复核只在隔离测试中使用。实验子协议待批准，现行 v1 连接拒绝实验准备，无开窗旁路。
 
-1. 单独保护并持久化实例命令库和受管媒体信任，不复用原直连状态。只读本端 `gateway.instanceUrl` 做角色预检。主机证书主动连接 `mTLS WSS /ws/instance`，提交资产、IP、GPU、版本、安装项和最近完成命令。注册后每秒 `ping`，每五秒和状态变化时 `health`。健康缺失时 Java 需验证新单被挡且在局保留。媒体进程、普通账号捕获、输入、持久化、残留和信任均需独立自检。
+1. 单独保护并持久化实例命令库和受管媒体信任，不复用原直连状态。校验获准的本端角色与三个证书材料引用。主机证书主动连接 `gateway.instanceUrl` 指定的 `mTLS WSS /ws/instance`，提交资产、IP、GPU、版本、安装项和最近完成命令。注册后每秒 `ping`，每五秒和状态变化时 `health`。健康缺失时 Java 需验证新单被挡且在局保留。媒体进程、普通账号捕获、输入、持久化、残留和信任均需独立自检。
 2. `cmd.prepare` 先持久化非敏感关联和带密钥的内容摘要，五秒内 `cmd.ack`。原 `commandId` 换信封或跨重启只取原记录，冲突拒绝。已完成命令只回历史结果，不据此恢复授权。重启中断的开窗先核对原局，当前启动不符即冻结。按 `commandId + sessionId` 校验租约、启动标记、主机及媒体代次、入口版本、来源、客户叶与截止。保留原始 26 位 ULID，不传 `attemptId`。
 3. 只在本机固定管理叶并认证，`GET /api/csrf-token` 后变更带 `X-CSRF-Token`。`POST /api/denbar/pairing-window` 仅提交 `sessionId, address, pin, ttlSeconds, entryType`。四位数字字符串保留前导零，无日志。来源为 Windows 观测到的盒子地址，角色明填 `desktop`。取 120、授权上限及剩余整秒的最小值，少于一秒拒绝。提交前先记保守绝对截止。
 4. `201 waiting` 仅表示开窗。`window_open` 与截止获确认后才回准备成功，预算 90 秒。此时 Java 可下发目标，无需等配对。超时、409 或回报丢失先查原局，禁止再开或延长。替身[脱敏审计样例](j1/desktop-audit.example.json)记录三次投递、一次重开数据库、一次开窗。

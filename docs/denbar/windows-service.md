@@ -1,6 +1,6 @@
 # Windows 受管串流服务
 
-RK3576 的受管桌面开局、只读身份核验和独立实例服务边界见随包的 `docs/denbar/j1-handoff.md`。本页单文件安装不包含实例服务。
+RK3576 的受管桌面开局与媒体身份核验见 `docs/denbar/j1-handoff.md`。Windows 实例的 v1 模拟接入与 D1 离线回放见 `docs/denbar/instance-r1.md`。本页单文件安装不包含实例服务，离线验证无需安装或切换媒体服务。
 
 ## 单文件安装
 

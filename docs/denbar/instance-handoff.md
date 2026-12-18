@@ -1,8 +1,8 @@
 # Windows 实例交接与隔离联调
 
-本轮桌面联调以 [J1 登记与验收](j1-handoff.md)为准。此前本仓交付版本、构建物和自动化结果见[前次验证记录](instance-validation.md)。
+当前接入以 [instance-access-r1 与 D1 离线回放](instance-r1.md)为准。桌面真机条件见 [J1 登记与验收](j1-handoff.md)。以下保留早期资料的对照摘要和服务部署设计，当前 v1 窗口只运行回环模拟端。
 
-## J0 对照基线
+## J0 早期资料基线
 
 本仓基线 `362545b6`，Windows x64，MSYS2 UCRT64。按负责人放在仓库根目录的三端 ZIP 只读核对。该包发布了文档 v0.1 和整数信封 `v=1`，没有 Java 仓提交号、实验能力协商方式、已批准的实验样例或运行证书。不得从提示词推断线上报文。
 
@@ -31,7 +31,7 @@ $env:DENBAR_NATIVE_NODE = (Get-Command node.exe).Source
 uv run --locked lb-update-clang-format
 ```
 
-回环测试端只允许 `127.0.0.1`，使用临时生成的 CA 和两端测试身份。最后一个 ZIP 参数可省略，省略时不做 AJV 2020 校验。提供 ZIP 时需仓库现有的 Node 依赖。回环测试端没有服务入口，编译时移除已安装媒体的凭据读取，禁止部署。测试检查握手、分离的心跳与健康时钟、缺能力拒绝、进程重启、注册前拒收、掉线重连和命令重放。Java 会话另行运行 `scripts/dev-interop.sh instance`，默认仅可在同机回环验证。Java 负责核实停报健康超过 15 秒时暂停派新单、现有局不因停报立即清除。当前测试未替代这一步。
+上述 `instance_interop.py` 保留早期无能力拒单回归。v1 模拟执行器使用 [r1 操作说明](instance-r1.md)中的 `instance_access.py` 和显式开关。回环测试端仅接受 `localhost` 或 `127.0.0.1`，连接固定到 IPv4 回环，保留原 TLS 名称。它不注册系统服务，也不能读取已安装媒体的管理凭据。只有 Java 会话负责开启现行 v1 窗口并核实健康满 15 秒失效时停止派新单、保留原局。
 
 ## 服务身份与故障处理
 
@@ -39,8 +39,8 @@ uv run --locked lb-update-clang-format
 
 | 本地文件 | 来源与用途 |
 | --- | --- |
-| `role.json` | 仅取实例端 `gateway.instanceUrl`，路径必须为 `wss://<host>[:port]/ws/instance`。先执行 `denbar-instance.exe --check-role`，不连接、不回显、不读其他文件。 |
-| `gateway-ca.pem`、`host.pem`、`host-key.pem` | 获准的网关信任锚、实例证书链及受保护的主机密钥。验证网关名称，不使用媒体证书替代信令身份。 |
+| `role.json` | 严格读取 instance 角色与 `gateway.instanceUrl` 全址，路径为 `/ws/instance`。`denbar-instance.exe --check-role` 核对角色和引用文件，不连接、不登记、不回显内容。 |
+| `rootCertificate`、`host.certificate`、`host.privateKey` 引用文件 | 按角色文件所在目录解析。分别为网关信任锚、主机证书链、配对密钥。主机叶 CN 与资产精确相等，验证网关证书链与名称。媒体身份独立。 |
 | `instance.json` | 受保护的本机运维登记项。资产与媒体 UUID 分别核对。叶证书固定值从受保护配置离线取得。字段见下表。 |
 | `commands.db`、`journal.key` | 专用本地数据库和单独的随机 HMAC 密钥。只在首次登记由管理员执行 `denbar-instance.exe --enroll`。不接受重复初始化。普通启动缺库、库损坏、密钥不符或已占用时拒绝运行。 |
 
@@ -88,7 +88,7 @@ Get-Service -Name denbar-instance,denbar-stream
 | 准备 | `cmd.prepare` 落盘 → `cmd.ack` → 用原命令与会话查上下文 → 一次开窗 → `201 waiting` → 保守截止及 `window_open` 确认 → `cmd.result`。上限 90 秒。 | 仅在 Java 下发本单目标后发起原生配对。 |
 | 授权 | 窗口 `paired` 与唯一客户同一 UUID。会话名、角色、启用状态、预登记 DER 摘要全部相符且没有直连来源，才能报 `authorized`。 | 用本机证书确认 `/applist` 只有授权 ID。拒绝另一角色的启动与恢复。 |
 | 串流 | 同一媒体进程、入口归属、证书和运行编号下按序记录 `CLIENT_CONNECTED`、`FIRST_FRAME`，来源分别为 `enet_control` 和 `complete_video_send`。 | 独立记录画面呈现、声音、键鼠和退出结果。 |
-| 收局 | 暂用 v1 `cmd.recycle` 作为本地替身的收局触发。先持久接收、确认接收、冻结入口，再按原会话关窗。复查竞态，按唯一原 UUID 撤权。复核持久列表、旧证书拒绝、流、手柄、入口、残留与保档要求。清理获确认才回成功。 | 原证书复连实测应拒绝。无此独立证据不得判定已撤权。 |
+| D1 收局 | 离线 `revoke` 立即冻结连接和输入，按原会话关窗，消除竞态，按原 UUID 撤权。持久列表无残留、旧证书被拒、流和输入均停后确认 `revoked`。收到 `cmd.recycle` 才核实归属与保档、关闭原入口、人工复核，继续检查 `closed`。 | 原证书复连实测应拒绝。无此独立证据不得判定已撤权。 |
 | 再开 | 首次失败结果保持不变。按原 UUID 核账，另报分项清理证据。D1 保持停派。D2 收到指定会话、原租约、同一启动与同一测试者的复检要求后才重新检查。 | 新开局使用新会话。禁止跨用户复用或转入原直连配置。 |
 
 配对窗口用原 26 位 ULID，TTL 取授权剩余整秒、批准上限和 120 的最小值。小于 1 秒拒绝。开窗响应不清楚就查原局并隔离，不延长，不重发 POST。关窗 404 不能证明撤权。明确的 503 或 `status=false` 必须按原 UUID 修复核账。若撤权响应丢失，须核对已发出的撤权记录、持久空列表及独立旧证书拒绝证据。断开信令后冻结未用邀请，原局不得越过授权期限。未知归属、存档或真实残留均保留，禁止一键清空。待 Java 负责人确认最终收局触发、分项清理回执与结果顺序。

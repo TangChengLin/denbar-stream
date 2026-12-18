@@ -12,6 +12,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <set>
 
 // lib includes
@@ -29,6 +30,54 @@ namespace denbar::instance {
     /** @brief Restrict wire timestamps to the nonnegative signed Java long range. */
     bool timestamp(const json &value) {
       return value.is_number_integer() && value >= 0 && value <= INT64_MAX && (!value.is_number_unsigned() || value.get<std::uint64_t>() <= INT64_MAX);
+    }
+
+    /** @brief Check the shared request or response header without changing unknown extensions. */
+    void header(const json &message) {
+      require(message.at("v").is_number_integer() && message.at("v") == 1 && ulid(message.at("id").get<std::string>()) && timestamp(message.at("ts")));
+    }
+
+    /** @brief A missing optional field is equivalent to explicit null. */
+    bool present(const json &value, const char *field) {
+      return value.contains(field) && !value.at(field).is_null();
+    }
+
+    /** @brief Check a required business string without including its value in a diagnostic. */
+    void nonblank(const json &value) {
+      require(value.get<std::string>().find_first_not_of(" \r\n\t\f\v\x1c\x1d\x1e\x1f") != std::string::npos);
+    }
+
+    /** @brief Only emit the known fields for an outbound message, including optional nulls. */
+    void fields(const json &body, std::initializer_list<std::string_view> allowed) {
+      require(body.is_object());
+      for (auto it = body.begin(); it != body.end(); ++it) {
+        require(std::ranges::find(allowed, it.key()) != allowed.end());
+      }
+    }
+
+    /** @brief Check installed inventory before advertising it to the gateway. */
+    void inventory(const json &body) {
+      fields(body, {"assetId", "privateIp", "gpuModel", "instanceVersion", "games", "lastCompletedCommandId"});
+      for (const auto field : {"assetId", "gpuModel", "instanceVersion"}) {
+        nonblank(body.at(field));
+      }
+      require(unicast(body.at("privateIp").get<std::string>()) && body.at("games").is_array());
+      require(!present(body, "lastCompletedCommandId") || ulid(body.at("lastCompletedCommandId").get<std::string>()));
+      for (const auto &entry : body.at("games")) {
+        fields(entry, {"gameId", "version"});
+        nonblank(entry.at("gameId"));
+        nonblank(entry.at("version"));
+      }
+    }
+
+    /** @brief Check that media events have a session and self-check events need no synthetic session ID. */
+    void event_body(const json &body) {
+      fields(body, {"kind", "sessionId", "reason"});
+      const auto &kind = body.at("kind");
+      const bool check = kind == "SELF_CHECK_PASSED" || kind == "SELF_CHECK_FAILED";
+      require(check || kind == "CLIENT_CONNECTED" || kind == "CLIENT_DISCONNECTED" || kind == "FIRST_FRAME" || kind == "GAME_EXITED");
+      require(check && !present(body, "sessionId") ? true : ulid(body.at("sessionId").get<std::string>()));
+      require(!present(body, "reason") || body.at("reason").is_string());
     }
 
     /** @brief Validate a nonempty signed URL without recording it or making a request. */
@@ -133,13 +182,17 @@ namespace denbar::instance {
 
   json inbound(std::string_view text) {
     auto message = decode(text);
-    require(message.at("v").is_number_integer() && message.at("v") == 1 && ulid(message.at("id").get<std::string>()) && timestamp(message.at("ts")));
+    header(message);
     const auto kind = message.at("type").get<std::string>();
     auto &payload = message.at("payload");
-    if (kind == "hello.result" || kind == "ping.result") {
+    if (kind == "hello.result" || kind == "ping.result" || kind == "save.url.result" || kind == "save.complete.result") {
       const auto &code = message.at("code");
-      require(ulid(message.at("re").get<std::string>()) && code.is_number_integer() && message.at("msg").is_string());
+      require(ulid(message.at("re").get<std::string>()) && message.at("re") != message.at("id") && code.is_number_integer() && message.at("msg").is_string());
       require(code == 0 ? payload.is_object() : code >= 1000 && code <= 8999 && payload.is_null());
+      if (code == 0 && kind == "save.url.result") {
+        require(timestamp(payload.at("expiresAt")) && url(payload.at("uploadUrl").get<std::string>()));
+        require(!present(payload, "uploadId") || ulid(payload.at("uploadId").get<std::string>()));
+      }
       return message;
     }
     require(!message.contains("re") && !message.contains("code") && !message.contains("msg"));
@@ -151,7 +204,7 @@ namespace denbar::instance {
       if (kind == "cmd.prepare") {
         const auto pin = payload.at("pin").get<std::string>();
         require(pin.size() == 4 && pin.find_first_not_of("0123456789") == pin.npos);
-        require(payload.at("gameId").get<std::string>().find_first_not_of(" \r\n\t") != std::string::npos);
+        nonblank(payload.at("gameId"));
         known["gameId"] = payload.at("gameId");
         known["pin"] = pin;
         if (!payload["downloadUrl"].is_null()) {
@@ -181,13 +234,57 @@ namespace denbar::instance {
       require(payload.at("enabled").is_boolean());
       known["enabled"] = payload.at("enabled");
     } else if (kind == "cmd.content") {
-      require(!payload.at("taskId").get<std::string>().empty());
+      nonblank(payload.at("taskId"));
       known["taskId"] = payload.at("taskId");
     } else {
       require(kind == "cmd.restore" || kind == "cmd.reboot");
     }
     payload = std::move(known);
     return message;
+  }
+
+  std::string outbound(const json &message) {
+    header(message);
+    fields(message, {"v", "id", "ts", "type", "payload"});
+    const auto &kind = message.at("type");
+    const auto &body = message.at("payload");
+    if (kind == "hello") {
+      inventory(body);
+    } else if (kind == "ping") {
+      fields(body, {});
+    } else if (kind == "health") {
+      fields(body, {"sunshineRunning", "clientConnected", "gameProcess", "gpuTemperatureC", "gpuUtilizationPercent"});
+      require(body.at("sunshineRunning").is_boolean() && body.at("clientConnected").is_boolean());
+      require(!present(body, "gameProcess") || body.at("gameProcess").is_string());
+      require(std::isfinite(body.at("gpuTemperatureC").get<double>()));
+      const auto load = body.at("gpuUtilizationPercent").get<double>();
+      require(load >= 0 && load <= 100);
+    } else if (kind == "event") {
+      event_body(body);
+    } else if (kind == "cmd.ack" || kind == "cmd.result") {
+      require(ulid(body.at("commandId").get<std::string>()));
+      if (kind == "cmd.ack") {
+        fields(body, {"commandId"});
+      } else {
+        fields(body, {"commandId", "success", "reason"});
+        require(body.at("success").is_boolean() && (!present(body, "reason") || body.at("reason").is_string()));
+      }
+    } else if (kind == "save.url" || kind == "save.complete") {
+      require(ulid(body.at("sessionId").get<std::string>()));
+      if (kind == "save.url") {
+        fields(body, {"sessionId"});
+      } else {
+        fields(body, {"sessionId", "uploadId", "sizeBytes", "sha256"});
+        require(ulid(body.at("uploadId").get<std::string>()) && timestamp(body.at("sizeBytes")) && body.at("sizeBytes") > 0);
+        const auto sha = body.at("sha256").get<std::string>();
+        require(sha.size() == 64 && sha.find_first_not_of("0123456789abcdef") == sha.npos);
+      }
+    } else {
+      throw std::invalid_argument("unregistered instance action");
+    }
+    auto text = message.dump();
+    require(text.size() <= 65536);
+    return text;
   }
 
   json envelope(const std::string &type, const json &payload) {
@@ -199,14 +296,13 @@ namespace denbar::instance {
       require(ulid(last_completed));
       inventory["lastCompletedCommandId"] = last_completed;
     }
-    auto frame = envelope("hello", inventory);
-    greeting_ = frame.at("id");
-    return frame;
+    greeting_ = envelope("hello", inventory);
+    return greeting_;
   }
 
   void channel_t::reply(const json &message) {
     const auto ref = message.at("re").get<std::string>();
-    if (!ready_ && message.at("type") == "hello.result" && ref == greeting_) {
+    if (!ready_ && message.at("type") == "hello.result" && greeting_.is_object() && greeting_.at("id") == ref) {
       require(message.at("code") == 0);
       ready_ = true;
     } else if (ready_ && message.at("type") == "ping.result") {
@@ -226,6 +322,10 @@ namespace denbar::instance {
     std::vector<json> frames;
     if (!ready_) {
       require(elapsed_ms < 5000);
+      if (greeting_.is_object() && elapsed_ms >= retry_at_) {
+        frames.push_back(greeting_);
+        retry_at_ = elapsed_ms + 2000;
+      }
       return frames;
     }
     if (elapsed_ms >= ping_at_) {

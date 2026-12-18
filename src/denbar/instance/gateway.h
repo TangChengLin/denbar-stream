@@ -8,18 +8,18 @@
 #include <stop_token>
 
 // local includes
+#include "identity.h"
 #include "protocol.h"
 
 namespace denbar::instance {
   /** @brief One fresh gateway connection with its own identity and timer state. */
   struct connection_t {
-    std::filesystem::path directory;  ///< Protected instance-only identity files.
-    std::string host;  ///< Approved instance gateway hostname.
-    std::string port;  ///< Approved instance gateway service.
+    const identity_t &identity;  ///< A single validated role for the lifetime of the service.
     json inventory;  ///< Asset, private address, GPU and installed versions.
     std::function<json()> health;  ///< Nonblocking telemetry snapshot, null when unavailable.
     std::function<bool()> check;  ///< Current self-check verdict, independent of SCM status.
     std::function<std::string(const json &, bool)> execute;  ///< Local command result reason, empty on success.
+    std::function<void()> conflict {};  ///< Optional isolation latch, called after a serialized conflict.
   };
 
   /**

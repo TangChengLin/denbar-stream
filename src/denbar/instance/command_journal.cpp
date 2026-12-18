@@ -81,6 +81,10 @@ namespace denbar::instance {
     return sql("SELECT id FROM commands WHERE completed IS NOT NULL ORDER BY completed DESC LIMIT 1").value_or("");
   }
 
+  bool command_journal_t::unfinished() const {
+    return sql("SELECT id FROM commands WHERE completed IS NULL OR result IS NULL LIMIT 1").has_value();
+  }
+
   json command_journal_t::checkpoint() const {
     return json::parse(sql("SELECT state FROM host").value());
   }

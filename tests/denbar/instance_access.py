@@ -1,0 +1,406 @@
+"""@file Exercise the instance-access-r1 preflight and isolated simulator with a local mTLS gateway."""
+
+from contextlib import contextmanager
+from copy import deepcopy
+import json
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+from instance_interop import credentials, new_id, receive, reply, require, send, stop_peer, upgrade, validate_frames
+from instance_contract import ACCESS, schemas, verified
+
+
+def provision(root, port):
+    """Issue per-test credentials under non-default names relative to the instance role."""
+    server = credentials(root)
+    (root / "host.pem").rename(root / "instance.crt")
+    (root / "host-key.pem").rename(root / "instance.key")
+    (root / "gateway-ca.pem").rename(root / "root.crt")
+    with (root / "instance.crt").open("ab") as chain:
+        chain.write((root / "root.crt").read_bytes())
+    role = {"gameCode": "simulator-game", "rootCertificate": "root.crt",
+            "gateway": {"instanceUrl": f"wss://localhost:{port}/ws/instance"},
+            "host": {"assetId": "host", "privateIp": "198.18.0.1",
+                     "certificate": "instance.crt", "privateKey": "instance.key"}}
+    return server, role
+
+
+def preflight(binary, root, role):
+    """Reject missing, mismatched, unsafe or wrong-purpose identities without opening a connection."""
+    role_path = root / "role.json"
+
+    def verify(candidate, accepted, label):
+        role_path.write_text(json.dumps(candidate), encoding="utf-8")
+        result = subprocess.run([binary, "--check-role"], cwd=root, capture_output=True, timeout=5)
+        require(result.returncode == (0 if accepted else 1), "role check: " + label)
+        require(not result.stderr or result.stderr.strip() == b"Instance initialization failed", "unsafe diagnostic")
+        require(not result.stdout or (accepted and result.stdout.strip() == b"instanceUrl valid"), "unsafe preflight output")
+        require(not any(root.glob("*.db")) and not (root / "journal.key").exists()
+                and not (root / "v1-simulator.key").exists(), "preflight writes state")
+
+    verify(role, True, "instance-only role")
+    failures = [
+        ("host.assetId", "Host"), ("host.assetId", ""), ("host.assetId", "host\u0000other"),
+        ("host.privateIp", "127.0.0.1"), ("host.privateIp", "198.18.0.01"),
+        ("host.certificate", "missing.crt"), ("host.privateKey", "gateway-key.pem"),
+        ("rootCertificate", "instance.crt"), ("rootCertificate", "missing.crt"),
+        ("host.certificate", "../instance.crt"), ("host.privateKey", str(root / "instance.key")),
+        ("host.privateKey", "instance.key:stream"), ("gameCode", None), ("gameCode", "  "),
+        ("gateway.instanceUrl", "wss://localhost:<PORT>/ws/instance"),
+        ("gateway.instanceUrl", "wss://localhost:443/ws/box"),
+        ("gateway.instanceUrl", "ws://localhost:443/ws/instance"),
+        ("gateway.instanceUrl", "wss://gateway.invalid/ws/instance"),
+        ("gateway.instanceUrl", "wss://localhost:443/ws/instance?auth=invalid"),
+        ("gateway.instanceUrl", "wss://localhost:0/ws/instance"),
+        ("gateway.instanceUrl", "wss://localhost:65536/ws/instance"),
+    ]
+    for key, value in failures:
+        bad = deepcopy(role)
+        obj = bad
+        for parent in key.split(".")[:-1]:
+            obj = obj[parent]
+        obj[key.split(".")[-1]] = value
+        verify(bad, False, key)
+    bad = deepcopy(role)
+    bad["host"].update(assetId="gateway", certificate="gateway.pem", privateKey="gateway-key.pem")
+    verify(bad, False, "server-only leaf")
+    verify({"gateway": role["gateway"]}, False, "legacy gateway-only role")
+    verify({**role, "box": {}}, False, "mixed role")
+    verify(role, True, "restored role")
+    print(f"Role preflight passed: 2 valid, {len(failures) + 3} rejected, no journal writes")
+
+
+def enroll(root, binary):
+    """Only a fresh, explicitly marked simulation may acquire a dedicated journal."""
+    for expected in [0, 1]:
+        result = subprocess.run([binary, "--enroll-v1"], cwd=root, capture_output=True, timeout=5)
+        require(result.returncode == expected, "isolated enrollment must succeed exactly once")
+    require((root / "v1-simulator.db").exists() and (root / "v1-simulator.key").exists()
+            and not (root / "commands.db").exists(), "journal isolation")
+
+
+@contextmanager
+def peer(root, binary):
+    """Check for an orderly interruptible shutdown and never echo child diagnostics."""
+    child = subprocess.Popen([binary, "--simulate-v1"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        yield child
+        stop_peer(root, child)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        output = child.communicate(timeout=10)
+        require(not any(output), "unexpected child diagnostics")
+
+
+def incoming(listener):
+    """Accept only a bounded local test connection."""
+    raw, remote = listener.accept()
+    require(remote[0] == "127.0.0.1", "unexpected source")
+    raw.settimeout(6)
+    return raw
+
+
+def reject_handshakes(root, binary, listener, server):
+    """Check both TLS directions and an unsuccessful HTTP upgrade before any registration."""
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        other = Path(work)
+        untrusted = credentials(other)
+        wrong_name = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        wrong_name.load_cert_chain(root / "wrong-name.pem", root / "wrong-name-key.pem")
+        wrong_client_ca = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        wrong_client_ca.load_cert_chain(root / "gateway.pem", root / "gateway-key.pem")
+        wrong_client_ca.load_verify_locations(other / "gateway-ca.pem")
+        wrong_client_ca.verify_mode = ssl.CERT_REQUIRED
+        for context in [untrusted, wrong_name, wrong_client_ca]:
+            with peer(root, binary), incoming(listener) as raw:
+                try:
+                    with context.wrap_socket(raw, server_side=True):
+                        raise RuntimeError("unexpected mTLS success")
+                except ssl.SSLError as error:
+                    require("ALERT" in error.reason or "CERTIFICATE_VERIFY_FAILED" in error.reason,
+                            "not a certificate failure")
+        with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+            require(client.recv(4096).startswith(b"GET /ws/instance "), "unexpected path")
+            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            require(client.recv(1) == b"", "frame on rejected upgrade")
+    print("Rejected wrong server CA, hostname, client CA and HTTP handshake")
+
+
+def greeting(client, last, frames):
+    """Check the unique simulator inventory and the last durable result."""
+    upgrade(client)
+    hello = receive(client)
+    frames.append(hello)
+    body = hello["payload"]
+    require(hello["type"] == "hello" and body["assetId"] == "host" and body["privateIp"] == "198.18.0.1"
+            and body["gpuModel"] and body["instanceVersion"] == "0.2.0"
+            and body["games"] == [{"gameId": "simulator-game", "version": "v1"}]
+            and body.get("lastCompletedCommandId") == last, "incorrect hello or completion recovery")
+    return hello
+
+
+def registration(root, binary, listener, server, frames):
+    """A stale reference must not start telemetry, and a rejected registration must reconnect."""
+    with peer(root, binary):
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            hello = greeting(client, None, frames)
+            reply(client, {**hello, "id": new_id()}, frames)
+            repeated = receive(client)
+            require(repeated == hello, "hello retry mutated or bypassed correlation")
+            frames.append(repeated)
+            denied = {"v": 1, "id": new_id(), "type": "hello.result", "re": hello["id"],
+                      "code": 1001, "msg": "rejected", "payload": None, "ts": int(time.time() * 1000)}
+            send(client, denied)
+            frames.append(denied)
+            require(client.recv(1) == b"", "rejected hello accepted")
+        for minimum in [0.8, 1.65]:
+            started = time.monotonic()
+            with server.wrap_socket(incoming(listener), server_side=True) as client:
+                require(minimum <= time.monotonic() - started < minimum * 2 + 1, "backoff not increasing")
+                again = greeting(client, None, frames)
+                require(again["id"] != hello["id"], "stale greeting on new connection")
+                if minimum < 1:
+                    client.sendall(b"\x88\x02\x03\xe9")
+                    require(client.recv(2)[0] == 0x88, "close 1001 not handled")
+    print("Registration passed: unchanged retry, stale reference ignored, refusal, close 1001, increasing backoff")
+
+
+def command(kind, session=None, age=0):
+    """Create a synthetic business command, independent of the published structure examples."""
+    body = {"commandId": new_id()}
+    if session:
+        body["sessionId"] = session
+    if kind == "prepare":
+        body.update(gameId="simulator-game", pin="0" + str(secrets.randbelow(1000)).zfill(3))
+    return {"v": 1, "type": "cmd." + kind, "ts": int(time.time() * 1000) - age, "id": new_id(), "payload": body}
+
+
+class Wire:
+    """Collect only bounded in-memory v1 traffic and reply to every heartbeat."""
+
+    def __init__(self, client, frames, last=None, healthy=True):
+        self.client, self.frames = client, frames
+        self.health = []
+        self.pings = []
+        reply(client, greeting(client, last, frames), frames)
+        self.verdict(healthy)
+
+    def next(self, kind, timeout=7):
+        """Allow only known unsolicited notifications while awaiting a response."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            frame = receive(self.client)
+            self.frames.append(frame)
+            actual = frame["type"]
+            require(actual in {"ping", "health", "event", "cmd.ack", "cmd.result"}
+                    and set(frame) == {"v", "id", "type", "ts", "payload"}, "unexpected message or response fields")
+            if actual == "ping":
+                self.pings.append(time.monotonic())
+                reply(self.client, frame, self.frames)
+            elif actual == "health":
+                self.health.append(time.monotonic())
+            if actual == kind:
+                return frame["payload"]
+            require(actual in {"ping", "health"}, "out-of-sequence message")
+        raise RuntimeError("missing " + kind)
+
+    def verdict(self, passed):
+        """Compare the self-check result independently of the media process bit."""
+        require(self.next("event")["kind"] == ("SELF_CHECK_PASSED" if passed else "SELF_CHECK_FAILED"),
+                "unexpected self-check")
+
+    def submit(self, request, failure=None, copies=1):
+        """Check that the receipt precedes the result, including a fresh envelope for a duplicate."""
+        start = time.monotonic()
+        cid = request["payload"]["commandId"]
+        for i in range(copies):
+            delivery = dict(request, id=new_id()) if i else request
+            self.frames.append(delivery)
+            send(self.client, delivery)
+        for _ in range(copies if failure != "command_conflict" else 0):
+            require(self.next("cmd.ack") == {"commandId": cid} and time.monotonic() - start < 5, "receipt or deadline")
+        for _ in range(copies):
+            body = self.next("cmd.result")
+            require(body["commandId"] == cid and body["success"] is (failure is None)
+                    and body.get("reason") == failure, "incorrect result")
+        return cid
+
+
+def checkpoint(root):
+    """Inspect only the finite simulator state, never a secret or the media store."""
+    with sqlite3.connect((root / "v1-simulator.db").as_uri() + "?mode=ro", uri=True) as db:
+        state = json.loads(db.execute("SELECT state FROM host").fetchone()[0])
+    db.close()
+    return state
+
+
+def lifecycle(root, binary, listener, server, frames):
+    """Prove an isolated full cycle, 15 s telemetry outage, restart replay and conflict quarantine."""
+    initial = checkpoint(root)
+    require(initial["phase"] == "idle" and initial["imageGeneration"] == 0, "bad enrollment")
+    session = new_id()
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        wire = Wire(client, frames)
+        require(len(wire.health) == 1 and len(wire.pings) == 1, "missing initial telemetry")
+        require(wire.next("health")["sunshineRunning"] and 4.7 < wire.health[1] - wire.health[0] < 6.5,
+                "health cadence")
+        for flag in ["media-stopped", "no-console", "unwritable", "legacy-trust"]:
+            marker = root / flag
+            marker.touch()
+            if flag == "media-stopped":
+                require(not wire.next("health")["sunshineRunning"], "wrapper mistaken for media")
+            wire.verdict(False)
+            wire.submit(command("prepare", new_id()), "self_check_failed")
+            marker.unlink()
+            if flag == "media-stopped":
+                require(wire.next("health")["sunshineRunning"], "missing media transition")
+            wire.verdict(True)
+        prepare = command("prepare", session)
+        delay = root / "slow-command"
+        delay.touch()
+        last = wire.submit(prepare, copies=2)
+        delay.unlink()
+        marker = root / "pause-health"
+        marker.touch()
+        wire.verdict(False)
+        count, beats = len(wire.health), len(wire.pings)
+        paused = time.monotonic()
+        while time.monotonic() - paused < 15.05:
+            wire.next("ping")
+            require(len(wire.health) == count, "telemetry pause not effective")
+        intervals = [b - a for a, b in zip(wire.pings, wire.pings[1:])]
+        print(f"Health pause {time.monotonic()-paused:.2f} s, {len(wire.pings)-beats} pings,"
+              f" ping intervals {min(intervals):.2f} to {max(intervals):.2f} s")
+        require(len(wire.pings) - beats >= 14 and all(0.90 < elapsed < 1.65 for elapsed in intervals),
+                "independent ping cadence")
+        marker.unlink()
+        wire.verdict(True)
+        require(len(wire.health) > count, "missing resumed health")
+    active = checkpoint(root)
+    require(active["phase"] == "prepared" and active["session"] == session and active["prepareCount"] == 1,
+            "lost or duplicated active session")
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        wire = Wire(client, frames, last)
+        retry = deepcopy(prepare)
+        retry["id"] = new_id()
+        retry["payload"].update(downloadUrl=None, incrementalDownloadUrls=None)
+        wire.submit(retry)
+        recycle = command("recycle", session)
+        wire.submit(recycle)
+        wire.submit(recycle)
+        restore = command("restore")
+        last = wire.submit(restore)
+    restored = checkpoint(root)
+    require(restored["phase"] == "idle" and restored["prepareCount"] == restored["recycleCount"] == 1
+            and restored["imageGeneration"] == 1 and restored["bootId"] != initial["bootId"]
+            and "session" not in restored, "partial cleanup reported as restore")
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        wire = Wire(client, frames, last)
+        wire.submit(restore)
+        wire.submit({**prepare, "id": new_id(), "payload": {**prepare["payload"], "sessionId": new_id()}},
+                    "command_conflict")
+        wire.verdict(False)
+        wire.submit(command("prepare", new_id()), "reconciliation_required")
+    held = checkpoint(root)
+    require(held["phase"] == "quarantined" and held["imageGeneration"] == 1, "conflict not held")
+    print("Simulation passed: four readiness faults, 15 s missing health, continuous ping, one prepare/recycle/restore,"
+          " two restarts, conflict quarantine")
+
+
+def interrupted(root, binary, listener, server, frames):
+    """Kill an isolated test child after ACK and prove startup never turns that receipt into another action."""
+    enrollment = checkpoint(root)
+    require(enrollment["phase"] == "idle", "bad crash fixture")
+    delay = root / "slow-command"
+    delay.touch()
+    request = command("prepare", new_id())
+    process = subprocess.Popen([binary, "--simulate-v1"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            wire = Wire(client, frames)
+            send(client, request)
+            frames.append(request)
+            require(wire.next("cmd.ack")["commandId"] == request["payload"]["commandId"], "missing crash receipt")
+            process.terminate()
+    finally:
+        delay.unlink()
+        if process.poll() is None:
+            process.terminate()
+        require(not any(process.communicate(timeout=8)), "crash diagnostic")
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        wire = Wire(client, frames, healthy=False)
+        wire.submit({**request, "id": new_id()}, "reconciliation_required")
+    state = checkpoint(root)
+    require(state["phase"] == "quarantined" and state["prepareCount"] == 0, "unfinished receipt re-executed")
+    print("Crash after durable ACK passed: no repeated effect, reconciliation required")
+
+
+def reject_reuse(root, binary, role):
+    """A new asset address, gateway, root, client identity or mixed state cannot reuse this enrollment."""
+    def rejected():
+        result = subprocess.run([binary, "--simulate-v1"], cwd=root, capture_output=True, timeout=4)
+        require(result.returncode == 1 and not result.stdout, "cross-enrollment simulator")
+
+    for group, field, value in [("host", "privateIp", "198.18.0.2"), ("gateway", "instanceUrl", "wss://localhost:1/ws/instance")]:
+        candidate = deepcopy(role)
+        candidate[group][field] = value
+        (root / "role.json").write_text(json.dumps(candidate))
+        rejected()
+    (root / "role.json").write_text(json.dumps({**role, "gameCode": "LAB_DESKTOP"}))
+    rejected()
+    (root / "role.json").write_text(json.dumps(role))
+    for marker in ["commands.db", "instance.json"]:
+        (root / marker).touch()
+        rejected()
+        (root / marker).unlink()
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        other = Path(work)
+        credentials(other)
+        replacement = deepcopy(role)
+        replacement["host"].update(certificate=other.name + "/host.pem", privateKey=other.name + "/host-key.pem")
+        (root / "role.json").write_text(json.dumps(replacement))
+        rejected()
+        (root / "role.json").write_text(json.dumps({**role, "rootCertificate": other.name + "/gateway-ca.pem"}))
+        rejected()
+    (root / "role.json").write_text(json.dumps(role))
+    print("Rejected 7 enrollment changes or mixed stores")
+
+
+def main():
+    """Run only a peer explicitly compiled for an isolated loopback window."""
+    binary = Path(sys.argv[1]).resolve()
+    require(binary.name == "denbar-instance-test-peer.exe", "test peer required")
+    with tempfile.TemporaryDirectory(dir=binary.parent) as temp, socket.socket() as listener:
+        root = Path(temp)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(8)
+        server, role = provision(root, listener.getsockname()[1])
+        preflight(binary, root, role)
+        enroll(root, binary)
+        reject_reuse(root, binary, role)
+        frames = []
+        reject_handshakes(root, binary, listener, server)
+        registration(root, binary, listener, server, frames)
+        lifecycle(root, binary, listener, server, frames)
+        with tempfile.TemporaryDirectory(dir=binary.parent) as crash:
+            clean = Path(crash)
+            gateway, identity = provision(clean, listener.getsockname()[1])
+            (clean / "role.json").write_text(json.dumps(identity))
+            enroll(clean, binary)
+            interrupted(clean, binary, listener, gateway, frames)
+        with verified(ACCESS) as package:
+            validate_frames(schemas(package), frames)
+        print(f"AJV 2020 passed: {len(frames)} valid v1 loopback frames, no lab traffic")
+
+
+if __name__ == "__main__":
+    main()

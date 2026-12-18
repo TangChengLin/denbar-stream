@@ -22,6 +22,11 @@
 #include <openssl/rand.h>
 #include <windows.h>
 
+#ifdef DENBAR_TEST_PEER
+  // local includes
+  #include "simulator.h"
+#endif
+
 #ifdef DENBAR_LAB_GAME
   // local includes
   #include "../launcher/broker.h"
@@ -67,11 +72,11 @@ namespace denbar::instance {
 #endif
 
     /** @brief Create a secret once in a protected, pre-provisioned directory, or load the existing one. */
-    std::string journal_key(bool provision) {
-      const auto path = directory() / "journal.key";
+    std::string journal_key(bool provision, bool simulated = false) {
+      const auto path = directory() / (simulated ? "v1-simulator.key" : "journal.key");
       std::string key(32, '\0');
       if (provision) {
-        if (fs::exists(directory() / "commands.db") || RAND_bytes(reinterpret_cast<unsigned char *>(key.data()), key.size()) != 1) {
+        if (fs::exists(directory() / (simulated ? "v1-simulator.db" : "commands.db")) || RAND_bytes(reinterpret_cast<unsigned char *>(key.data()), key.size()) != 1) {
           throw std::runtime_error("cannot enroll instance");
         }
         const auto raw = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -115,6 +120,95 @@ namespace denbar::instance {
         return false;
       });
     }
+
+    /** @brief Reconnect the same enrolled identity with bounded backoff, even after short-lived registrations. */
+    void connect_gateway(const connection_t &connection, command_journal_t &journal, std::stop_token stop, const std::function<void()> &disconnected) {
+      std::mt19937 rng(std::random_device {}());
+      int delay = 1;
+      while (!stop.stop_requested()) {
+        bool registered = false;
+        const auto started = std::chrono::steady_clock::now();
+        try {
+          serve(connection, journal, stop, registered);
+        } catch (const std::exception &) {
+          // Neither wire payloads nor exception text may cross the service logging boundary.
+        }
+        disconnected();
+        if (registered && std::chrono::steady_clock::now() - started >= 15s) {
+          delay = 1;
+        }
+        const auto wait = std::chrono::milliseconds(std::uniform_int_distribution<int>(delay * 900, std::min(30000, delay * 1100))(rng));
+        pause(stop, wait);
+        delay = std::min(delay * 2, 30);
+      }
+    }
+
+#ifdef DENBAR_TEST_PEER
+    /** @brief Run only the published v1 simulator in its own directory, without deployment or media access. */
+    void simulate_v1(bool enroll, std::stop_token stop) {
+      const auto root = directory();
+      const auto identity = load_identity(root / "role.json");
+      if (identity.game != "simulator-game" || fs::exists(root / "commands.db") || fs::exists(root / "instance.json")) {
+        throw std::invalid_argument("expected a dedicated simulator role");
+      }
+      const json owner {{"assetId", identity.asset}, {"privateIp", identity.address}, {"authority", identity.authority}, {"hostSha256", identity.host_digest}, {"rootSha256", identity.root_digest}};
+      command_journal_t journal(root / "v1-simulator.db", journal_key(enroll, true), enroll);
+      if (enroll) {
+        simulator_t::enroll(journal, owner);
+        return;
+      }
+      simulator_t policy(journal, owner);
+      const json inventory {{"assetId", identity.asset}, {"privateIp", identity.address}, {"gpuModel", "Synthetic GPU"}, {"instanceVersion", DENBAR_INSTANCE_VERSION}, {"games", json::array({{{"gameId", identity.game}, {"version", "v1"}}})}};
+      // Model host faults only in the loopback binary. No settings or process controls are read from the network.
+      std::atomic_bool media {true};
+      std::atomic_bool fresh {true};
+      std::atomic_bool passed {false};
+      const auto sample = [&] {
+        const bool running = !fs::exists(root / "media-stopped");
+        const bool reporting = !fs::exists(root / "pause-health");
+        media.store(running);
+        fresh.store(reporting);
+        passed.store(running && reporting && !fs::exists(root / "legacy-trust") && !fs::exists(root / "no-console") && !fs::exists(root / "unwritable"));
+      };
+      sample();
+      std::jthread worker([&](std::stop_token token) {
+        while (!token.stop_requested()) {
+          try {
+            if (fs::exists(root / "stop-peer")) {
+              shutdown.request_stop();
+              return;
+            }
+            sample();
+          } catch (const std::exception &) {
+            passed.store(false);
+            fresh.store(false);
+          }
+          pause(token, 100ms);
+        }
+      });
+      const auto check = [&] {
+        return policy.ready() && passed.load();
+      };
+      connection_t connection {identity, inventory, [&] {
+                                 return fresh.load() ? json {{"sunshineRunning", media.load()}, {"clientConnected", false}, {"gpuTemperatureC", 52}, {"gpuUtilizationPercent", 11}} : json(nullptr);
+                               },
+                               check,
+                               [&](const json &frame, bool replay) {
+                                 if (fs::exists(root / "slow-command")) {
+                                   pause(stop, 2600ms);
+                                 }
+                                 return policy.execute(frame, replay, check);
+                               },
+                               [&] {
+                                 policy.quarantine();
+                               }};
+      connect_gateway(connection, journal, stop, [&] {
+        if (journal.unfinished()) {
+          policy.quarantine();
+        }
+      });
+    }
+#endif
 
     /** @brief Keep expensive GPU, local HTTPS and capture checks off the gateway worker. */
     void sample_host(std::stop_token stop, const json &settings, const host_t &enrollment, sample_t &sample) {
@@ -177,12 +271,7 @@ namespace denbar::instance {
     /** @brief Use only the provisioned host's WSS destination and credentials. */
     void run(std::stop_token stop) {
       const auto root = directory();
-      const auto [host, port] = gateway(read_json(root / "role.json"));
-#ifdef DENBAR_TEST_PEER
-      if (host != "127.0.0.1") {
-        throw std::invalid_argument("test peer is restricted to loopback");
-      }
-#endif
+      const auto identity = load_identity(root / "role.json");
       command_journal_t journal(root / "commands.db", journal_key(false));
       const auto settings = read_json(root / "instance.json");
       json inventory {{"instanceVersion", DENBAR_INSTANCE_VERSION}};
@@ -193,7 +282,7 @@ namespace denbar::instance {
         }
         inventory[field] = value;
       }
-      if (!unicast(inventory.at("privateIp").get<std::string>()) || settings.at("desktopVersion").get<std::string>().empty()) {
+      if (inventory.at("assetId") != identity.asset || inventory.at("privateIp") != identity.address || settings.at("desktopVersion").get<std::string>().empty()) {
         throw std::invalid_argument("invalid host inventory");
       }
       inventory["games"] = json::array({{{"gameId", "LAB_DESKTOP"}, {"version", settings.at("desktopVersion")}}});
@@ -253,7 +342,7 @@ namespace denbar::instance {
         std::lock_guard guard(sample.lock);
         return sample.fresh() && sample.passed && eligible.load();
       };
-      connection_t connection {root, host, port, inventory, [&] {
+      connection_t connection {identity, inventory, [&] {
                                  std::lock_guard guard(sample.lock);
                                  return sample.fresh() ? sample.health : json(nullptr);
                                },
@@ -270,31 +359,15 @@ namespace denbar::instance {
                                  eligible.store(lease.available() && (!authority.negotiated || attested));
                                  return reason;
                                }};
-      std::mt19937 rng(std::random_device {}());
-      int delay = 1;
-      while (!stop.stop_requested()) {
-        bool registered = false;
-        try {
-          serve(connection, journal, stop, registered);
-        } catch (const std::exception &) {
-          // Neither wire payloads nor exception text may cross the service logging boundary.
+      connect_gateway(connection, journal, stop, [&] {
+        std::lock_guard guard(policy);
+        if (authority.negotiated) {
+          lease.disconnected();
         }
-        {
-          std::lock_guard guard(policy);
-          if (authority.negotiated) {
-            lease.disconnected();
-          }
-          eligible.store(lease.available());
-          attested = false;
-          last_sample = {};
-        }
-        if (registered) {
-          delay = 1;
-        }
-        const auto wait = std::chrono::milliseconds(std::uniform_int_distribution<int>(delay * 900, std::min(30000, delay * 1100))(rng));
-        pause(stop, wait);
-        delay = std::min(delay * 2, 30);
-      }
+        eligible.store(lease.available());
+        attested = false;
+        last_sample = {};
+      });
     }
 
 #ifndef DENBAR_TEST_PEER
@@ -348,15 +421,20 @@ int main(int argc, char **argv) {
   using namespace denbar::instance;
   try {
     if (argc == 2 && std::string_view(argv[1]) == "--check-role") {
-      gateway(read_json(directory() / "role.json"));
+      load_identity(directory() / "role.json");
       std::cout << "instanceUrl valid\n";
       return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--enroll") {
+      load_identity(directory() / "role.json");
       command_journal_t journal(directory() / "commands.db", journal_key(true), true);
       return 0;
     }
 #ifdef DENBAR_TEST_PEER
+    if (argc == 2 && (std::string_view(argv[1]) == "--enroll-v1" || std::string_view(argv[1]) == "--simulate-v1")) {
+      simulate_v1(std::string_view(argv[1]) == "--enroll-v1", denbar::instance::shutdown.get_token());
+      return 0;
+    }
     if (argc == 1) {
       run(denbar::instance::shutdown.get_token());
       return 0;

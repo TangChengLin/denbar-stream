@@ -59,6 +59,12 @@ namespace denbar::instance {
     std::string last_completed() const;
 
     /**
+     * @brief Detect any receipt for which no durable result exists.
+     * @return True when a disconnected worker or previous process requires reconciliation.
+     */
+    bool unfinished() const;
+
+    /**
      * @brief Read the last durable lease checkpoint.
      *
      * @return The stored correlation and progress fields, or null if no lease is retained.

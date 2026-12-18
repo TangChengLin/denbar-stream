@@ -70,6 +70,12 @@ namespace denbar::instance {
    */
   json inbound(std::string_view text);
   /**
+   * @brief Validate and serialize a published instance-to-gateway v1 frame.
+   * @param message Complete request or notification including its stable retry identity.
+   * @return Bounded UTF-8 JSON. Unknown actions and invalid fields throw before any write.
+   */
+  std::string outbound(const json &message);
+  /**
    * @brief Build a v1 notification, without response-only fields.
    *
    * @param type Published notification name.
@@ -111,7 +117,8 @@ namespace denbar::instance {
     std::vector<json> tick(std::int64_t elapsed_ms, const json &health);
 
   private:
-    std::string greeting_;  ///< The only outstanding hello.
+    json greeting_;  ///< Immutable registration request including the original timestamp.
+    std::int64_t retry_at_ {2000};  ///< Next permitted registration retry.
     bool ready_ {};  ///< True after the matching hello.result.
     std::deque<std::string> pending_;  ///< Outstanding heartbeats bounded by the offline timeout.
     std::int64_t ping_at_ {};  ///< Next heartbeat deadline.

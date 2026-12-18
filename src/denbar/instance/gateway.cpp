@@ -42,33 +42,28 @@ namespace denbar::instance {
 
   void serve(const connection_t &connection, command_journal_t &journal, std::stop_token stop, bool &registered) {
     asio::io_context io;
-    asio::ssl::context context(asio::ssl::context::tls_client);
-    context.set_verify_mode(asio::ssl::verify_peer);
-    if (SSL_CTX_set_min_proto_version(context.native_handle(), TLS1_2_VERSION) != 1) {
-      throw std::runtime_error("instance TLS unavailable");
-    }
-    context.load_verify_file((connection.directory / "gateway-ca.pem").string());
-    context.use_certificate_chain_file((connection.directory / "host.pem").string());
-    context.use_private_key_file((connection.directory / "host-key.pem").string(), asio::ssl::context::pem);
+    const auto &identity = connection.identity;
     tcp::resolver resolver(io);
     beast::flat_buffer input(65536);
-    beast::websocket::stream<asio::ssl::stream<tcp::socket>> socket(io, context);
+    beast::websocket::stream<asio::ssl::stream<tcp::socket>> socket(io, *identity.tls);
     auto &tls = socket.next_layer();
-    tls.set_verify_callback(asio::ssl::host_name_verification(connection.host));
-    if (SSL_set_tlsext_host_name(tls.native_handle(), connection.host.c_str()) != 1) {
+    tls.set_verify_callback(asio::ssl::host_name_verification(identity.host));
+    if (SSL_set_tlsext_host_name(tls.native_handle(), identity.host.c_str()) != 1) {
       throw std::runtime_error("missing gateway identity");
     }
-    const auto endpoints = finish(io, resolver.async_resolve(connection.host, connection.port, asio::use_future), stop);
+#ifdef DENBAR_TEST_PEER
+    // A test peer never resolves DNS, including a locally overridden localhost record.
+    const auto endpoints = finish(io, resolver.async_resolve("127.0.0.1", identity.port, asio::use_future), stop);
+#else
+    const auto endpoints = finish(io, resolver.async_resolve(identity.host, identity.port, asio::use_future), stop);
+#endif
     finish(io, asio::async_connect(tls.next_layer(), endpoints, asio::use_future), stop);
     finish(io, tls.async_handshake(asio::ssl::stream_base::client, asio::use_future), stop);
     socket.read_message_max(65536);
     socket.text(true);
-    finish(io, socket.async_handshake(connection.host + ":" + connection.port, "/ws/instance", asio::use_future), stop);
+    finish(io, socket.async_handshake(identity.authority, "/ws/instance", asio::use_future), stop);
     const auto send = [&](const json &frame) {
-      auto text = frame.dump();
-      if (text.size() > 65536) {
-        throw std::runtime_error("oversized instance frame");
-      }
+      const auto text = outbound(frame);
       finish(io, socket.async_write(asio::buffer(text), asio::use_future), stop);
     };
 
@@ -110,7 +105,12 @@ namespace denbar::instance {
         read = socket.async_read(input, asio::use_future);
       }
       if (active.valid() && active.wait_for(0s) == std::future_status::ready) {
-        send(envelope("cmd.result", active.get()));
+        const auto result = active.get();
+        const auto reason = result.value("reason", "");
+        if (connection.conflict && (reason == "command_conflict" || reason == "session_conflict")) {
+          connection.conflict();
+        }
+        send(envelope("cmd.result", result));
       }
       if (!active.valid() && !pending.empty()) {
         // Never touch the WebSocket from a policy worker. Only one task can mutate the lease at a time.

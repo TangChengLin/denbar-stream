@@ -34,7 +34,7 @@ def credentials(root):
     for leaf in ["gateway", "host", "wrong-name"]:
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + leaf,
                 "-keyout", leaf + "-key.pem", "-out", leaf + ".csr")
-        usage = {"host": "clientAuth", "gateway": "serverAuth\nsubjectAltName=IP:127.0.0.1",
+        usage = {"host": "clientAuth", "gateway": "serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost",
                  "wrong-name": "serverAuth\nsubjectAltName=DNS:other.invalid"}[leaf]
         (root / "extensions").write_text("extendedKeyUsage=" + usage + "\n", encoding="ascii")
         openssl("x509", "-req", "-days", "1", "-in", leaf + ".csr", "-CA", "gateway-ca.pem",
@@ -72,6 +72,7 @@ def upgrade(client):
         require(chunk and len(headers) < 8192, "incomplete upgrade")
         headers += chunk
     require(headers.startswith(b"GET /ws/instance HTTP/1.1\r\n") and client.getpeercert(), "wrong endpoint")
+    require(b"authorization:" not in headers.lower() and b"sec-websocket-protocol:" not in headers.lower(), "mixed channel")
     nonce = re.search(rb"Sec-WebSocket-Key:\s*(\S+)", headers, re.I)[1]
     digest = hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
     client.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -124,6 +125,12 @@ def check_schema(archive, frames):
                    for name in bundle.namelist() if name.startswith("docs/protocol/schema/instance/")}
         examples = [json.loads(bundle.read(name)) for name in bundle.namelist()
                     if name.startswith("docs/protocol/examples/instance/")]
+    validate_frames(schemas, frames + examples)
+    print(f"Schema OK: {len(schemas)} published instance schemas, {len(examples)} examples, {len(frames)} wire frames")
+
+
+def validate_frames(schemas, frames):
+    """Keep all example values and captured wire data inside the validator's input pipe."""
     script = """
 const Ajv = require('ajv/dist/2020');
 const ajv = new Ajv({strict:false});
@@ -133,8 +140,7 @@ for (const frame of frames) {
 }
 """
     subprocess.run([os.environ["DENBAR_NATIVE_NODE"], "-e", script], check=True,
-                   input=json.dumps({"schemas": schemas, "frames": frames + examples}).encode(), capture_output=True)
-    print(f"Schema OK: {len(schemas)} published instance schemas, {len(examples)} examples, {len(frames)} wire frames")
+                   input=json.dumps({"schemas": schemas, "frames": frames}).encode(), capture_output=True)
 
 
 def stop_peer(root, process):
@@ -398,15 +404,17 @@ def main():
             (root / "role.json").write_text(json.dumps(invalid))
             rejected = subprocess.run([binary, "--check-role"], cwd=root, capture_output=True, timeout=5)
             require(rejected.returncode == 1 and not rejected.stdout, "invalid role accepted")
-        (root / "role.json").write_text(json.dumps({"gateway": {"instanceUrl": url}}))
+        context = credentials(root)
+        (root / "role.json").write_text(json.dumps({"gameCode": "LAB_DESKTOP", "gateway": {"instanceUrl": url},
+            "rootCertificate": "gateway-ca.pem", "host": {"assetId": "host", "privateIp": "192.0.2.1",
+            "certificate": "host.pem", "privateKey": "host-key.pem"}}))
         subprocess.run([binary, "--check-role"], cwd=root, check=True)
         require(not (root / "commands.db").exists(), "preflight has side effects")
         subprocess.run([binary, "--enroll"], cwd=root, check=True)
         repeated = subprocess.run([binary, "--enroll"], cwd=root, capture_output=True, timeout=5)
         require(repeated.returncode == 1, "journal overwritten")
-        (root / "instance.json").write_text(json.dumps({"assetId": "fixture", "gpuModel": "simulation",
+        (root / "instance.json").write_text(json.dumps({"assetId": "host", "gpuModel": "simulation",
             "privateIp": "192.0.2.1", "desktopVersion": "synthetic"}))
-        context = credentials(root)
         verify_server_name(root, binary, listener)
         print("Preflight OK, repeat enrollment and wrong TLS server name rejected")
         command = {"v": 1, "type": "cmd.prepare", "ts": int(time.time() * 1000),

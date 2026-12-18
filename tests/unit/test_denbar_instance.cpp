@@ -7,8 +7,12 @@
 
 #ifdef _WIN32
   // standard includes
+  #include <cstdlib>
   #include <filesystem>
   #include <fstream>
+  #include <iostream>
+  #include <set>
+  #include <utility>
   #include <vector>
 
   // lib includes
@@ -19,6 +23,7 @@
   #include "src/denbar/instance/command_journal.h"
   #include "src/denbar/instance/local_media_client.h"
   #include "src/denbar/instance/residue.h"
+  #include "src/denbar/instance/simulator.h"
   #include "src/uuid.h"
 
 namespace {
@@ -210,6 +215,108 @@ namespace {
     }
   }
 
+  /** @brief Exercise each independently approved Java example without treating it as a command to execute. */
+  TEST(DenbarInstanceProtocol, PublishedInstanceAccessR1) {
+    if (!std::getenv("DENBAR_R1_CODEC")) {
+      GTEST_SKIP() << "Run tests/denbar/instance_contract.py with the approved offline package";
+    }
+    std::set<std::string> types;
+    unsigned incoming = 0;
+    unsigned outgoing = 0;
+    unsigned rejected = 0;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      try {
+        const auto frame = decode(line);
+        const auto type = frame.at("type").get<std::string>();
+        types.insert(type);
+        if (type == "cmd.ack" || type == "cmd.result" || (!type.starts_with("cmd.") && !type.ends_with(".result"))) {
+          ASSERT_TRUE(decode(outbound(frame)) == frame);
+          ++outgoing;
+        } else {
+          const auto message = inbound(line);
+          ASSERT_TRUE(message == frame);
+          if (type == "cmd.prepare") {
+            ASSERT_TRUE(message.at("payload").at("pin").get<std::string>().starts_with("0"));
+          }
+          if (message.contains("code") && message.at("code") != 0) {
+            ASSERT_TRUE(message.at("payload").is_null());
+            ++rejected;
+          }
+          ++incoming;
+        }
+      } catch (...) {
+        FAIL() << "Codec rejected a published example at ordinal " << incoming + outgoing + 1;
+      }
+    }
+    EXPECT_EQ(types.size(), 18u);
+    EXPECT_EQ(incoming, 14u);
+    EXPECT_EQ(outgoing, 8u);
+    EXPECT_EQ(rejected, 4u);
+    RecordProperty("validated", incoming + outgoing);
+  }
+
+  /** @brief Accept save replies for field compatibility without opening storage or requesting a transfer. */
+  TEST_F(DenbarInstance, SaveRepliesAreResponsesOnly) {
+    for (const auto kind : {"save.url.result", "save.complete.result"}) {
+      auto response = envelope(kind, json::object());
+      response.update({{"code", 0}, {"re", new_id()}, {"msg", ""}});
+      if (response.at("type") == "save.url.result") {
+        EXPECT_THROW(inbound(response.dump()), std::exception);
+        response["payload"] = {{"expiresAt", 5000}, {"uploadUrl", "https://invalid.example/" + new_id()}};
+        EXPECT_TRUE(inbound(response.dump()) == response);
+        response["payload"]["uploadId"] = "bad";
+        EXPECT_THROW(inbound(response.dump()), std::exception);
+        response["payload"]["uploadId"] = nullptr;
+      }
+      EXPECT_TRUE(inbound(response.dump()) == response);
+      response["code"] = 1001;
+      EXPECT_THROW(inbound(response.dump()), std::exception);
+      response["payload"] = nullptr;
+      EXPECT_TRUE(inbound(response.dump()) == response);
+      response["re"] = response.at("id");
+      EXPECT_THROW(inbound(response.dump()), std::exception);
+    }
+  }
+
+  /** @brief Ensure no command, experimental action or invalid event can leave through v1. */
+  TEST_F(DenbarInstance, EncodesOnlyRegisteredPeerActions) {
+    EXPECT_THROW(outbound(prepare), std::exception);
+    EXPECT_THROW(outbound(envelope("lab.pairingReport", json::object())), std::exception);
+    auto ack = envelope("cmd.ack", {{"commandId", command}});
+    EXPECT_TRUE(decode(outbound(ack)) == ack);
+    ack["re"] = new_id();
+    EXPECT_THROW(outbound(ack), std::exception);
+    for (const auto kind : {"CLIENT_CONNECTED", "CLIENT_DISCONNECTED", "FIRST_FRAME", "GAME_EXITED", "SELF_CHECK_PASSED", "SELF_CHECK_FAILED"}) {
+      auto event = envelope("event", {{"kind", kind}, {"sessionId", nullptr}, {"reason", nullptr}});
+      if (!std::string_view(kind).starts_with("SELF_CHECK_")) {
+        EXPECT_THROW(outbound(event), std::exception);
+        event["payload"]["sessionId"] = session;
+      }
+      EXPECT_TRUE(decode(outbound(event)) == event);
+      event["payload"]["sessionId"] = "wrong";
+      EXPECT_THROW(outbound(event), std::exception);
+    }
+    auto save = envelope("save.complete", {{"sessionId", session}, {"uploadId", command}, {"sizeBytes", 1}, {"sha256", std::string(64, 'a')}});
+    EXPECT_TRUE(decode(outbound(save)) == save);
+    save["payload"]["sizeBytes"] = 0;
+    EXPECT_THROW(outbound(save), std::exception);
+    save["payload"]["sizeBytes"] = 1;
+    save["payload"]["sha256"] = std::string(64, 'A');
+    EXPECT_THROW(outbound(save), std::exception);
+    auto health = envelope("health", {{"sunshineRunning", true}, {"clientConnected", false}, {"gameProcess", nullptr}, {"gpuTemperatureC", 52}, {"gpuUtilizationPercent", 50}});
+    EXPECT_TRUE(decode(outbound(health)) == health);
+    for (const auto value : {-1, 101}) {
+      health["payload"]["gpuUtilizationPercent"] = value;
+      EXPECT_THROW(outbound(health), std::exception);
+    }
+    auto hello = envelope("hello", {{"assetId", "host"}, {"games", json::array()}, {"instanceVersion", "test"}, {"gpuModel", "synthetic"}, {"privateIp", "198.18.0.1"}, {"lastCompletedCommandId", nullptr}});
+    EXPECT_TRUE(decode(outbound(hello)) == hello);
+    hello["payload"]["games"].push_back({{"gameId", "game"}, {"version", " "}});
+    EXPECT_THROW(outbound(hello), std::exception);
+    EXPECT_THROW(outbound(envelope("cmd.result", {{"commandId", command}, {"success", true}, {"reason", std::string(65536, 'a')}})), std::exception);
+  }
+
   /** @brief Reject alternative paths, credentials, redirects and endpoints for other roles. */
   TEST(DenbarInstanceProtocol, PreflightUsesOnlyTheInstanceEndpoint) {
     const auto parse = [](const std::string &url) {
@@ -226,6 +333,130 @@ namespace {
     EXPECT_TRUE(unicast("192.0.2.10"));
     EXPECT_EQ(denbar::instance::fingerprint(std::string(64, 'a')), std::string(64, 'A'));
     EXPECT_TRUE(denbar::instance::fingerprint(std::string(64, 'x')).empty());
+  }
+
+  /** @brief A simulated enrollment cannot adopt another identity or an interrupted command after a restart. */
+  TEST_F(DenbarInstance, SimulatorIsolatesUnfinishedReceipts) {
+    const json owner {{"assetId", "synthetic"}};
+    prepare["payload"]["gameId"] = "simulator-game";
+    {
+      command_journal_t journal(database, key);
+      EXPECT_THROW(simulator_t(journal, owner), std::exception);
+      simulator_t::enroll(journal, owner);
+      EXPECT_THROW(simulator_t::enroll(journal, owner), std::exception);
+      EXPECT_THROW(simulator_t(journal, json::object()), std::exception);
+      EXPECT_FALSE(journal.unfinished());
+      journal.accept(prepare, [&](const json &) {
+        EXPECT_TRUE(journal.unfinished());
+      },
+                     [](bool) {
+                       return "";
+                     });
+    }
+    command_journal_t journal(database, key);
+    simulator_t instance(journal, owner);
+    EXPECT_FALSE(instance.ready());
+    const auto result = journal.dispatch(prepare, [](const auto &) {
+    },
+                                         [&](bool reconcile) {
+                                           EXPECT_TRUE(reconcile);
+                                           return instance.execute(prepare, reconcile, [] {
+                                             return true;
+                                           });
+                                         });
+    EXPECT_EQ(result.at("reason"), "reconciliation_required");
+    EXPECT_EQ(journal.checkpoint().at("prepareCount"), 0);
+    EXPECT_FALSE(journal.unfinished());
+    EXPECT_FALSE(simulator_t(journal, owner).ready());
+  }
+
+  /** @brief Enforce the original issue time, including time spent waiting in the work queue. */
+  TEST_F(DenbarInstance, SimulatorEnforcesResultBudgetsAndOrder) {
+    command_journal_t journal(database, key);
+    const json owner {{"assetId", "synthetic"}};
+    simulator_t::enroll(journal, owner);
+    std::int64_t now = 1000;
+    simulator_t instance(journal, owner, [&] {
+      return now;
+    });
+    auto request = prepare;
+    const auto submit = [&] {
+      return instance.execute(request, false, [] {
+        return true;
+      });
+    };
+    EXPECT_EQ(submit(), "game_unavailable");
+    request["type"] = "cmd.reboot";
+    EXPECT_EQ(submit(), "unsupported_command");
+    request["type"] = "cmd.restore";
+    EXPECT_EQ(submit(), "invalid_phase");
+    request["type"] = "cmd.recycle";
+    EXPECT_EQ(submit(), "invalid_phase");
+    request["type"] = "cmd.prepare";
+    request["payload"]["gameId"] = "simulator-game";
+    now += 89999;
+    EXPECT_TRUE(submit().empty());
+    EXPECT_EQ(submit(), "invalid_phase");
+    request["type"] = "cmd.recycle";
+    request["payload"]["sessionId"] = new_id();
+    EXPECT_EQ(submit(), "invalid_phase");
+    request["payload"]["sessionId"] = session;
+    now = 600999;
+    EXPECT_TRUE(submit().empty());
+    request["type"] = "cmd.restore";
+    now++;
+    EXPECT_EQ(submit(), "command_expired");
+    EXPECT_FALSE(instance.ready());
+    EXPECT_EQ(journal.checkpoint().at("imageGeneration"), 0);
+  }
+
+  /** @brief An overdue or unconfirmed simulated effect cannot produce a successful completion. */
+  TEST_F(DenbarInstance, SimulatorRejectsLateEffectsAndFailedRecheck) {
+    command_journal_t journal(database, key);
+    prepare["payload"]["gameId"] = "simulator-game";
+    const json owner {{"assetId", "synthetic"}};
+    for (const auto kind : {"cmd.prepare", "cmd.recycle", "cmd.restore"}) {
+      for (const auto late : {true, false}) {
+        journal.checkpoint(nullptr);
+        simulator_t::enroll(journal, owner);
+        std::int64_t now = 1000;
+        simulator_t instance(journal, owner, [&] {
+          return now;
+        });
+        auto request = prepare;
+        for (const auto phase : {"cmd.prepare", "cmd.recycle", "cmd.restore"}) {
+          request["type"] = phase;
+          if (std::string_view(phase) == kind) {
+            bool checked = false;
+            const auto reason = instance.execute(request, false, [&] {
+              if (std::exchange(checked, true)) {
+                now += request.at("type") == "cmd.prepare" ? 90000 : 600000;
+                return late;
+              }
+              return true;
+            });
+            EXPECT_EQ(reason, late ? "command_expired" : "self_check_failed");
+            EXPECT_FALSE(instance.ready());
+            break;
+          }
+          EXPECT_TRUE(instance.execute(request, false, [] {
+                                return true;
+                              })
+                        .empty());
+        }
+      }
+    }
+  }
+
+  /** @brief Retries must retain the original envelope, timestamp, inventory and request ID. */
+  TEST_F(DenbarInstance, RetryHelloWithoutChangingTheRequest) {
+    channel_t channel;
+    const auto original = channel.hello(json::object(), command);
+    EXPECT_TRUE(channel.tick(1999, nullptr).empty());
+    EXPECT_EQ(channel.tick(2000, nullptr), std::vector<json> {original});
+    EXPECT_TRUE(channel.tick(2001, nullptr).empty());
+    EXPECT_EQ(channel.tick(4000, nullptr), std::vector<json> {original});
+    EXPECT_THROW(channel.tick(5000, nullptr), std::invalid_argument);
   }
 
   /** @brief Late acknowledgements do not advance a fresh connection or clear a pending heartbeat. */

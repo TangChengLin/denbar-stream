@@ -274,6 +274,7 @@ if(WIN32)
     set(CMAKE_FIND_LIBRARY_SUFFIXES "${_test_library_suffixes}")
     target_sources(${PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/command_journal.cpp
+        ${CMAKE_SOURCE_DIR}/src/denbar/instance/simulator.cpp
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/lease.cpp
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/game_lease.cpp
         ${CMAKE_SOURCE_DIR}/src/denbar/instance/recycle.cpp

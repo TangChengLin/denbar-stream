@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(denbar_instance VERSION 0.1.1 LANGUAGES CXX)
+project(denbar_instance VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "The instance service requires Windows")
@@ -20,6 +20,7 @@ endif()
 # This isolated build is intentionally not installed by the media package.
 add_executable(denbar-instance
     main.cpp
+    identity.cpp
     gateway.cpp
     protocol.cpp
     command_journal.cpp
@@ -51,6 +52,7 @@ if(DENBAR_LAB_GAME)
     target_link_libraries(denbar-launcher PRIVATE shell32 advapi32 user32)
 endif()
 if(DENBAR_TEST_PEER)
+    target_sources(denbar-instance PRIVATE simulator.cpp)
     target_compile_definitions(denbar-instance PRIVATE DENBAR_TEST_PEER)
     set_target_properties(denbar-instance PROPERTIES OUTPUT_NAME denbar-instance-test-peer)
     set(INSTANCE_DESCRIPTION "Denbar loopback test peer")

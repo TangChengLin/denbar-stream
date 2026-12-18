@@ -1,0 +1,41 @@
+{
+  "scope": "loopback, synthetic audio and video, no hardware qualification",
+  "requested": {
+    "codec": "hevc",
+    "width": 1920,
+    "height": 1080,
+    "targetFps": 60,
+    "bitrateKbps": 20000
+  },
+  "encoderConfiguration": null,
+  "windowPosts": 1,
+  "windowReports": 1,
+  "authorizations": 1,
+  "runId": "A3A791802E7604F134B92B1B8EA9E577",
+  "events": [
+    {
+      "kind": "CLIENT_CONNECTED",
+      "reason": "enet_control",
+      "utcMs": 1797563156366
+    },
+    {
+      "kind": "FIRST_FRAME",
+      "reason": "complete_video_send",
+      "utcMs": 1797563156442
+    }
+  ],
+  "streamsBefore": 1,
+  "inputsIdleBefore": false,
+  "frameBeforeAudio": false,
+  "frameAfterVideo": true,
+  "closeWindows": 1,
+  "unpairs": 1,
+  "closeApps": 1,
+  "oldApplistXmlStatus": 401,
+  "oldServerinfoXmlStatus": 401,
+  "clientsAfter": 0,
+  "streamsAfter": 0,
+  "inputsIdleAfter": true,
+  "appIdAfter": "0",
+  "available": false
+}

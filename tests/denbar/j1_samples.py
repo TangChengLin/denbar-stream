@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import xml.etree.ElementTree as xml
+import zipfile
 
 
 SAMPLES = Path(__file__).resolve().parents[2] / "docs" / "denbar" / "j1"
@@ -19,13 +20,14 @@ def check(ok, stage):
         raise ValueError(stage)
 
 
+def unique(pairs):
+    """Reject duplicate JSON fields at any depth in a fixture or exported record."""
+    check(len(pairs) == len(dict(pairs)), "duplicate key")
+    return dict(pairs)
+
+
 def fixture(name):
     """Read a UTF-8 fixture, checking for duplicate JSON fields."""
-    def unique(pairs):
-        """Parse one object with unambiguous fields."""
-        check(len(pairs) == len(dict(pairs)), "duplicate key")
-        return dict(pairs)
-
     return json.loads((SAMPLES / name).read_bytes(), object_pairs_hook=unique)
 
 
@@ -85,17 +87,34 @@ def samples():
     return len(files)
 
 
+def scenario_rows():
+    """Load the reviewed mapping of scenario IDs to native tests."""
+    with (SAMPLES / "cases.tsv").open(encoding="utf-8", newline="") as source:
+        cases = list(csv.DictReader(source, delimiter="\t"))
+    check(len({row["case"] for row in cases}) == len(cases) >= 27, "incomplete case matrix")
+    return cases
+
+
+def passed_case(root, name):
+    """Require an unambiguous completed GoogleTest case, including its execution status."""
+    suite, test = name.split(".")
+    cases = root.findall(f"./testsuite[@name='{suite}']/testcase[@name='{test}']")
+    check(len(cases) == 1 and cases[0].get("status") == "run" and cases[0].get("result") == "completed" and
+          not any(cases[0].find(tag) is not None for tag in ("failure", "error", "skipped")), "missing passing test for " + name)
+    return cases[0]
+
+
 def transport_evidence(path):
     """Accept only the explicit allowlist from a completed, passing loopback test."""
-    root = xml.parse(path).getroot()
+    root = path if isinstance(path, xml.Element) else xml.parse(path).getroot()
     check(root.tag == "testsuites" and root.get("failures") == "0" and root.get("errors") == "0", "failed native XML run")
-    target = "InstanceReplayAcrossRestartOpensOneRealWindowThenDeniesOldClient"
-    cases = root.findall(f"./testsuite[@name='DenbarPairingWindowWire']/testcase[@name='{target}']")
-    check(len(cases) == 1 and cases[0].get("result") == "completed" and not cases[0].findall("failure"), "missing transport test")
-    properties = cases[0].findall("./properties/property[@name='j1Evidence']")
+    test = passed_case(root, "DenbarPairingWindowWire.InstanceReplayAcrossRestartOpensOneRealWindowThenDeniesOldClient")
+    properties = test.findall("./properties/property[@name='j1Evidence']")
     check(len(properties) == 1, "missing transport evidence")
-    data = json.loads(properties[0].attrib["value"])
-    check(re.fullmatch("[A-Fa-f0-9]{32}", data["runId"]), "synthetic run id")
+    data = json.loads(properties[0].get("value", ""), object_pairs_hook=unique)
+    check(isinstance(data, dict) and isinstance(data.get("runId"), str) and re.fullmatch("[A-Fa-f0-9]{32}", data["runId"]), "synthetic run id")
+    check(isinstance(data.get("events"), list) and len(data["events"]) == 2 and
+          all(isinstance(event, dict) and "utcMs" in event for event in data["events"]), "missing event data")
     first, second = [item["utcMs"] for item in data["events"]]
     check(type(first) is type(second) is int and 0 < first <= second < 10**14, "event clock")
     expected = {
@@ -112,18 +131,37 @@ def transport_evidence(path):
     return expected
 
 
+def peer_bundle(report, destination):
+    """Bundle only reviewed peer fixtures and the allowlisted transport record from one complete run."""
+    samples()
+    root = xml.parse(report).getroot()
+    evidence = transport_evidence(root)
+    for row in scenario_rows():
+        passed_case(root, row["test"])
+    names = ("applist.xml", "cases.tsv", "desktop-audit.example.json", "launch.xml", "media-registration.example.json", "serverinfo.xml")
+    files = {name: (SAMPLES / name).read_bytes() for name in names}
+    files["README.md"] = (SAMPLES.parent / "j1-peer-brief.md").read_text(encoding="utf-8").encode()
+    files["j1-loopback.json"] = (json.dumps(evidence, indent=2) + "\n").encode()
+    files["SHA256SUMS"] = "".join(f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in sorted(files)).encode()
+    with zipfile.ZipFile(destination, "x") as archive:
+        for name in sorted(files):
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, files[name], compress_type=zipfile.ZIP_DEFLATED)
+
+
 def main():
     """Require successful named tests from this run, never just a list of registered tests."""
     parser = argparse.ArgumentParser()
     parser.add_argument("logs", type=Path, nargs="+")
     parser.add_argument("--transport-xml", type=Path)
     parser.add_argument("--transport-out", type=Path)
+    parser.add_argument("--peer-bundle", type=Path, help="create a sanitized peer ZIP from a full passing XML report")
     args = parser.parse_args()
-    check(not args.transport_out or args.transport_xml, "native XML required for transport export")
+    check(not (args.transport_out or args.peer_bundle) or args.transport_xml, "native XML required for transport export")
     count = samples()
-    with (SAMPLES / "cases.tsv").open(encoding="utf-8", newline="") as source:
-        cases = list(csv.DictReader(source, delimiter="\t"))
-    check(len({row["case"] for row in cases}) == len(cases) >= 26, "incomplete case matrix")
+    cases = scenario_rows()
     passed = set()
     for name in args.logs:
         log = name.read_text(encoding="utf-8", errors="replace")
@@ -133,6 +171,8 @@ def main():
         check(row["test"] in passed, "missing passing test for " + row["case"])
     if args.transport_xml:
         evidence = transport_evidence(args.transport_xml)
+        if args.peer_bundle:
+            peer_bundle(args.transport_xml, args.peer_bundle)
         if args.transport_out:
             with args.transport_out.open("x", encoding="utf-8", newline="\n") as output:
                 output.write(json.dumps(evidence, indent=2) + "\n")

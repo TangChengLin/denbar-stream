@@ -113,18 +113,18 @@ def incoming(listener):
     return raw
 
 
-def reject_handshakes(root, binary, listener, server):
-    """Check both TLS directions and an unsuccessful HTTP upgrade before any registration."""
+def handshakes(root, binary, listener, server, role, frames):
+    """Exercise both TLS directions, HTTP upgrade failure and a host CA distinct from the gateway CA."""
     with tempfile.TemporaryDirectory(dir=root) as work:
         other = Path(work)
         untrusted = credentials(other)
         wrong_name = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         wrong_name.load_cert_chain(root / "wrong-name.pem", root / "wrong-name-key.pem")
-        wrong_client_ca = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        wrong_client_ca.load_cert_chain(root / "gateway.pem", root / "gateway-key.pem")
-        wrong_client_ca.load_verify_locations(other / "gateway-ca.pem")
-        wrong_client_ca.verify_mode = ssl.CERT_REQUIRED
-        for context in [untrusted, wrong_name, wrong_client_ca]:
+        separate_ca = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        separate_ca.load_cert_chain(root / "gateway.pem", root / "gateway-key.pem")
+        separate_ca.load_verify_locations(other / "gateway-ca.pem")
+        separate_ca.verify_mode = ssl.CERT_REQUIRED
+        for context in [untrusted, wrong_name, separate_ca]:
             with peer(root, binary), incoming(listener) as raw:
                 try:
                     with context.wrap_socket(raw, server_side=True):
@@ -136,6 +136,8 @@ def reject_handshakes(root, binary, listener, server):
             require(client.recv(4096).startswith(b"GET /ws/instance "), "unexpected path")
             client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             require(client.recv(1) == b"", "frame on rejected upgrade")
+        # The same server that just rejected our original leaf must accept a separate host PKI.
+        independent_roots(binary, listener, root, other, separate_ca, role, frames)
     print("Rejected wrong server CA, hostname, client CA and HTTP handshake")
 
 
@@ -265,6 +267,40 @@ def checkpoint(root):
     with closing(sqlite3.connect((root / "v1-simulator.db").as_uri() + "?mode=ro", uri=True)) as db:
         state = json.loads(db.execute("SELECT state FROM host").fetchone()[0])
     return state
+
+
+def independent_roots(binary, listener, gateway, issuer, server, role, frames):
+    """Keep the gateway root separate from the host chain across a restart under a Unicode working directory."""
+    root = issuer / "实例 目录"
+    files = root / "本场 资料"
+    files.mkdir(parents=True)
+    identity = deepcopy(role)
+    for fields, key, name, sources in [
+        (identity, "rootCertificate", "根.crt", [gateway / "root.crt"]),
+        (identity["host"], "certificate", "主机.crt", [issuer / "host.pem", issuer / "gateway-ca.pem"]),
+        (identity["host"], "privateKey", "主机.key", [issuer / "host-key.pem"]),
+    ]:
+        target = files / name
+        target.write_bytes(b"".join(path.read_bytes() for path in sources))
+        fields[key] = target.relative_to(root).as_posix()
+    (root / "role.json").write_text(json.dumps(identity, ensure_ascii=False), encoding="utf-8")
+    enroll(root, binary)
+    names = []
+    server.set_servername_callback(lambda _, name, context: names.append(name))
+    session = new_id()
+    prepare = command("prepare", session)
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        last = Wire(client, frames).submit(prepare, copies=2)
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        wire = Wire(client, frames, last)
+        wire.submit(dict(prepare, id=new_id()))
+        wire.submit(command("recycle", session))
+        wire.submit(command("restore"))
+    final = checkpoint(root)
+    require(names == ["localhost", "localhost"] and final["phase"] == "idle"
+            and final["prepareCount"] == final["recycleCount"] == final["imageGeneration"] == 1,
+            "host chain, SNI or durable command binding")
+    print("Independent CAs, Unicode relative paths, SNI and one effect across restart passed")
 
 
 def lifecycle(root, binary, listener, server, frames):
@@ -530,7 +566,7 @@ def main():
         enroll(root, binary)
         reject_reuse(root, binary, role)
         frames = []
-        reject_handshakes(root, binary, listener, server)
+        handshakes(root, binary, listener, server, role, frames)
         registration(root, binary, listener, server, frames)
         lifecycle(root, binary, listener, server, frames)
         for exercise in [interrupted, dropped_result, dropped_queue, inflight_conflict]:

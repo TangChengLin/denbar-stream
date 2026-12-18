@@ -10,6 +10,35 @@
 #include <stdexcept>
 
 namespace denbar::instance {
+  desktop_queries_t::desktop_queries_t(std::string command, std::string session):
+      request_ {{}, std::move(command), std::move(session)} {
+    if (!ulid(request_.command) || !ulid(request_.session)) {
+      throw std::invalid_argument("invalid desktop query");
+    }
+  }
+
+  std::optional<desktop_query_t> desktop_queries_t::due(std::int64_t elapsed) {
+    if (closed_ || elapsed < next_ || elapsed > INT64_MAX - 1000) {
+      return std::nullopt;
+    }
+    request_.id = new_id();
+    next_ = elapsed + 1000;
+    return request_;
+  }
+
+  bool desktop_queries_t::accept(std::string_view reference) {
+    if (closed_ || request_.id.empty() || request_.id != reference) {
+      return false;
+    }
+    request_.id.clear();
+    return true;
+  }
+
+  void desktop_queries_t::close() {
+    closed_ = true;
+    request_.id.clear();
+  }
+
   void host_t::enroll_ports(const json &settings) {
     const auto port = [&](const char *field) {
       const auto found = settings.find(field);
@@ -71,14 +100,43 @@ namespace denbar::instance {
              valid_uuid(client.at("uuid").get<std::string>()) && (state.at("uuid") == "" || state.at("uuid") == client.at("uuid"));
     }
 
+    /** @brief Require an independently enrolled host, usable ports and a distinct client leaf on D1. */
+    bool registered_desktop(const host_t &host) {
+      if (!host.registration || host.registration->profile != "LAB_1080P60" || !ulid(host.boot) || host.http_port == 47990 || host.https_port == 47990) {
+        return false;
+      }
+      const auto &client = host.registration->client;
+      return client.size() == 64 && client.find_first_not_of("0123456789abcdef") == std::string::npos && fingerprint(client) != fingerprint(host.certificate);
+    }
+
     /** @brief Reject stale or cross-host context before posting or accepting a recovered window. */
     bool matches(const context_t &ctx, const host_t &host, const json &media) {
+      if (ctx.terms || host.registration) {
+        if (!ctx.terms || !registered_desktop(host) || !ulid(ctx.terms->attempt) || !ulid(ctx.lease) || ctx.terms->profile != host.registration->profile || ctx.game != "LAB_DESKTOP" || ctx.client != host.registration->client) {
+          return false;
+        }
+      }
       return !ctx.lease.empty() && ctx.lease.size() <= 128 && ctx.lease.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-") == std::string::npos &&
              !ctx.asset.empty() && ctx.asset == host.asset && !ctx.boot.empty() && ctx.boot == host.boot && !ctx.host.empty() && ctx.host == host.host &&
              !ctx.tester.empty() && ctx.tester == host.tester && ctx.source == host.source && ctx.source != host.address && unicast(ctx.source) &&
              !ctx.source.starts_with("127.") && !fingerprint(ctx.client).empty() && ctx.limit > 0 && installed(ctx, host, media);
     }
   }  // namespace
+
+  binding_t binding_t::for_authority() const {
+    auto result = *this;
+    if (!attempt.empty() && !uuid.empty()) {
+      if (!valid_uuid(uuid)) {
+        throw std::invalid_argument("invalid desktop client");
+      }
+      for (auto &ch : result.uuid) {
+        if (ch >= 'A' && ch <= 'F') {
+          ch += 'a' - 'A';
+        }
+      }
+    }
+    return result;
+  }
 
   bool cleanup_t::complete() const {
     return window_closed == true && revoked == true && stream_stopped == true && inputs_idle == true && entry_closed == true && clean == true && save_required == false;
@@ -94,7 +152,7 @@ namespace denbar::instance {
       blocked_(!state_.is_null()) {}
 
   binding_t lease_t::binding() const {
-    return {state_.at("command"), state_.at("session"), state_.at("lease"), state_.at("boot"), state_.at("role"), state_.at("uuid"), state_.at("deadline")};
+    return {state_.at("command"), state_.at("session"), state_.at("lease"), state_.at("boot"), state_.at("role"), state_.at("uuid"), state_.at("deadline"), state_.value("attempt", "")};
   }
 
   bool lease_t::same_lifecycle() const {
@@ -104,8 +162,10 @@ namespace denbar::instance {
     if (state_.is_null()) {
       return true;
     }
-    // Checkpoints predating the one-shot audit were all reusable leases.
-    return state_.is_object() && state_.value("manualReview", json(false)) == bool(authority_.manual_review);
+    // A legacy manual checkpoint cannot supply the missing D1 correlation by falling back to automatic cleanup.
+    const bool manual = bool(authority_.manual_review);
+    return state_.is_object() && state_.value("manualReview", json(false)) == manual &&
+           (manual ? authority_.freeze && ulid(state_.value("attempt", "")) : !state_.contains("attempt"));
   }
 
   void lease_t::save(std::string_view phase) {
@@ -176,7 +236,7 @@ namespace denbar::instance {
         }
         return false;
       }
-      return !blocked_ && idle(host, media);
+      return !blocked_ && (!authority_.manual_review || (authority_.freeze && registered_desktop(host))) && idle(host, media);
     } catch (const std::exception &) {
       blocked_ = true;
       return false;
@@ -221,8 +281,18 @@ namespace denbar::instance {
       if (state_.contains("recycle") && state_.at("recycle") != payload.at("commandId")) {
         return "recycle_conflict";
       }
+      if ((authority_.manual_review || state_.value("manualReview", false) || state_.contains("attempt")) && !same_lifecycle()) {
+        return "recycle_unconfirmed";
+      }
       if (state_.at("phase") == "cleaned") {
         return "";
+      }
+      if (state_.contains("attempt")) {
+        const auto issued = message.at("ts").get<std::int64_t>();
+        const auto now = now_();
+        if (issued < 0 || now < issued || now - issued >= 600000 || !state_.value("revokedConfirmed", false)) {
+          return "recycle_unconfirmed";
+        }
       }
       state_["recycle"] = payload.at("commandId");
       state_["savePending"] = payload.contains("uploadUrl") || payload.contains("uploadId");
@@ -255,7 +325,10 @@ namespace denbar::instance {
       return "host_not_ready";
     }
     const auto ctx = authority_.context(command, session);
-    if (manual && ctx.game != "LAB_DESKTOP") {
+    if (ctx.terms && (!manual || !authority_.freeze || ctx.terms->prepare_deadline <= started || ctx.terms->prepare_deadline - issued > 90000)) {
+      return "desktop_context_unavailable";
+    }
+    if (manual && (!ctx.terms || ctx.game != "LAB_DESKTOP")) {
       return "context_mismatch";
     }
     if (ctx.game == "LAB_GAME_01" && (!games_ || host.game.empty() || media.at("game") != true)) {
@@ -272,12 +345,19 @@ namespace denbar::instance {
     }
     auto commit = [&] {
       const auto now = now_();
-      if (!authority_.capable() || manual != bool(authority_.manual_review) || now < started || now - issued >= 90000 || ctx.expires <= now || ctx.expires - now < 1000) {
+      const auto limit = ctx.terms ? std::min(ctx.terms->window_limit, ctx.expires) : ctx.expires;
+      if (!authority_.capable() || manual != bool(authority_.manual_review) || now < started || now - issued >= 90000 || limit <= now || limit - now < 1000 || (ctx.terms && (now >= ctx.terms->prepare_deadline || !authority_.freeze))) {
         return 0;
       }
-      const auto seconds = static_cast<int>(std::min<std::int64_t>({120, ctx.limit, (ctx.expires - now) / 1000}));
+      const auto seconds = static_cast<int>(std::min<std::int64_t>({120, ctx.limit, (limit - now) / 1000}));
       state_ = {{"session", session}, {"command", command}, {"lease", ctx.lease}, {"boot", ctx.boot}, {"host", ctx.host}, {"media", media.at("generation")}, {"role", ctx.role}, {"app", ctx.app}, {"client", fingerprint(ctx.client)}, {"uuid", ""}, {"deadline", now + seconds * 1000}, {"expires", ctx.expires}, {"tester", host.tester}, {"asset", host.asset}, {"mediaDigest", fingerprint(host.certificate)}, {"source", ctx.source}, {"address", host.address}, {"httpPort", host.http_port}, {"httpsPort", host.https_port}, {"version", ctx.version}, {"run", ""}, {"connected", false}, {"frame", false}};
       state_["manualReview"] = manual;
+      if (ctx.terms) {
+        state_["attempt"] = ctx.terms->attempt;
+        state_["profile"] = ctx.terms->profile;
+        state_["windowLimit"] = ctx.terms->window_limit;
+        state_["prepareDeadline"] = ctx.terms->prepare_deadline;
+      }
       save("opening");
       return seconds;
     };
@@ -299,14 +379,22 @@ namespace denbar::instance {
       }
       return reply.status == 503 && reply.body.is_object() && reply.body.value("error", "") == "game_launcher_unavailable" ? "game_launcher_unavailable" : "window_unconfirmed";
     }
+    if (reply.observed_expiry) {
+      if (*reply.observed_expiry > state_.at("deadline").get<std::int64_t>() || *reply.observed_expiry <= now_()) {
+        revoke();
+        return "window_unconfirmed";
+      }
+      state_["deadline"] = *reply.observed_expiry;
+    }
     save("reporting");
     const auto valid = [&] {
       const auto now = now_();
-      return same_lifecycle() && now >= started && now - issued < 90000 && now < state_.at("deadline").get<std::int64_t>();
+      return same_lifecycle() && now >= started && now - issued < 90000 && now < state_.at("deadline").get<std::int64_t>() &&
+             (!ctx.terms || now < ctx.terms->prepare_deadline);
     };
     bool acknowledged = false;
     try {
-      acknowledged = valid() && authority_.report(binding(), "window_open") && valid();
+      acknowledged = valid() && authority_.report(binding().for_authority(), "window_open") && valid();
     } catch (const std::exception &) {
       // A lost report acknowledgement is not permission to publish a successful result.
     }
@@ -318,8 +406,19 @@ namespace denbar::instance {
     return "";
   }
 
-  bool lease_t::revoke() {
+  void lease_t::freeze_desktop() {
     blocked_ = true;
+    if (state_.contains("attempt") && !state_.value("admissionFrozen", false)) {
+      try {
+        state_["admissionFrozen"] = authority_.freeze && authority_.freeze(binding());
+      } catch (const std::exception &) {
+        state_["admissionFrozen"] = false;
+      }
+    }
+  }
+
+  bool lease_t::revoke() {
+    freeze_desktop();
     if (state_.at("phase") != "frozen" || state_.value("withdrawn", false)) {
       state_["withdrawn"] = false;
       save("frozen");
@@ -327,7 +426,7 @@ namespace denbar::instance {
     freeze_game(false);
     const auto owner = binding();
     const auto current = media_.observe();
-    if (current.at("hostId") != state_.at("host") || current.at("mediaSha256") != state_.at("mediaDigest")) {
+    if (current.at("hostId") != state_.at("host") || current.at("mediaSha256") != state_.at("mediaDigest") || (state_.contains("attempt") && current.at("generation") != state_.at("media"))) {
       return false;
     }
     if (!state_.value("closed", false)) {
@@ -384,7 +483,7 @@ namespace denbar::instance {
       return false;
     }
     const auto after = media_.observe();
-    if (after.at("hostId") != state_.at("host") || after.at("mediaSha256") != state_.at("mediaDigest") || after.at("persistent") != true || after.at("pairingIdle") != true || state_.value("unpairRejected", false)) {
+    if (after.at("hostId") != state_.at("host") || after.at("mediaSha256") != state_.at("mediaDigest") || after.at("persistent") != true || after.at("pairingIdle") != true || state_.value("unpairRejected", false) || (state_.contains("attempt") && (!state_.value("admissionFrozen", false) || after.at("generation") != state_.at("media")))) {
       return false;
     }
     // A missing UUID alone cannot prove a lost POST committed. Require a durable clean snapshot plus an independent refusal.
@@ -418,6 +517,9 @@ namespace denbar::instance {
         return false;
       }
       const auto ctx = authority_.context(owner.command, owner.session);
+      if (state_.contains("attempt") != ctx.terms.has_value() || (ctx.terms && (ctx.terms->attempt != owner.attempt || state_.at("profile") != ctx.terms->profile || state_.at("prepareDeadline") != ctx.terms->prepare_deadline || state_.at("windowLimit") != ctx.terms->window_limit))) {
+        return false;
+      }
       if ((state_.at("phase") != "waiting" && state_.at("phase") != "authorized") || host.boot != owner.boot || ctx.lease != owner.lease || ctx.command != owner.command || ctx.session != owner.session || ctx.role != owner.role || ctx.expires != state_.at("expires") || state_.at("asset") != host.asset || state_.at("version") != ctx.version || state_.at("tester") != host.tester || state_.at("mediaDigest") != fingerprint(host.certificate) || !same_media(host, media) || !host.media_running || !host.input_ready || state_.at("source") != ctx.source || state_.at("address") != host.address || fingerprint(ctx.client) != state_.at("client").get<std::string>() || !matches(ctx, host, media) || media.at("generation") != state_.at("media")) {
         return false;
       }
@@ -429,8 +531,21 @@ namespace denbar::instance {
     }
   }
 
+  std::int64_t lease_t::record_desktop_event(const std::string &kind, const std::string &source) {
+    const auto stamp = now_();
+    state_["lastMediaEvents"][kind] = {{"sessionId", state_.at("session")}, {"runId", state_.at("run")}, {"ts", stamp}, {"reason", source}};
+    return stamp;
+  }
+
   void lease_t::event(const std::string &kind, const std::string &source) {
-    authority_.event(envelope("event", {{"kind", kind}, {"sessionId", state_.at("session")}, {"reason", source}}));
+    auto message = envelope("event", {{"kind", kind}, {"sessionId", state_.at("session")}, {"reason", source}});
+    if (state_.contains("attempt")) {
+      message["ts"] = record_desktop_event(kind, source);
+    }
+    if (state_.at("phase") == "authorized") {
+      save("authorized");
+    }
+    authority_.event(message);
   }
 
   bool lease_t::poll() {
@@ -445,7 +560,8 @@ namespace denbar::instance {
       try {
         const auto &phase = state_.at("phase");
         const bool invite = phase == "waiting" || phase == "opening" || phase == "reporting" || phase == "authorizing" || phase == "arming";
-        if ((invite && (!same_lifecycle() || now_() >= state_.at("deadline").get<std::int64_t>())) || (phase == "authorized" && now_() >= state_.at("expires").get<std::int64_t>()) || (phase == "frozen" && !state_.value("withdrawn", false))) {
+        const bool isolated_expired = phase == "isolated" && now_() >= state_.at(state_.at("uuid") == "" ? "deadline" : "expires").get<std::int64_t>();
+        if (isolated_expired || (invite && (!same_lifecycle() || now_() >= state_.at("deadline").get<std::int64_t>())) || (phase == "authorized" && now_() >= state_.at("expires").get<std::int64_t>()) || (phase == "frozen" && !state_.value("withdrawn", false))) {
           revoke();
         }
       } catch (const std::exception &) {
@@ -456,6 +572,13 @@ namespace denbar::instance {
     try {
       const auto owner = binding();
       const auto media = media_.observe();
+      if (state_.contains("attempt")) {
+        const auto host = probe_();
+        if (!registered_desktop(host) || host.boot != owner.boot || host.host != state_.at("host").get<std::string>() || state_.at("asset") != host.asset || state_.at("version") != host.desktop || state_.at("source") != host.source || state_.at("address") != host.address || state_.at("tester") != host.tester || !same_media(host, media) || state_.at("profile") != host.registration->profile || state_.at("client") != fingerprint(host.registration->client) || !host.media_running || !host.input_ready || media.at("inputReady") != true || media.at("inputInitialized") != true) {
+          revoke();
+          return false;
+        }
+      }
       if (media.at("generation") != state_.at("media") || media.at("hostId") != state_.at("host") || media.at("persistent") != true || media.at("mediaSha256") != state_.at("mediaDigest") || media.at("httpPort") != state_.at("httpPort") || media.at("httpsPort") != state_.at("httpsPort") || media.at("encrypted") != true || now_() >= state_.at("expires").get<std::int64_t>()) {
         revoke();
         return false;
@@ -483,7 +606,7 @@ namespace denbar::instance {
         bool acknowledged = false;
         try {
           // Reading trust and committing the UUID can consume the rest of a short invitation.
-          acknowledged = same_lifecycle() && now_() < owner.deadline && authority_.report(binding(), "authorized");
+          acknowledged = same_lifecycle() && now_() < owner.deadline && authority_.report(binding().for_authority(), "authorized");
         } catch (const std::exception &) {
           // The client must not retain permission when report delivery is ambiguous.
         }
@@ -513,22 +636,20 @@ namespace denbar::instance {
         }
         if (state_.at("run") != run) {
           if (state_.at("connected") == true) {
+            state_["connected"] = false;
             event("CLIENT_DISCONNECTED", "rtsp_slot_replaced");
           }
           state_["run"] = run;
           state_["connected"] = true;
           state_["frame"] = false;
-          save("authorized");
           event("CLIENT_CONNECTED", "enet_control");
         }
         if (state_.at("connected") == true && state_.at("frame") == false && media.at("frameSent") == true) {
           state_["frame"] = true;
-          save("authorized");
           event("FIRST_FRAME", "complete_video_send");
         }
       } else if (state_.at("connected") == true) {
         state_["connected"] = false;
-        save("authorized");
         event("CLIENT_DISCONNECTED", "enet_control");
       }
       return true;

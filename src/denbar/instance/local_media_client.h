@@ -12,6 +12,7 @@ namespace denbar::instance {
   struct reply_t {
     int status;  ///< HTTP status, independent of the JSON result.
     json body;  ///< Parsed response object.
+    std::optional<std::int64_t> observed_expiry {};  ///< Optional shorter local UTC observation, never a management request field.
   };
 
   /** @brief Isolate the authenticated transport so tests can count mutations without a desktop. */

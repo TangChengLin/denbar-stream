@@ -17,9 +17,83 @@ namespace denbar::instance {
     }
   }  // namespace
 
+  bool lease_t::apply(const desktop_update_t &update) {
+    if (!state_.is_object() || !state_.contains("attempt") || !same_lifecycle()) {
+      return false;
+    }
+    const auto &expected = update.owner;
+    try {
+      const auto owner = binding().for_authority();
+      const auto isolate = [&] {
+        // Only fence the durable owner. A conflicting update never names the client to unpair.
+        freeze_desktop();
+        if (state_.at("phase") != "cleaned" && !state_.value("revokedConfirmed", false)) {
+          save("isolated");
+        }
+        return false;
+      };
+      if (owner.command != expected.command || owner.session != expected.session || owner.lease != expected.lease || owner.boot != expected.boot || owner.role != expected.role || owner.attempt != expected.attempt || (!expected.uuid.empty() && expected.uuid != owner.uuid) || probe_().boot != owner.boot) {
+        return isolate();
+      }
+      if (update.action == desktop_action_e::hold) {
+        if (blocked_ || !expected.uuid.empty() || state_.at("expires") != update.expires || (state_.at("phase") != "waiting" && state_.at("phase") != "authorized")) {
+          return isolate();
+        }
+        return poll();
+      }
+      if (update.action == desktop_action_e::closed) {
+        if (state_.at("phase") != "cleaned" || !state_.value("revokedConfirmed", false) || expected.uuid != owner.uuid) {
+          return false;
+        }
+        if (!state_.value("terminal", false)) {
+          state_["terminal"] = true;
+          save("cleaned");
+        }
+        return true;
+      }
+      if (update.action != desktop_action_e::revoke) {
+        return false;
+      }
+      if (state_.value("revokedConfirmed", false)) {
+        return expected.uuid == owner.uuid;
+      }
+      // A null UUID can race a native handshake. Always inspect the original window and durable list.
+      bool verified = false;
+      try {
+        if (revoke()) {
+          const auto after = media_.observe();
+          verified = original_host(probe_(), after, state_) && after.at("persistent") == true && after.at("pairingIdle") == true &&
+                     after.at("idle") == true && after.at("connected") == false && after.at("streams") == 0 &&
+                     after.at("inputsIdle") == true && media_.clients().empty() && authority_.denied(binding());
+        }
+      } catch (const std::exception &) {
+        // Preserve the original owner and report uncertainty, including a lost local response.
+      }
+      if (!verified) {
+        authority_.report(binding().for_authority(), "failed");
+        return false;
+      }
+      if (state_.at("connected") == true) {
+        // A forced stop is local cleanup evidence. The D1 transcript has no extra outbound event here.
+        state_["connected"] = false;
+        record_desktop_event("CLIENT_DISCONNECTED", "withdrawal_verified");
+        save("frozen");
+      }
+      if (!same_lifecycle() || !authority_.report(binding().for_authority(), "revoked") || !same_lifecycle()) {
+        return false;
+      }
+      state_["revokedConfirmed"] = true;
+      save("frozen");
+      return true;
+    } catch (const std::exception &) {
+      blocked_ = true;
+      return false;
+    }
+  }
+
   bool lease_t::retry_cleanup() {
     blocked_ = true;
-    if (state_.is_null() || !state_.contains("recycle") || !authority_.negotiated) {
+    if (state_.is_null() || !state_.contains("recycle") || !authority_.negotiated || ((state_.value("manualReview", false) || authority_.manual_review || state_.contains("attempt")) && (!same_lifecycle() || !state_.value("revokedConfirmed", false)))) {
       return false;
     }
     if (state_.at("phase") == "cleaned") {

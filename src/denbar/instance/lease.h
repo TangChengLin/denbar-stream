@@ -9,6 +9,57 @@
 #include "local_media_client.h"
 
 namespace denbar::instance {
+  /** @brief Independent pre-enrollment required for the offline desktop exercise. */
+  struct desktop_registration_t {
+    std::string profile;  ///< Locally verified and registered media profile.
+    std::string client;  ///< Registered Moonlight leaf digest, distinct from the media server identity.
+  };
+
+  /** @brief Absolute limits bound to the original one-shot desktop attempt. */
+  struct desktop_terms_t {
+    std::string attempt;  ///< Java business attempt, never sent to management.
+    std::string profile;  ///< Profile returned by the isolated authority.
+    std::int64_t prepare_deadline {};  ///< Exclusive UTC preparation deadline.
+    std::int64_t window_limit {};  ///< Exclusive UTC upper bound on the window.
+  };
+
+  /** @brief A typed local poll, without a network codec or subprotocol registration. */
+  struct desktop_query_t {
+    std::string id;  ///< Distinct request identity for this tick.
+    std::string command;  ///< Original acknowledged prepare.
+    std::string session;  ///< Original session.
+  };
+
+  /** @brief Advance one authenticated conversation on a monotonic clock until terminal reconciliation. */
+  class desktop_queries_t {
+  public:
+    /**
+     * @brief Start after the durable command receipt.
+     * @param command Original preparation command.
+     * @param session Original desktop session.
+     */
+    desktop_queries_t(std::string command, std::string session);
+    /**
+     * @brief Produce at most one fresh query per second, without catch-up bursts.
+     * @param elapsed Monotonic milliseconds since the first query became eligible.
+     * @return The next query if due and not terminal.
+     */
+    std::optional<desktop_query_t> due(std::int64_t elapsed);
+    /**
+     * @brief Consume a response reference once.
+     * @param reference Correlation of the most recent outstanding request.
+     * @return False for a stale, duplicate or uncorrelated reply.
+     */
+    bool accept(std::string_view reference);
+    /** @brief Retire the outstanding request and stop all future polls. */
+    void close();
+
+  private:
+    desktop_query_t request_;  ///< Only the newest response is authoritative.
+    std::int64_t next_ {};  ///< Next permitted monotonic tick.
+    bool closed_ {};  ///< Irreversible end of this conversation.
+  };
+
   /** @brief Locally approved identities and fresh physical checks, never supplied by the box. */
   struct host_t {
     std::string asset;  ///< Signaling asset bound to the mTLS identity.
@@ -27,6 +78,7 @@ namespace denbar::instance {
     bool clean {};  ///< No unknown files, outstanding save or unrelated processes.
     unsigned http_port {};  ///< Enrolled GameStream discovery port, zero when unknown.
     unsigned https_port {};  ///< Enrolled GameStream certificate port, zero when unknown.
+    std::optional<desktop_registration_t> registration {};  ///< D1 host enrollment, absent on the ordinary v1 path.
 
     /**
      * @brief Bind both media endpoints to a protected local inventory independently of the management port.
@@ -60,6 +112,7 @@ namespace denbar::instance {
     std::string version;  ///< Required installation.
     std::int64_t expires {};  ///< Absolute UTC authorization deadline in milliseconds.
     int limit {};  ///< Authority's maximum window in seconds.
+    std::optional<desktop_terms_t> terms {};  ///< Strict attempt and deadline binding for the offline desktop.
   };
 
   /** @brief Non-secret reference passed between the controller and the local authority double. */
@@ -71,6 +124,27 @@ namespace denbar::instance {
     std::string role;  ///< Verified local entry.
     std::string uuid;  ///< Paired identity when known.
     std::int64_t deadline {};  ///< Conservative UTC deadline.
+    std::string attempt {};  ///< Optional D1 attempt, never a media management argument.
+
+    /**
+     * @brief Canonicalize this binding only at the isolated authority boundary.
+     * @return A copy with the lowercase D1 UUID. The original management UUID remains byte-exact.
+     */
+    binding_t for_authority() const;
+  };
+
+  /** @brief Decisions that may follow one accepted preparation context. */
+  enum class desktop_action_e {
+    hold,  ///< Retain the existing grant without renewal.
+    revoke,  ///< Immediately freeze and withdraw the original authority.
+    closed  ///< Confirm terminal reconciliation without releasing capacity.
+  };
+
+  /** @brief Validated follow-up context from the same isolated authority. */
+  struct desktop_update_t {
+    desktop_action_e action;  ///< Typed local decision.
+    binding_t owner;  ///< All six correlations and the original client when known.
+    std::int64_t expires {};  ///< Original lease expiry, required by a hold.
   };
 
   /** @brief Independent cleanup observations. Empty values mean no proof. */
@@ -101,6 +175,7 @@ namespace denbar::instance {
     std::function<bool(const binding_t &)> denied;  ///< Independent evidence that the former client was refused.
     std::function<bool(const binding_t &, const cleanup_t &)> cleanup;  ///< Confirm itemized cleanup for the recheck lifecycle.
     std::function<bool(const binding_t &, const cleanup_t &)> manual_review;  ///< Local D1 review of cleanup, with no route back to dispatch.
+    std::function<bool(const binding_t &)> freeze {};  ///< Local-only admission and input barrier, never a Java message.
 
     /**
      * @brief Require exactly one agreed cleanup path before opening a window.
@@ -170,6 +245,12 @@ namespace denbar::instance {
      */
     bool poll();
     /**
+     * @brief Apply a bound one-shot desktop decision before accepting a recycle command.
+     * @param update Typed local decision, including the original attempt and optional UUID.
+     * @return True only when the requested state has been established and confirmed.
+     */
+    bool apply(const desktop_update_t &update);
+    /**
      * @brief Resume frozen cleanup for the original lease and UUID, with no new application launch.
      *
      * @return True only after successful cleanup and its required review.
@@ -236,6 +317,8 @@ namespace denbar::instance {
      * @param phase Lease phase to associate with the durable checkpoint.
      */
     void save(std::string_view phase);
+    /** @brief Block new admissions and input for the original owner without assuming permission to delete trust. */
+    void freeze_desktop();
     /**
      * @brief Freeze before resolving the window/authorization race.
      *
@@ -256,6 +339,14 @@ namespace denbar::instance {
      * @return True if the host is ready and no managed work or trust remains.
      */
     bool idle(const host_t &host, const json &media) const;
+    /**
+     * @brief Retain the latest observation per transport kind for the local one-shot audit.
+     *
+     * @param kind Observed connection, first frame or disconnect.
+     * @param source Evidence source, independent of any box-side rendering.
+     * @return UTC millisecond timestamp for the event and checkpoint.
+     */
+    std::int64_t record_desktop_event(const std::string &kind, const std::string &source);
     /**
      * @brief Emit a media event only for the bound run and session.
      *

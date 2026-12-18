@@ -1,6 +1,6 @@
 """@file Exercise the instance-access-r1 preflight and isolated simulator with a local mTLS gateway."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -71,10 +71,15 @@ def preflight(binary, root, role):
     bad = deepcopy(role)
     bad["host"].update(assetId="gateway", certificate="gateway.pem", privateKey="gateway-key.pem")
     verify(bad, False, "server-only leaf")
+    subprocess.run(["openssl", "pkey", "-in", "instance.key", "-aes256", "-passout", "stdin", "-out", "locked.key"],
+                   cwd=root, input=secrets.token_hex(25).encode() + b"\n", capture_output=True, check=True, timeout=5)
+    locked = deepcopy(role)
+    locked["host"]["privateKey"] = "locked.key"
+    verify(locked, False, "encrypted key without interactive input")
     verify({"gateway": role["gateway"]}, False, "legacy gateway-only role")
     verify({**role, "box": {}}, False, "mixed role")
     verify(role, True, "restored role")
-    print(f"Role preflight passed: 2 valid, {len(failures) + 3} rejected, no journal writes")
+    print(f"Role preflight passed: 2 valid, {len(failures) + 4} rejected, no journal writes")
 
 
 def enroll(root, binary):
@@ -149,6 +154,15 @@ def greeting(client, last, frames):
 
 def registration(root, binary, listener, server, frames):
     """A stale reference must not start telemetry, and a rejected registration must reconnect."""
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        greeting(client, None, frames)
+        client.sendall(b"\x82\x01\x00")
+        require(client.recv(1) == b"", "binary frame not rejected")
+    with peer(root, binary), server.wrap_socket(incoming(listener), server_side=True) as client:
+        greeting(client, None, frames)
+        send(client, command("prepare", new_id()))
+        require(client.recv(1) == b"", "command before registration")
+    require(checkpoint(root)["prepareCount"] == 0, "premature effect")
     with peer(root, binary):
         with server.wrap_socket(incoming(listener), server_side=True) as client:
             hello = greeting(client, None, frames)
@@ -170,7 +184,8 @@ def registration(root, binary, listener, server, frames):
                 if minimum < 1:
                     client.sendall(b"\x88\x02\x03\xe9")
                     require(client.recv(2)[0] == 0x88, "close 1001 not handled")
-    print("Registration passed: unchanged retry, stale reference ignored, refusal, close 1001, increasing backoff")
+    print("Registration passed: binary and early commands rejected, unchanged retry, stale reference ignored,"
+          " refusal, close 1001, increasing backoff")
 
 
 def command(kind, session=None, age=0):
@@ -217,6 +232,10 @@ class Wire:
         require(self.next("event")["kind"] == ("SELF_CHECK_PASSED" if passed else "SELF_CHECK_FAILED"),
                 "unexpected self-check")
 
+    def fresh(self, at):
+        """Model the gateway's default freshness rule from received health, independently of pings."""
+        return bool(self.health) and 0 <= at - self.health[-1] < 15
+
     def submit(self, request, failure=None, copies=1):
         """Check that the receipt precedes the result, including a fresh envelope for a duplicate."""
         start = time.monotonic()
@@ -238,9 +257,8 @@ class Wire:
 
 def checkpoint(root):
     """Inspect only the finite simulator state, never a secret or the media store."""
-    with sqlite3.connect((root / "v1-simulator.db").as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect((root / "v1-simulator.db").as_uri() + "?mode=ro", uri=True)) as db:
         state = json.loads(db.execute("SELECT state FROM host").fetchone()[0])
-    db.close()
     return state
 
 
@@ -274,6 +292,8 @@ def lifecycle(root, binary, listener, server, frames):
         marker.touch()
         wire.verdict(False)
         count, beats = len(wire.health), len(wire.pings)
+        require(wire.fresh(wire.health[-1] + 14.999) and not wire.fresh(wire.health[-1] + 15),
+                "health deadline boundary")
         paused = time.monotonic()
         while time.monotonic() - paused < 15.05:
             wire.next("ping")
@@ -283,9 +303,11 @@ def lifecycle(root, binary, listener, server, frames):
               f" ping intervals {min(intervals):.2f} to {max(intervals):.2f} s")
         require(len(wire.pings) - beats >= 14 and all(0.90 < elapsed < 1.65 for elapsed in intervals),
                 "independent ping cadence")
+        require(not wire.fresh(time.monotonic()), "stale health after continuous pings")
         marker.unlink()
         wire.verdict(True)
-        require(len(wire.health) > count, "missing resumed health")
+        require(len(wire.health) > count and wire.fresh(time.monotonic()), "missing resumed health")
+    # The Windows process owns the SQLite writer exclusively until it has stopped.
     active = checkpoint(root)
     require(active["phase"] == "prepared" and active["session"] == session and active["prepareCount"] == 1,
             "lost or duplicated active session")
@@ -425,7 +447,15 @@ def reject_reuse(root, binary, role):
         (root / "role.json").write_text(json.dumps({**role, "rootCertificate": other.name + "/gateway-ca.pem"}))
         rejected()
     (root / "role.json").write_text(json.dumps(role))
-    print("Rejected 7 enrollment changes or mixed stores")
+    key = root / "v1-simulator.key"
+    backup = key.rename(root / "paused.key")
+    try:
+        rejected()
+        key.write_bytes(secrets.token_bytes(32))
+        rejected()
+    finally:
+        backup.replace(key)
+    print("Rejected 9 enrollment changes, missing or incorrect journal authentication and mixed stores")
 
 
 def main():

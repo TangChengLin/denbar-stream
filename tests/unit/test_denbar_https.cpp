@@ -110,6 +110,7 @@ protected:
   }
 };
 
+/** @brief Each interleaved TLS request resolves its own paired client. */
 TEST_F(DenbarHttps, InterleavedHandshakesRetainTheirOwnTrustedClientIdentity) {
   auto a = connect("client-a");
   auto b = connect("client-b");
@@ -117,6 +118,7 @@ TEST_F(DenbarHttps, InterleavedHandshakesRetainTheirOwnTrustedClientIdentity) {
   EXPECT_TRUE(request(*b).ends_with("client-b"));
 }
 
+/** @brief Recheck current authorization after the handshake and before routing. */
 TEST_F(DenbarHttps, DisableOrUnpairAfterHandshakeRejectsTheDelayedRequest) {
   auto disabled = connect("disabled");
   ASSERT_TRUE(nvhttp::set_client_enabled(clients.back(), false));
@@ -140,6 +142,19 @@ TEST_F(DenbarHttps, RevokedHandshakeCannotResumeWhileAnotherClientIsAdmitted) {
   EXPECT_TRUE(request(*current).ends_with("current-lease"));
 }
 
+/** @brief Revoking a handshaken client also blocks a delayed launch, without consuming the next lease. */
+TEST_F(DenbarHttps, RevokedHandshakeCannotLaunchDesktopUnderTheNextIdentity) {
+  auto old = connect("previous-desktop");
+  const auto uuid = clients.back();
+  auto current = connect("next-desktop");
+  ASSERT_TRUE(nvhttp::unpair_client(uuid));
+  const auto target = "/launch?appid=7608024&corever=1&localAudioPlayMode=0&rikey=" + util::hex_vec(crypto::rand(16), true) + "&rikeyid=1";
+  EXPECT_NE(request(*old, target).find("status_code=\"401\""), std::string::npos);
+  EXPECT_EQ(denbar::session_gate().state(), denbar::admission_state_e::idle);
+  EXPECT_TRUE(request(*current).ends_with("next-desktop"));
+}
+
+/** @brief Configuration changes exclude concurrent launch and cancellation requests. */
 TEST_F(DenbarHttps, RealLaunchAndCancelRespectTheSharedConfigurationGate) {
   auto &gate = denbar::session_gate();
   const auto token = gate.begin_config_update();
@@ -154,6 +169,7 @@ TEST_F(DenbarHttps, RealLaunchAndCancelRespectTheSharedConfigurationGate) {
   EXPECT_EQ(gate.state(), denbar::admission_state_e::configuring);
 }
 
+/** @brief Enforce client quit policy and release the pending handshake on allowed cancellation. */
 TEST_F(DenbarHttps, ClientQuitHonorsTheRunningAppPolicyAndClearsTheMediaHandshake) {
   const auto apps_file = directory / "apps.json";
   std::ofstream(apps_file) << R"({"env":{},"apps":[{"name":"Cloud","allow-client-quit":false},{"name":"Desktop"}]})";
@@ -202,6 +218,7 @@ TEST_F(DenbarHttps, ClientQuitHonorsTheRunningAppPolicyAndClearsTheMediaHandshak
   }
 }
 
+/** @brief Require a role-compatible registered application on both admission paths. */
 TEST_F(DenbarHttps, RegisteredEntryIsRequiredForCloudLaunchAndResume) {
   const auto original_stream = config::stream;
   auto previous = std::move(proc::proc);
@@ -287,6 +304,7 @@ TEST_F(DenbarHttps, RegisteredEntryIsRequiredForCloudLaunchAndResume) {
   EXPECT_NE(request(*custom_launch, launch + "1811640719").find("status_code=\"409\""), std::string::npos);
 }
 
+/** @brief Allow the experimental media tuple to reach the held configuration gate. */
 TEST_F(DenbarHttps, Experimental1440p560LaunchPassesMediaValidationBeforeTheConfigurationGate) {
   auto &gate = denbar::session_gate();
   const auto profile_path = directory / "denbar-profiles.json";

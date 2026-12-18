@@ -473,6 +473,12 @@ namespace nvhttp {
    */
   namespace test_support {
     /**
+     * @brief Exercise loopback launch admission without reconfiguring a real display or probing hardware.
+     * @param enabled True only during a synthetic desktop fixture.
+     */
+    void use_synthetic_display(bool enabled);
+
+    /**
      * @brief Create the production HTTPS server and expose its callback lifetime guard.
      *
      * @param certificate_file Path to the server certificate PEM file.

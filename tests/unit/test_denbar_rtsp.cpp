@@ -146,11 +146,39 @@ protected:
   }
 };
 
+/** @brief Release the reservation when a valid media request lacks encryption. */
 TEST_F(DenbarRtsp, ValidMoonlightBudgetReachesEncryptionCheckAndReleasesFailedHandshake) {
   EXPECT_TRUE(announce().starts_with("RTSP/1.0 403"));
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
 }
 
+/** @brief Check the J1 target and mandatory encryption without treating negotiation as an encoder measurement. */
+TEST_F(DenbarRtsp, DesktopHevcBudgetWithEncryptedAudioAndVideoReachesAllocationOnly) {
+  const auto host = std::make_shared<denbar::host_runtime>(std::filesystem::path {}, gate, [] {
+  });
+  const auto previous = denbar::get_host_runtime();
+  const auto restore = util::fail_guard([&] {
+    denbar::set_host_runtime(previous);
+  });
+  denbar::set_host_runtime(host);
+  session.run_id = host->begin_run();
+  unsigned stage_seen = 0;
+  stream::session::set_start_failure_hook([&](unsigned stage) {
+    stage_seen = stage;
+    throw std::runtime_error("stop before input and hardware");
+  });
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(launch));
+  EXPECT_TRUE(announce("16000", "20000", "a=x-ss-general.encryptionEnabled:7\r\n", true).starts_with("RTSP/1.0 500"));
+  EXPECT_EQ(stage_seen, 1u);
+  const auto record = nlohmann::json::parse(host->diagnostics_json());
+  EXPECT_EQ(record.at("runId"), session.run_id);
+  EXPECT_EQ(record.at("requestedMedia"), (nlohmann::json {{"codec", "hevc"}, {"width", 1920}, {"height", 1080}, {"targetFps", 60}, {"bitrateKbps", 20000}}));
+  EXPECT_TRUE(record.at("encoderConfiguration").is_null());
+  EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
+  EXPECT_TRUE(rtsp_stream::observations().empty());
+}
+
+/** @brief Honor a registered 4K high-refresh tuple during negotiation. */
 TEST_F(DenbarRtsp, Enabled4K300FpsModeReachesEncryptionCheck) {
   auto profile = std::make_shared<denbar::profile_t>(*session.profile);
   profile->allowed_modes.front().width = 3840;
@@ -166,6 +194,7 @@ TEST_F(DenbarRtsp, Enabled4K300FpsModeReachesEncryptionCheck) {
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
 }
 
+/** @brief Record the negotiated high-refresh mode independently of encoder creation. */
 TEST_F(DenbarRtsp, Parsed1440p560AnnounceRecordsNegotiationBeforeAllocation) {
   const auto profile = high_refresh_profile(560);
   ASSERT_TRUE(profile) << profile.error();
@@ -191,6 +220,7 @@ TEST_F(DenbarRtsp, Parsed1440p560AnnounceRecordsNegotiationBeforeAllocation) {
   EXPECT_TRUE(diagnostics["stageTiming"]["encoderCreatedUs"].is_null());
 }
 
+/** @brief Reject out-of-profile refresh rates before recording a negotiated run. */
 TEST_F(DenbarRtsp, RejectsHighRefreshRequestsAboveTheParsedProfileBeforeNegotiation) {
   const auto host = std::make_shared<denbar::host_runtime>(std::filesystem::path {}, gate, []() {
   });
@@ -224,24 +254,29 @@ TEST_F(DenbarRtsp, RejectsHighRefreshRequestsAboveTheParsedProfileBeforeNegotiat
   }
 }
 
+/** @brief Validate the maximum video budget independently of the configured budget. */
 TEST_F(DenbarRtsp, OversizedMaximumCannotHideBehindSmallConfiguredBudget) {
   EXPECT_TRUE(announce("100000", "1000").starts_with("RTSP/1.0 400"));
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
 }
 
+/** @brief Check the requested budget before reducing it for transport overhead. */
 TEST_F(DenbarRtsp, ConfiguredBudgetIsValidatedBeforeFecDeductions) {
   EXPECT_TRUE(announce("16000", "24000").starts_with("RTSP/1.0 400"));
   EXPECT_EQ(gate.state(), denbar::admission_state_e::idle);
 }
 
+/** @brief Reject duplicate SDP media attributes before allocating a transport. */
 TEST_F(DenbarRtsp, DuplicateMediaFieldIsRejectedBeforeAllocation) {
   EXPECT_TRUE(announce("16000", "20000", "a=x-nv-video[0].maxFPS:240\r\n").starts_with("RTSP/1.0 400"));
 }
 
+/** @brief Require complete decimal bitrate fields. */
 TEST_F(DenbarRtsp, MalformedBudgetIsNotParsedAsAValidNumericPrefix) {
   EXPECT_TRUE(announce("16000junk", "20000").starts_with("RTSP/1.0 400"));
 }
 
+/** @brief Validate packet and channel limits even for a supported video mode. */
 TEST_F(DenbarRtsp, PacketAndAudioSizesCannotBypassTheValidatedMediaTuple) {
   EXPECT_TRUE(announce("16000", "20000", "", false, [](auto &body) {
                 const auto position = body.find("packetSize:1392");
@@ -251,6 +286,7 @@ TEST_F(DenbarRtsp, PacketAndAudioSizesCannotBypassTheValidatedMediaTuple) {
   EXPECT_TRUE(announce("16000", "20000", "a=x-nv-aqos.packetDuration:2147483647\r\n").starts_with("RTSP/1.0 400"));
 }
 
+/** @brief Ensure a later rejected request preserves the current transport. */
 TEST_F(DenbarRtsp, RejectedRepeatedAnnounceNeverReleasesAnActiveTransport) {
   ASSERT_TRUE(session.admission->activate());
   EXPECT_TRUE(announce("100000", "1000").starts_with("RTSP/1.0 400"));
@@ -307,6 +343,7 @@ TEST_F(DenbarRtsp, ActivatedStartFailureClearsTheRealPendingQueueBeforeRetry) {
   rtsp_stream::launch_session_clear(next->id);
 }
 
+/** @brief Limit timer expiry to the reservation which armed the timer. */
 TEST_F(DenbarRtsp, ActualTimerExpiryAllowsRetryAndCanceledCallbacksCannotExpireTheNewOwner) {
   const auto previous_timeout = config::stream.ping_timeout;
   auto restore = util::fail_guard([&] {
@@ -338,6 +375,7 @@ TEST_F(DenbarRtsp, ActualTimerExpiryAllowsRetryAndCanceledCallbacksCannotExpireT
   EXPECT_TRUE(session.admission->is_reserved());
 }
 
+/** @brief Use the pending certificate identity to scope revocation. */
 TEST_F(DenbarRtsp, TargetedRevocationClearsOnlyItsOwnPendingTransport) {
   session.client_cert = "client-a-certificate";
   ASSERT_TRUE(rtsp_stream::launch_session_raise(launch));
@@ -350,6 +388,7 @@ TEST_F(DenbarRtsp, TargetedRevocationClearsOnlyItsOwnPendingTransport) {
   EXPECT_TRUE(rtsp_stream::launch_session_raise(launch));
 }
 
+/** @brief Release partially started workers and bound sockets on startup failure. */
 TEST_F(DenbarRtsp, PartialWorkersAndPortConflictReleaseActualResourcesBeforeRetry) {
   const auto old_port = config::sunshine.port;
   auto restore = util::fail_guard([&] {

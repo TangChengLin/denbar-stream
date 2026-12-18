@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -32,6 +33,7 @@
 #include "denbar/media_observation.h"
 #include "denbar/profile_store.h"
 #include "denbar/protocol.h"
+#include "denbar/ulid.h"
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
@@ -223,7 +225,7 @@ namespace nvhttp {
     bool enabled = true;  ///< Whether this persisted client entry may connect.
     std::optional<std::string> entry_type;  ///< Persisted entry token, absent for manual pairings. Malformed values block authorization.
     std::optional<std::string> direct_origin;  ///< Local grant provenance: "paired" restores legacy trust, "imported" removes newly provisioned trust.
-    bool revoke_pending = false;  ///< Fail closed in memory if persisting a direct revocation fails; keep the original state for a retry.
+    bool revoke_pending = false;  ///< Retain a frozen UUID for targeted removal without permitting reactivation.
   };
 
   /**
@@ -245,6 +247,15 @@ namespace nvhttp {
       return record.entry_type == "desktop" && (*record.direct_origin == "paired" || *record.direct_origin == "imported");
     }
     return !record.entry_type || *record.entry_type == "game" || *record.entry_type == "desktop";
+  }
+
+  /**
+   * @brief Distinguish host-named Java leases from manual, direct and legacy pairings.
+   * @param record A media trust record whose role, if present, was assigned by the host.
+   * @return True only for role-scoped Java sessions with no direct access grant.
+   */
+  bool instance_client(const named_cert_t &record) {
+    return record.entry_type && !record.direct_origin && denbar::is_ulid(record.name);
   }
 
   /**
@@ -637,6 +648,9 @@ namespace nvhttp {
         if (!valid_client_entry(named_cert)) {
           named_cert.enabled = false;
         }
+        // A new media process cannot inherit the old process's live window or grant.
+        // Keep the original UUID in the list so the controller can finish durable removal.
+        named_cert.revoke_pending = instance_client(named_cert);
         client.named_devices.emplace_back(named_cert);
       }
     }
@@ -1030,6 +1044,18 @@ namespace nvhttp {
     std::lock_guard lock {map_id_sess_mutex()};
     if (!pairing_window || (session_id && pairing_window->session_id != *session_id)) {
       return false;
+    }
+    if (pairing_window->status == "paired") {
+      // Deny new launches even if the controller dies between DELETE and unpair.
+      // This never erases the durable record or certifies that cleanup is complete.
+      std::lock_guard auth_lock {client_auth_mutex()};
+      for (auto &client : client_root.named_devices) {
+        if (client.uuid == pairing_window->client_uuid && client.name == pairing_window->session_id && instance_client(client)) {
+          client.revoke_pending = true;
+          rebuild_client_cert_chain();
+          break;
+        }
+      }
     }
     abort_window_handshake();
     pairing_window->clear_pin();
@@ -1975,6 +2001,18 @@ namespace nvhttp {
   namespace {
     std::string application_owner;  ///< Session name captured at launch while the lifecycle mutex is held.
     std::string media_digest;  ///< DER digest of the certificate loaded by this media process.
+#ifdef SUNSHINE_TESTS
+    std::atomic_bool synthetic_display {};  ///< Only tests may replace display setup and the hardware encoder probe.
+#endif
+
+    /** @brief Prepare a physical display only for the first real session. */
+    bool prepare_display(bool first_session) {
+#ifdef SUNSHINE_TESTS
+      return first_session && !synthetic_display.load();
+#else
+      return first_session;
+#endif
+    }
 
 #ifdef _WIN32
     /**
@@ -2289,7 +2327,7 @@ namespace nvhttp {
     });
     host_audio = requested_audio;
 
-    if (rtsp_stream::session_count() == 0) {
+    if (prepare_display(rtsp_stream::session_count() == 0)) {
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
 
@@ -2443,7 +2481,7 @@ namespace nvhttp {
     });
     host_audio = requested_audio;
 
-    if (no_active_sessions) {
+    if (prepare_display(no_active_sessions)) {
       revert_display_configuration = true;
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
@@ -2797,6 +2835,7 @@ namespace nvhttp {
       if (client.uuid == uuid) {
         disabled_cert = client.cert;
         client.enabled = false;
+        client.revoke_pending = true;
         found = true;
       }
     }
@@ -2889,6 +2928,10 @@ namespace nvhttp {
 
 #ifdef SUNSHINE_TESTS
   namespace test_support {
+    void use_synthetic_display(bool enabled) {
+      synthetic_display.store(enabled);
+    }
+
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,

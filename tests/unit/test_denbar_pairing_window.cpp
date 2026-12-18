@@ -48,8 +48,8 @@
 
 namespace {
   using namespace std::chrono_literals;
-  using tcp = boost::asio::ip::tcp;
-  using json = nlohmann::json;
+  using tcp = boost::asio::ip::tcp;  ///< Ephemeral loopback listeners and the synthetic RTSP client.
+  using json = nlohmann::json;  ///< Typed management requests and observations.
   constexpr auto window_path = "/api/denbar/pairing-window";  ///< Instance adapter's local pairing endpoint.
   constexpr auto direct_path = "/api/denbar/direct-desktop";  ///< Local operator's direct desktop enrollment endpoint.
 
@@ -68,8 +68,8 @@ namespace {
   }
 
   /**
-   * @brief Find an ephemeral base whose two production HTTPS port offsets are also free on loopback.
-   * @return Base for the three fixture listeners.
+   * @brief Find an ephemeral base whose HTTPS and RTSP port offsets are also free on loopback.
+   * @return Base for the four fixture listeners.
    */
   unsigned short available_base_port() {
     const auto loopback = boost::asio::ip::address_v4::loopback();
@@ -78,11 +78,12 @@ namespace {
       try {
         tcp::acceptor http(io, {loopback, 0});
         const auto base = http.local_endpoint().port();
-        if (base <= 1024 - nvhttp::PORT_HTTPS || base >= 65535) {
+        if (base <= 1024 - nvhttp::PORT_HTTPS || base > 65535 - rtsp_stream::RTSP_SETUP_PORT) {
           continue;
         }
         tcp::acceptor https(io, {loopback, static_cast<unsigned short>(base + nvhttp::PORT_HTTPS)});
         tcp::acceptor management(io, {loopback, static_cast<unsigned short>(base + confighttp::PORT_HTTPS)});
+        tcp::acceptor rtsp(io, {loopback, static_cast<unsigned short>(base + rtsp_stream::RTSP_SETUP_PORT)});
         return base;
       } catch (const boost::system::system_error &e) {
         // Windows also reports WSAEACCES for offsets inside excluded port ranges.
@@ -444,6 +445,58 @@ namespace {
   };
 
 #ifdef _WIN32
+  /**
+   * @brief Send an authenticated DESCRIBE to the actual pending launch and verify its encrypted response.
+   * @param secret Per-launch random material known only to the synthetic client and the media fixture.
+   * @param url Same-host encrypted RTSP address returned by the launch handler.
+   */
+  void describe_encrypted_desktop(const std::string &secret, const std::string &url) {
+    using header_t = rtsp_stream::encrypted_rtsp_header_t;
+    const auto port = net::map_port(rtsp_stream::RTSP_SETUP_PORT);
+    ASSERT_EQ(url, std::format("rtspenc://127.0.0.1:{}", port));
+    const auto request = "DESCRIBE " + url + " RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n";
+    const crypto::aes_t key(secret.begin(), secret.end());
+    crypto::cipher::gcm_t cipher(key, false);
+    crypto::aes_t iv(12);
+    iv[0] = 1;
+    iv[10] = 'C';
+    iv[11] = 'R';
+    header_t sent {util::endian::big<std::uint32_t>(header_t::ENCRYPTED_MESSAGE_TYPE_BIT | request.size()), util::endian::big<std::uint32_t>(1), {}};
+    std::vector<std::uint8_t> payload(request.size());
+    ASSERT_EQ(cipher.encrypt(request, sent.tag.data(), payload.data(), &iv), static_cast<int>(payload.size()));
+    tcp::iostream peer;
+    peer.expires_after(5s);
+    const auto until = std::chrono::steady_clock::now() + 5s;
+    do {
+      peer.clear();
+      peer.connect("127.0.0.1", std::to_string(port));
+      if (peer) {
+        break;
+      }
+      std::this_thread::sleep_for(10ms);
+    } while (std::chrono::steady_clock::now() < until);
+    ASSERT_TRUE(peer);
+    peer.write(reinterpret_cast<const char *>(&sent), sizeof(sent));
+    peer.write(reinterpret_cast<const char *>(payload.data()), payload.size());
+    peer.flush();
+    header_t received {};
+    ASSERT_TRUE(peer.read(reinterpret_cast<char *>(&received), sizeof(received)));
+    ASSERT_TRUE(received.is_encrypted());
+    ASSERT_EQ(util::endian::big<std::uint32_t>(received.sequenceNumber), 1u);
+    ASSERT_LT(received.payload_length(), 65536u);
+    std::string ciphertext(received.tag.begin(), received.tag.end());
+    ciphertext.resize(received.tag.size() + received.payload_length());
+    ASSERT_TRUE(peer.read(ciphertext.data() + received.tag.size(), received.payload_length()));
+    iv[10] = 'H';
+    std::vector<std::uint8_t> plaintext;
+    ASSERT_EQ(cipher.decrypt(ciphertext, plaintext, &iv), 0);
+    const std::string response(plaintext.begin(), plaintext.end());
+    EXPECT_TRUE(response.starts_with("RTSP/1.0 200"));
+    // Bit 0 is control v2, bit 1 video and bit 2 audio.
+    EXPECT_TRUE(response.contains("a=x-ss-general.encryptionSupported:7\n"));
+    EXPECT_TRUE(response.contains("a=x-ss-general.encryptionRequested:7\n"));
+  }
+
   /** @brief Send the very same preparation through the journal and real management sockets before and after restart. */
   TEST_F(DenbarPairingWindowWire, InstanceReplayAcrossRestartOpensOneRealWindowThenDeniesOldClient) {
     using namespace denbar::instance;
@@ -460,18 +513,35 @@ namespace {
     std::ifstream input(config::nvhttp.cert);
     const std::string pem {std::istreambuf_iterator<char>(input), {}};
     const auto transport = test_loopback(::fingerprint(pem), config::sunshine.username, password, net::map_port(confighttp::PORT_HTTPS));
-    int posts {}, deletes {}, unpairs {}, receipts {}, opened {}, authorized {}, refusals {};
+    const auto pin = "0" + crypto::rand_alphabet(3, "0123456789");
+    const auto session_id_ulid = new_id();
+    std::string paired_uuid;
+    int posts {}, deletes {}, unpairs {}, closes {}, receipts {}, opened {}, authorized {}, refusals {}, reviews {};
     local_media_client_t media([&](const auto &method, const auto &target, const json &body, const auto &token) {
       if (method == "POST" && target == window_path) {
         ++posts;
-        EXPECT_TRUE(body.size() == 5 && body.at("address") == "192.0.2.2" && body.at("entryType") == "desktop");
+        const json expected {{"sessionId", session_id_ulid}, {"address", "192.0.2.2"}, {"pin", pin}, {"ttlSeconds", 60}, {"entryType", "desktop"}};
+        EXPECT_TRUE(body == expected);
+        EXPECT_FALSE(token.empty());
+        EXPECT_EQ(receipts, 1);
         // Translate the simulated LAN only at the test socket boundary. Production rejects loopback sources.
         auto local = body;
         local["address"] = "127.0.0.1";
         return transport(method, target, local, token);
       }
-      deletes += method == "DELETE" && target == window_path;
-      unpairs += method == "POST" && target == "/api/clients/unpair";
+      if (method == "DELETE" && target == window_path) {
+        ++deletes;
+        EXPECT_TRUE(body.size() == 1 && body.at("sessionId") == session_id_ulid);
+        EXPECT_EQ(authorized, 1);
+      } else if (method == "POST" && target == "/api/clients/unpair") {
+        ++unpairs;
+        EXPECT_TRUE(body.size() == 1 && body.at("uuid") == paired_uuid);
+        EXPECT_EQ(deletes, 1);
+      } else if (method == "POST" && target == "/api/apps/close") {
+        ++closes;
+        EXPECT_TRUE(body.is_null());
+        EXPECT_EQ(refusals, 1);
+      }
       return transport(method, target, body, token);
     });
     const auto idle = media.observe();
@@ -482,11 +552,23 @@ namespace {
     host.http_port = net::map_port(nvhttp::PORT_HTTP);
     host.https_port = net::map_port(nvhttp::PORT_HTTPS);
     ASSERT_EQ(idle.at("mediaSha256"), host.certificate);
-    const context_t ctx {new_id(), new_id(), new_id(), host.boot, host.asset, host.host, host.tester, host.source, ::fingerprint(box.x509), "LAB_DESKTOP", "desktop", "7608024", host.desktop, utc_ms() + 120000, 60};
+    SimpleWeb::Client<SimpleWeb::HTTP> discovery(destination(nvhttp::PORT_HTTP));
+    discovery.config.timeout = 5;
+    const auto info = parse_root(discovery.request("GET", "/serverinfo")->content.string());
+    ASSERT_EQ(info.get<int>("<xmlattr>.status_code"), 200);
+    EXPECT_EQ(info.get<std::string>("uniqueid"), host.host);
+    EXPECT_EQ(info.get<std::string>("LocalIP"), "127.0.0.1");
+    EXPECT_EQ(info.get<unsigned>("ExternalPort"), host.http_port);
+    EXPECT_EQ(info.get<unsigned>("HttpsPort"), host.https_port);
+    EXPECT_EQ(info.get<int>("PairStatus"), 0);
+    const auto started = utc_ms();
+    const context_t ctx {new_id(), session_id_ulid, new_id(), host.boot, host.asset, host.host, host.tester, host.source, ::fingerprint(box.x509), "LAB_DESKTOP", "desktop", "7608024", host.desktop, started + 120000, 60};
     auto cleanup = util::fail_guard([&] {
+      nvhttp::test_support::use_synthetic_display(false);
+      rtsp_stream::terminate_sessions_by_cert(box.x509);
+      proc::proc.terminate();
       nvhttp::close_pairing_window(ctx.session);
     });
-    const auto pin = "0" + crypto::rand_alphabet(3, "0123456789");
     auto command = envelope("cmd.prepare", {{"commandId", ctx.command}, {"sessionId", ctx.session}, {"gameId", ctx.game}, {"pin", pin}});
     const auto key = crypto::rand(32);
     const auto ledger = directory / "instance.db";
@@ -505,9 +587,13 @@ namespace {
       if (phase == "window_open") {
         ++opened;
         EXPECT_EQ(receipts, 1);
+        EXPECT_LE(started + 60000, owner.deadline);
+        EXPECT_LE(owner.deadline, utc_ms() + 60000);
+        EXPECT_LE(owner.deadline, ctx.expires);
         return owner.uuid.empty() && media.window(owner.session).body.at("status") == "waiting";
       }
       ++authorized;
+      paired_uuid = owner.uuid;
       return phase == "authorized" && !owner.uuid.empty() && media.window(owner.session).body.at("clientUuid") == owner.uuid;
     };
     lab.event = [](const json &) {
@@ -516,13 +602,18 @@ namespace {
     lab.save_required = [](const binding_t &) {
       return false;
     };
-    lab.denied = [&](const binding_t &) {
+    lab.denied = [&](const binding_t &owner) {
       ++refusals;
+      EXPECT_EQ(owner.uuid, paired_uuid);
+      EXPECT_EQ(unpairs, 1);
       nvhttp::test_support::reset_client_state();
       nvhttp::test_support::reload_client_state();
-      return box_request("/applist").get<int>("<xmlattr>.status_code") == 401;
+      return media.clients().empty() && box_request("/applist").get<int>("<xmlattr>.status_code") == 401 &&
+             box_request("/serverinfo?uniqueid=fixture-box").get<int>("<xmlattr>.status_code") == 401;
     };
-    lab.cleanup = [](const binding_t &, const cleanup_t &proof) {
+    lab.manual_review = [&](const binding_t &, const cleanup_t &proof) {
+      ++reviews;
+      EXPECT_EQ(closes, 1);
       return proof.complete();
     };
     const auto deliver = [&](command_journal_t &journal, lease_t &lease, const json &raw) {
@@ -541,6 +632,8 @@ namespace {
         return host;
       });
       ASSERT_TRUE(deliver(journal, lease, command));
+      EXPECT_EQ(opened, 1);
+      EXPECT_EQ(authorized, 0);
       command["id"] = new_id();
       ASSERT_TRUE(deliver(journal, lease, command));
     }
@@ -559,18 +652,56 @@ namespace {
     ASSERT_TRUE(lease.poll());
     ASSERT_TRUE(lease.poll());
     ASSERT_EQ(authorized, 1);
+    const auto paired_info = box_request("/serverinfo?uniqueid=fixture-box");
+    EXPECT_EQ(paired_info.get<std::string>("uniqueid"), host.host);
+    EXPECT_EQ(paired_info.get<int>("PairStatus"), 1);
     const auto apps = box_request("/applist");
+    EXPECT_EQ(apps.get<int>("<xmlattr>.status_code"), 200);
     EXPECT_EQ(apps.count("App"), 1u);
     EXPECT_EQ(apps.get<std::string>("App.ID"), "7608024");
+    // Use the real launch route and RTSP admission without changing displays or driving the machine's encoder.
+    nvhttp::test_support::use_synthetic_display(true);
+    const auto secret = crypto::rand(16);
+    const auto args = "?uniqueid=fixture-box&mode=1920x1080x60&localAudioPlayMode=0&rikey=" + util::hex_vec(secret, true) + "&rikeyid=1&appid=";
+    EXPECT_EQ(box_request("/launch" + args + "1811640719&corever=1").get<int>("<xmlattr>.status_code"), 404);
+    EXPECT_EQ(box_request("/launch" + args + "7608024").get<int>("<xmlattr>.status_code"), 403);
+    const auto launch = box_request("/launch" + args + "7608024&corever=1");
+    ASSERT_EQ(launch.get<int>("<xmlattr>.status_code"), 200);
+    EXPECT_EQ(launch.get<int>("gamesession"), 1);
+    // Restart the test io_context after any earlier timer fixture. This pending launch owns a live timer.
+    rtsp_stream::poll_pending_callbacks();
+    std::jthread rtsp(rtsp_stream::start);
+    auto stop_listener = util::fail_guard([&] {
+      mail::man->event<bool>(mail::shutdown)->raise(true);
+      rtsp.join();
+      rtsp_stream::poll_pending_callbacks();
+    });
+    ASSERT_NO_FATAL_FAILURE(describe_encrypted_desktop(secret, launch.get<std::string>("sessionUrl0")));
+    const auto pending = media.observe();
+    EXPECT_EQ(pending.at("appId"), ctx.app);
+    EXPECT_EQ(pending.at("appOwner"), ctx.session);
+    EXPECT_EQ(pending.at("idle"), false);
+    EXPECT_EQ(pending.at("connected"), false);
+    ASSERT_TRUE(lease.poll());
     const auto recycle = envelope("cmd.recycle", {{"commandId", new_id()}, {"sessionId", ctx.session}});
     ASSERT_TRUE(deliver(journal, lease, recycle));
     EXPECT_TRUE(deliver(journal, lease, recycle));
     EXPECT_EQ(deletes, 1);
     EXPECT_EQ(unpairs, 1);
     EXPECT_EQ(refusals, 1);
+    EXPECT_EQ(reviews, 1);
+    EXPECT_EQ(closes, 1);
+    EXPECT_EQ(receipts, 5);
     EXPECT_EQ(posts, 1);
     EXPECT_TRUE(media.clients().empty());
-    EXPECT_TRUE(lease.recheck(ctx.session, ctx.lease, host.boot, host.tester));
+    const auto after = media.observe();
+    EXPECT_EQ(after.at("appId"), "0");
+    EXPECT_EQ(after.at("streams"), 0);
+    EXPECT_EQ(after.at("idle"), true);
+    EXPECT_EQ(after.at("inputsIdle"), true);
+    EXPECT_EQ(after.at("pairingIdle"), true);
+    EXPECT_FALSE(lease.recheck(ctx.session, ctx.lease, host.boot, host.tester));
+    EXPECT_FALSE(lease.available());
   }
 
   /** @brief Drive real mTLS pairing and targeted revocation through the instance's pinned adapter. */
@@ -619,6 +750,16 @@ namespace {
     EXPECT_EQ(media.close(id).status, 200);
     EXPECT_EQ(media.close(id).status, 404);
     ASSERT_EQ(media.clients().size(), 1u);
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
+    // A media restart between DELETE and durable unpair must preserve the UUID only for reconciliation.
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    const auto retained = media.clients();
+    ASSERT_EQ(retained.size(), 1u);
+    EXPECT_EQ(retained.front().at("uuid"), uuid);
+    EXPECT_EQ(retained.front().at("enabled"), false);
+    EXPECT_FALSE(nvhttp::set_client_enabled(uuid, true));
+    EXPECT_EQ(box_request("/applist").get<int>("<xmlattr>.status_code"), 401);
     ASSERT_TRUE(media.unpair(uuid));
     EXPECT_TRUE(media.clients().empty());
     const auto cleared = media.observe();
@@ -1080,6 +1221,9 @@ namespace {
     ASSERT_EQ(disabled.size(), 1u);
     EXPECT_EQ(disabled.at(0).at("uuid"), uuid);
     EXPECT_EQ(disabled.at(0).at("enabled"), false);
+    // An overlapping enable request must not resurrect an incompletely revoked UUID.
+    EXPECT_FALSE(nvhttp::set_client_enabled(uuid, true));
+    EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(box.x509));
 
     std::ofstream(config::nvhttp.file_state) << persisted;
 #ifdef _WIN32

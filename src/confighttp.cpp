@@ -1702,6 +1702,8 @@ namespace confighttp {
         return;
       }
       if (request->method == "DELETE") {
+        // Serialize freezing the original session with launch/resume admission.
+        std::lock_guard lifecycle(denbar::session_lifecycle_mutex());
         if (body.size() != 1) {
           bad_request(response, "expected only sessionId");
         } else if (!nvhttp::close_pairing_window(id)) {

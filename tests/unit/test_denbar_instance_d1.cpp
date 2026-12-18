@@ -14,7 +14,9 @@
   #include <algorithm>
   #include <cstdlib>
   #include <iostream>
+  #include <memory>
   #include <set>
+  #include <stdexcept>
   #include <utility>
 
   // local includes
@@ -240,6 +242,54 @@ namespace {
     EXPECT_EQ(deliver(recycle).at("success"), false);
     EXPECT_EQ(closes, 0);
     EXPECT_FALSE(lease->apply(update(desktop_action_e::closed)));
+  }
+
+  /** @brief A host probe failure must not precede the admission fence or resurrect the grant on restart. */
+  TEST_F(DenbarD1, FencesBeforeInspectingTheHostAndPersistsWithdrawalIntent) {
+    stream();
+    const auto revoke = update(desktop_action_e::revoke);
+    lease = std::make_unique<lease_t>(*journal, media, lab, [&]() -> host_t {
+      EXPECT_TRUE(frozen);
+      EXPECT_TRUE(journal->checkpoint().value("admissionFrozen", false));
+      throw std::runtime_error("host observation unavailable");
+    },
+                                      [&] {
+                                        return now;
+                                      });
+    EXPECT_FALSE(lease->apply(revoke));
+    EXPECT_TRUE(frozen);
+    EXPECT_EQ(freezes, 1);
+    EXPECT_EQ(unpairs, 0);
+    EXPECT_EQ(deletes, 0);
+    EXPECT_EQ(closes, 0);
+    restart();
+    EXPECT_FALSE(lease->reconcile());
+    EXPECT_FALSE(lease->available());
+    EXPECT_TRUE(lease->apply(revoke));
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_EQ(deletes, 1);
+    EXPECT_EQ(posts, 1);
+  }
+
+  /** @brief Missing independent denial proof keeps a successfully removed client in review. */
+  TEST_F(DenbarD1, LostCertificateProbeRequiresIndependentProofWithoutAnotherUnpair) {
+    stream();
+    auto denied = std::move(lab.denied);
+    lab.denied = [](const binding_t &) -> bool {
+      throw std::runtime_error("old certificate observation unavailable");
+    };
+    EXPECT_FALSE(lease->apply(update(desktop_action_e::revoke)));
+    EXPECT_EQ(trace.back(), "failed");
+    EXPECT_TRUE(frozen);
+    EXPECT_TRUE(clients.empty());
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_EQ(closes, 0);
+    EXPECT_FALSE(lease->available());
+    lab.denied = std::move(denied);
+    ASSERT_TRUE(lease->apply(update(desktop_action_e::revoke)));
+    EXPECT_EQ(trace.back(), "revoked");
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_EQ(deletes, 1);
   }
 
   /** @brief Isolate every failed prerequisite in a fresh journal. */

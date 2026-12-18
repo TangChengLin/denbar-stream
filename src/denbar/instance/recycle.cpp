@@ -30,14 +30,23 @@ namespace denbar::instance {
         if (state_.at("phase") != "cleaned" && !state_.value("revokedConfirmed", false)) {
           save("isolated");
         }
-        return false;
       };
+      // Host observation may block or fail. First prevent new input and persist the withdrawal intent
+      // so restart reconciliation cannot promote the previous authorized checkpoint.
+      const bool withdrawing = update.action == desktop_action_e::revoke;
+      if (withdrawing) {
+        isolate();
+      }
       if (owner.command != expected.command || owner.session != expected.session || owner.lease != expected.lease || owner.boot != expected.boot || owner.role != expected.role || owner.attempt != expected.attempt || (!expected.uuid.empty() && expected.uuid != owner.uuid) || probe_().boot != owner.boot) {
-        return isolate();
+        if (!withdrawing) {
+          isolate();
+        }
+        return false;
       }
       if (update.action == desktop_action_e::hold) {
         if (blocked_ || !expected.uuid.empty() || state_.at("expires") != update.expires || (state_.at("phase") != "waiting" && state_.at("phase") != "authorized")) {
-          return isolate();
+          isolate();
+          return false;
         }
         return poll();
       }
@@ -51,7 +60,7 @@ namespace denbar::instance {
         }
         return true;
       }
-      if (update.action != desktop_action_e::revoke) {
+      if (!withdrawing) {
         return false;
       }
       if (state_.value("revokedConfirmed", false)) {

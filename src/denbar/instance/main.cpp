@@ -160,44 +160,51 @@ namespace denbar::instance {
       simulator_t policy(journal, owner);
       const json inventory {{"assetId", identity.asset}, {"privateIp", identity.address}, {"gpuModel", "Synthetic GPU"}, {"instanceVersion", DENBAR_INSTANCE_VERSION}, {"games", json::array({{{"gameId", identity.game}, {"version", "v1"}}})}};
       // Model host faults only in the loopback binary. No settings or process controls are read from the network.
-      std::atomic_bool media {true};
-      std::atomic_bool fresh {true};
+      std::atomic_bool media {false};
+      std::atomic_bool reporting {false};
       std::atomic_bool passed {false};
       const auto sample = [&] {
-        const bool running = !fs::exists(root / "media-stopped");
-        const bool reporting = !fs::exists(root / "pause-health");
-        media.store(running);
-        fresh.store(reporting);
-        passed.store(running && reporting && !fs::exists(root / "legacy-trust") && !fs::exists(root / "no-console") && !fs::exists(root / "unwritable"));
+        try {
+          if (fs::exists(root / "stop-peer")) {
+            shutdown.request_stop();
+            return;
+          }
+          if (fs::exists(root / "probe-unavailable")) {
+            throw std::runtime_error("simulated observation unavailable");
+          }
+          const bool running = !fs::exists(root / "media-stopped");
+          const bool healthy = running && !fs::exists(root / "legacy-trust") && !fs::exists(root / "no-console") && !fs::exists(root / "unwritable");
+          // Dropping only the health notification must not produce a competing self-check failure.
+          media.store(running);
+          reporting.store(!fs::exists(root / "pause-health"));
+          passed.store(healthy);
+        } catch (const std::exception &) {
+          passed.store(false);
+          reporting.store(false);
+        }
       };
       sample();
       std::jthread worker([&](std::stop_token token) {
-        while (!token.stop_requested()) {
-          try {
-            if (fs::exists(root / "stop-peer")) {
-              shutdown.request_stop();
-              return;
-            }
-            sample();
-          } catch (const std::exception &) {
-            passed.store(false);
-            fresh.store(false);
-          }
+        while (!token.stop_requested() && !stop.stop_requested()) {
           pause(token, 100ms);
+          sample();
         }
       });
       const auto check = [&] {
         return policy.ready() && passed.load();
       };
       connection_t connection {identity, inventory, [&] {
-                                 return fresh.load() ? json {{"sunshineRunning", media.load()}, {"clientConnected", false}, {"gpuTemperatureC", 52}, {"gpuUtilizationPercent", 11}} : json(nullptr);
+                                 return reporting.load() ? json {{"sunshineRunning", media.load()}, {"clientConnected", false}, {"gpuTemperatureC", 52}, {"gpuUtilizationPercent", 11}} : json(nullptr);
                                },
                                check,
                                [&](const json &frame, bool replay) {
                                  if (fs::exists(root / "slow-command")) {
                                    pause(stop, 2600ms);
                                  }
-                                 return policy.execute(frame, replay, check);
+                                 // Withhold new assignments during silence while allowing the original session to end.
+                                 return policy.execute(frame, replay, [&] {
+                                   return check() && (frame.at("type") != "cmd.prepare" || reporting.load());
+                                 });
                                },
                                [&] {
                                  policy.quarantine();

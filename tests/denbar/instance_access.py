@@ -205,6 +205,7 @@ class Wire:
         self.client, self.frames = client, frames
         self.health = []
         self.pings = []
+        self.timing = None
         reply(client, greeting(client, last, frames), frames)
         self.verdict(healthy)
 
@@ -246,12 +247,16 @@ class Wire:
             send(self.client, delivery)
         for _ in range(copies if failure != "command_conflict" else 0):
             require(self.next("cmd.ack") == {"commandId": cid} and time.monotonic() - start < 5, "receipt or deadline")
+        received = time.monotonic()
         if failure == "command_conflict":
             self.verdict(False)
         for _ in range(copies):
             body = self.next("cmd.result")
             require(body["commandId"] == cid and body["success"] is (failure is None)
                     and body.get("reason") == failure, "incorrect result")
+        finished = time.monotonic()
+        require(finished - start < (90 if request["type"] == "cmd.prepare" else 600), "result deadline")
+        self.timing = (round((received - start) * 1000, 2), round((finished - start) * 1000, 2))
         return cid
 
 
@@ -283,14 +288,32 @@ def lifecycle(root, binary, listener, server, frames):
             if flag == "media-stopped":
                 require(wire.next("health")["sunshineRunning"], "missing media transition")
             wire.verdict(True)
+        # A failed local observation must withhold telemetry as well as new work.
+        unknown = root / "probe-unavailable"
+        unknown.touch()
+        wire.verdict(False)
+        count = len(wire.health)
+        wire.submit(command("prepare", new_id()), "self_check_failed")
+        wire.next("ping")
+        require(len(wire.health) == count, "fabricated observation")
+        unknown.unlink()
+        wire.verdict(True)
+        require(len(wire.health) > count, "missing recovered observation")
+        # Suppress telemetry without changing the synthetic host or producing a second failure signal.
+        marker = root / "pause-health"
+        marker.touch()
+        wire.next("ping")
+        wire.next("ping")
+        wire.submit(command("prepare", new_id()), "self_check_failed")
+        marker.unlink()
+        require(wire.next("health")["sunshineRunning"], "healthy simulator lost its media process")
         prepare = command("prepare", session)
         delay = root / "slow-command"
         delay.touch()
         last = wire.submit(prepare, copies=2)
+        measured = {"prepare": wire.timing}
         delay.unlink()
-        marker = root / "pause-health"
         marker.touch()
-        wire.verdict(False)
         count, beats = len(wire.health), len(wire.pings)
         require(wire.fresh(wire.health[-1] + 14.999) and not wire.fresh(wire.health[-1] + 15),
                 "health deadline boundary")
@@ -305,7 +328,7 @@ def lifecycle(root, binary, listener, server, frames):
                 "independent ping cadence")
         require(not wire.fresh(time.monotonic()), "stale health after continuous pings")
         marker.unlink()
-        wire.verdict(True)
+        require(wire.next("health")["sunshineRunning"], "incorrect resumed media state")
         require(len(wire.health) > count and wire.fresh(time.monotonic()), "missing resumed health")
     # The Windows process owns the SQLite writer exclusively until it has stopped.
     active = checkpoint(root)
@@ -318,10 +341,17 @@ def lifecycle(root, binary, listener, server, frames):
         retry["payload"].update(downloadUrl=None, incrementalDownloadUrls=None)
         wire.submit(retry)
         recycle = command("recycle", session)
+        marker.touch()
+        wire.next("ping")
+        wire.next("ping")
         wire.submit(recycle)
+        measured["recycle"] = wire.timing
+        marker.unlink()
+        wire.next("health")
         wire.submit(recycle)
         restore = command("restore")
         last = wire.submit(restore)
+        measured["restore"] = wire.timing
     restored = checkpoint(root)
     require(restored["phase"] == "idle" and restored["prepareCount"] == restored["recycleCount"] == 1
             and restored["imageGeneration"] == 1 and restored["bootId"] != initial["bootId"]
@@ -334,7 +364,10 @@ def lifecycle(root, binary, listener, server, frames):
         wire.submit(command("prepare", new_id()), "reconciliation_required")
     held = checkpoint(root)
     require(held["phase"] == "quarantined" and held["imageGeneration"] == 1, "conflict not held")
-    print("Simulation passed: four readiness faults, 15 s missing health, continuous ping, one prepare/recycle/restore,"
+    for name, (ack, result) in measured.items():
+        print(f"Simulator {name}: receipt {ack:.2f} ms, result {result:.2f} ms")
+    print("Simulation passed: five readiness faults, health-only outage without a self-check change,"
+          " ongoing pings and recycle, one prepare/recycle/restore,"
           " two restarts, conflict quarantine")
 
 

@@ -365,6 +365,31 @@ def dropped_result(root, binary, listener, server, frames):
     print("Lost result recovered on reconnect, expired result immutable after redelivery")
 
 
+def dropped_queue(root, binary, listener, server, frames):
+    """A second acknowledged command still queued on disconnect requires reconciliation, not execution."""
+    session = new_id()
+    prepare = command("prepare", session)
+    recycle = command("recycle", session)
+    delay = root / "slow-command"
+    delay.touch()
+    with peer(root, binary):
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            wire = Wire(client, frames)
+            for request in (prepare, recycle):
+                send(client, request)
+                frames.append(request)
+                require(wire.next("cmd.ack") == {"commandId": request["payload"]["commandId"]}, "queued receipt")
+        with server.wrap_socket(incoming(listener), server_side=True) as client:
+            delay.unlink()
+            wire = Wire(client, frames, prepare["payload"]["commandId"], healthy=False)
+            wire.submit({**prepare, "id": new_id()})
+            wire.submit({**recycle, "id": new_id()}, "reconciliation_required")
+    state = checkpoint(root)
+    require(state["phase"] == "quarantined" and state["prepareCount"] == 1 and not state["recycleCount"]
+            and not state["imageGeneration"], "queue loss was mistaken for cleanup")
+    print("Disconnect after two receipts: one durable prepare, queued recycle held for reconciliation")
+
+
 def inflight_conflict(root, binary, listener, server, frames):
     """An immediate disconnect must not erase a conflicting delivery queued behind a slow effect."""
     request = command("prepare", new_id())
@@ -475,7 +500,7 @@ def main():
         reject_handshakes(root, binary, listener, server)
         registration(root, binary, listener, server, frames)
         lifecycle(root, binary, listener, server, frames)
-        for exercise in [interrupted, dropped_result, inflight_conflict]:
+        for exercise in [interrupted, dropped_result, dropped_queue, inflight_conflict]:
             with tempfile.TemporaryDirectory(dir=binary.parent) as work:
                 clean = Path(work)
                 gateway, identity = provision(clean, listener.getsockname()[1])

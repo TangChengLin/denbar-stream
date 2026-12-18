@@ -177,6 +177,10 @@ endif ()
 set(SUNSHINE_SOURCES
         ${SUNSHINE_TARGET_FILES})
 
+# This directory sets its own 3.13 policy scope. The parent generates this
+# source via denbar_build_info, so it need not exist on the first configure.
+set_source_files_properties("${CMAKE_BINARY_DIR}/denbar-build-info.cpp" PROPERTIES GENERATED TRUE)
+
 # remove main.cpp from the list of sources
 list(REMOVE_ITEM SUNSHINE_SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
 

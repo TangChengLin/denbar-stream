@@ -139,6 +139,8 @@ for (const frame of frames) {
 
 def exercise(root, binary, listener, context, frames, command, restart):
     """Check correlation, redelivery, registration recovery, and independent heartbeat timers."""
+    if not restart:
+        (root / "slow-command").touch()
     process = subprocess.Popen([binary], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         raw, _ = listener.accept()
@@ -173,21 +175,25 @@ def exercise(root, binary, listener, context, frames, command, restart):
                 elif kind == "event":
                     require(frame["payload"]["kind"] == "SELF_CHECK_FAILED", "synthetic readiness")
                 elif kind == "cmd.ack":
-                    require(sent is not None and elapsed - sent < 5, "late or unexpected receipt")
+                    require(sent is not None and elapsed - sent < 5 and len(receipts) < 2, "late or unexpected receipt")
                     require(frame["payload"]["commandId"] == command["payload"]["commandId"], "ack correlation")
                     receipts.append(elapsed - sent)
-                    sent = None
                 elif kind == "cmd.result":
-                    require(sent is None and len(receipts) == len(results) + 1 and frame["payload"]["success"] is False
+                    require(sent is not None and len(receipts) > len(results) and frame["payload"]["success"] is False
                             and frame["payload"]["reason"] == "capability_unavailable", "unsafe acceptance")
+                    if not restart and not results:
+                        require(elapsed - sent >= 2.4 and len(receipts) == 2 and
+                                sum(ping > sent for ping in pings) >= 2, "command blocked receipt or ping")
+                        (root / "slow-command").unlink()
                     results.append(frame["payload"])
                 else:
                     raise RuntimeError("unpublished message")
-                if health and len(results) < 2 and sent is None and kind != "cmd.ack":
-                    command["id"] = new_id()
-                    send(client, command)
-                    frames.append(dict(command))
+                if health and sent is None:
                     sent = elapsed
+                    for _ in range(2):
+                        request = dict(command, id=new_id())
+                        send(client, request)
+                        frames.append(request)
                 if len(results) == 2 and (restart or (len(health) >= 2 and elapsed - health[1] > 16)):
                     break
             require(len(results) == len(receipts) == 2 and results[0] == results[1], "result replay")
@@ -330,6 +336,9 @@ def main():
         frames = []
         for restart in [False, True]:
             exercise(root, binary, listener, context, frames, command, restart)
+        versions = {frame["payload"]["instanceVersion"] for frame in frames if frame["type"] == "hello"}
+        require(len(versions) == 1 and re.fullmatch(r"\d+\.\d+\.\d+", next(iter(versions))), "inconsistent instance version")
+        print("Peer hello version", next(iter(versions)))
         print("mTLS WSS OK: 2 process starts, 4 receipts, durable rejection without negotiated capability")
         examples = published_commands(sys.argv[2]) if len(sys.argv) == 3 else []
         reconnect(root, binary, listener, context, frames, command, examples)

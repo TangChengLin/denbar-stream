@@ -8,6 +8,7 @@
 // standard includes
 #include <array>
 #include <stdexcept>
+#include <utility>
 
 // lib includes
 #include <openssl/hmac.h>
@@ -89,6 +90,10 @@ namespace denbar::instance {
   }
 
   json command_journal_t::dispatch(const json &message, const receipt_t &acknowledge, const executor_t &execute) {
+    return accept(message, acknowledge, execute)();
+  }
+
+  pending_command_t command_journal_t::accept(const json &message, const receipt_t &acknowledge, executor_t execute) {
     const auto &payload = message.at("payload");
     const auto id = payload.at("commandId").get<std::string>();
     const auto kind = message.at("type").get<std::string>();
@@ -96,23 +101,28 @@ namespace denbar::instance {
     const auto tag = mac(kind + payload.dump());
     const auto seen = sql("SELECT tag FROM commands WHERE id=?", {id});
     if (seen && *seen != tag) {
-      return {{"commandId", id}, {"success", false}, {"reason", "command_conflict"}};
+      return [id] {
+        return json {{"commandId", id}, {"success", false}, {"reason", "command_conflict"}};
+      };
     }
     // An interrupted INSERT is either durable or invisible. An interrupted HTTP POST is never repeated.
     if (!seen) {
       sql("INSERT INTO commands(id,kind,session,tag) VALUES(?,?,?,?)", {id, kind, session, tag}, true);
     }
     acknowledge({{"commandId", id}});
-    if (const auto cached = sql("SELECT result FROM commands WHERE id=?", {id})) {
-      return json::parse(*cached);
-    }
-    const bool duplicate_session = kind == "cmd.prepare" && sql("SELECT id FROM commands WHERE kind='cmd.prepare' AND session=? AND id<>? LIMIT 1", {session, id}).has_value();
-    const auto reason = duplicate_session ? "session_conflict" : execute(seen.has_value());
-    json result {{"commandId", id}, {"success", reason.empty()}};
-    if (!reason.empty()) {
-      result["reason"] = reason;
-    }
-    sql("UPDATE commands SET result=?, completed=(SELECT COALESCE(MAX(completed),0)+1 FROM commands) WHERE id=? AND result IS NULL", {result.dump(), id}, true);
-    return result;
+    return [this, id, kind, session, replay = seen.has_value(), execute = std::move(execute)] {
+      // A second receipt may be waiting before the original operation has completed.
+      if (const auto cached = sql("SELECT result FROM commands WHERE id=?", {id})) {
+        return json::parse(*cached);
+      }
+      const bool duplicate_session = kind == "cmd.prepare" && sql("SELECT id FROM commands WHERE kind='cmd.prepare' AND session=? ORDER BY rowid LIMIT 1", {session}) != id;
+      const auto reason = duplicate_session ? "session_conflict" : execute(replay);
+      json result {{"commandId", id}, {"success", reason.empty()}};
+      if (!reason.empty()) {
+        result["reason"] = reason;
+      }
+      sql("UPDATE commands SET result=?, completed=(SELECT COALESCE(MAX(completed),0)+1 FROM commands) WHERE id=? AND result IS NULL", {result.dump(), id}, true);
+      return result;
+    };
   }
 }  // namespace denbar::instance

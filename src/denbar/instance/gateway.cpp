@@ -7,6 +7,7 @@
 
 // standard includes
 #include <chrono>
+#include <deque>
 #include <future>
 
 // lib includes
@@ -75,6 +76,8 @@ namespace denbar::instance {
     send(channel.hello(connection.inventory, journal.last_completed()));
     const auto start = std::chrono::steady_clock::now();
     std::optional<bool> checked;
+    std::deque<pending_command_t> pending;
+    std::future<json> active;
     auto read = socket.async_read(input, asio::use_future);
     while (!stop.stop_requested()) {
       io.restart();
@@ -93,15 +96,26 @@ namespace denbar::instance {
           if (!channel.ready()) {
             throw std::invalid_argument("command before registration");
           }
-          const auto result = journal.dispatch(frame, [&](const json &receipt) {
+          // Bound retained request bodies. Excess deliveries must be retried on a fresh connection.
+          if (pending.size() >= 16) {
+            throw std::runtime_error("instance command backlog");
+          }
+          pending.emplace_back(journal.accept(frame, [&](const json &receipt) {
             send(envelope("cmd.ack", receipt));
           },
-                                               [&](bool reconcile) {
-                                                 return connection.execute(frame, reconcile);
-                                               });
-          send(envelope("cmd.result", result));
+                                              [&connection, frame](bool reconcile) {
+                                                return connection.execute(frame, reconcile);
+                                              }));
         }
         read = socket.async_read(input, asio::use_future);
+      }
+      if (active.valid() && active.wait_for(0s) == std::future_status::ready) {
+        send(envelope("cmd.result", active.get()));
+      }
+      if (!active.valid() && !pending.empty()) {
+        // Never touch the WebSocket from a policy worker. Only one task can mutate the lease at a time.
+        active = std::async(std::launch::async, std::move(pending.front()));
+        pending.pop_front();
       }
       const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
       for (const auto &frame : channel.tick(elapsed, connection.health())) {

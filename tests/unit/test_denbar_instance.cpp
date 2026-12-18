@@ -86,6 +86,37 @@ namespace {
     EXPECT_EQ(calls.size(), 4u);
   }
 
+  /** @brief A slow command must not delay durable receipts, lose its session or allow a second POST. */
+  TEST_F(DenbarInstance, QueuedReceiptsRetainFirstOwnershipAndCompleteInOrder) {
+    command_journal_t journal(database, key);
+    const auto receive = [&](const json &frame) {
+      return journal.accept(frame, [&](const json &) {
+        calls.emplace_back("ack");
+      },
+                            [&](bool replay) -> std::string {
+                              EXPECT_FALSE(replay);
+                              calls.emplace_back("open");
+                              return "";
+                            });
+    };
+    const auto first = receive(prepare);
+    prepare["id"] = new_id();
+    const auto duplicate = receive(prepare);
+    prepare["payload"]["pin"] = "1" + pin.substr(1);
+    const auto conflict = receive(prepare);
+    prepare["payload"]["commandId"] = new_id();
+    const auto competing = receive(prepare);
+    EXPECT_EQ(calls, (std::vector<std::string> {"ack", "ack", "ack"}));
+    EXPECT_TRUE(journal.last_completed().empty());
+    const auto saved = first();
+    EXPECT_EQ(saved.at("success"), true);
+    EXPECT_EQ(duplicate(), saved);
+    EXPECT_EQ(conflict().at("reason"), "command_conflict");
+    EXPECT_EQ(competing().at("reason"), "session_conflict");
+    EXPECT_EQ(calls, (std::vector<std::string> {"ack", "ack", "ack", "open"}));
+    EXPECT_EQ(journal.last_completed(), prepare.at("payload").at("commandId").get<std::string>());
+  }
+
   /** @brief A lost response after a POST must enter reconciliation, even across restart. */
   TEST_F(DenbarInstance, UnfinishedCommandCannotReissuePostOrExposeSecrets) {
     const auto url = "https://invalid.example/" + uuid_util::uuid_t::generate().string();

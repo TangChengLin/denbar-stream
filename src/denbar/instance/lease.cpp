@@ -10,6 +10,23 @@
 #include <stdexcept>
 
 namespace denbar::instance {
+  void host_t::enroll_ports(const json &settings) {
+    const auto port = [&](const char *field) {
+      const auto found = settings.find(field);
+      return found != settings.end() && found->is_number_integer() && *found > 0 && *found <= 65535 ? found->get<unsigned>() : 0u;
+    };
+    http_port = port("httpPort");
+    https_port = port("httpsPort");
+    if (!http_port || !https_port || http_port == https_port) {
+      http_port = https_port = 0;
+    }
+  }
+
+  bool host_t::matches_ports(const json &media) const {
+    return http_port && https_port && http_port != https_port && media.at("httpPort").is_number_integer() &&
+           media.at("httpsPort").is_number_integer() && media.at("httpPort") == http_port && media.at("httpsPort") == https_port;
+  }
+
   namespace {
     /** @brief Accept only the original session endpoint's explicit missing-window response. */
     bool window_absent(const reply_t &reply) {
@@ -20,8 +37,7 @@ namespace denbar::instance {
     bool same_media(const host_t &host, const json &media) {
       const auto digest = fingerprint(host.certificate);
       return !host.host.empty() && media.at("hostId") == host.host && !digest.empty() && media.at("mediaSha256") == digest &&
-             host.http_port > 0 && host.https_port > 0 && host.http_port != host.https_port && media.at("httpPort") == host.http_port &&
-             media.at("httpsPort") == host.https_port && !media.at("generation").get<std::string>().empty();
+             host.matches_ports(media) && !media.at("generation").get<std::string>().empty();
     }
 
     /** @brief Require the exact role-exclusive business and media mapping. */
@@ -79,6 +95,17 @@ namespace denbar::instance {
 
   binding_t lease_t::binding() const {
     return {state_.at("command"), state_.at("session"), state_.at("lease"), state_.at("boot"), state_.at("role"), state_.at("uuid"), state_.at("deadline")};
+  }
+
+  bool lease_t::same_lifecycle() const {
+    if (!authority_.capable()) {
+      return false;
+    }
+    if (state_.is_null()) {
+      return true;
+    }
+    // Checkpoints predating the one-shot audit were all reusable leases.
+    return state_.is_object() && state_.value("manualReview", json(false)) == bool(authority_.manual_review);
   }
 
   void lease_t::save(std::string_view phase) {
@@ -220,6 +247,7 @@ namespace denbar::instance {
     if (!ulid(command) || !ulid(session) || issued < 0 || issued > started || started - issued >= 90000) {
       return "stale_command";
     }
+    const bool manual = bool(authority_.manual_review);
     const auto host = probe_();
     const auto media = media_.observe();
     if (!idle(host, media) || !authority_.evidence(host, media)) {
@@ -227,6 +255,9 @@ namespace denbar::instance {
       return "host_not_ready";
     }
     const auto ctx = authority_.context(command, session);
+    if (manual && ctx.game != "LAB_DESKTOP") {
+      return "context_mismatch";
+    }
     if (ctx.game == "LAB_GAME_01" && (!games_ || host.game.empty() || media.at("game") != true)) {
       return "game_launcher_unavailable";
     }
@@ -235,17 +266,18 @@ namespace denbar::instance {
     }
     const auto fresh = media_.observe();
     const auto current = probe_();
-    if (!authority_.capable() || !idle(current, fresh) || fresh.at("generation") != media.at("generation") || current.certificate != host.certificate || current.address != host.address || !matches(ctx, current, fresh)) {
+    if (!authority_.capable() || manual != bool(authority_.manual_review) || !idle(current, fresh) || fresh.at("generation") != media.at("generation") || current.certificate != host.certificate || current.address != host.address || !matches(ctx, current, fresh)) {
       blocked_ = true;
       return "host_changed";
     }
     auto commit = [&] {
       const auto now = now_();
-      if (!authority_.capable() || now < started || now - issued >= 90000 || ctx.expires <= now || ctx.expires - now < 1000) {
+      if (!authority_.capable() || manual != bool(authority_.manual_review) || now < started || now - issued >= 90000 || ctx.expires <= now || ctx.expires - now < 1000) {
         return 0;
       }
       const auto seconds = static_cast<int>(std::min<std::int64_t>({120, ctx.limit, (ctx.expires - now) / 1000}));
       state_ = {{"session", session}, {"command", command}, {"lease", ctx.lease}, {"boot", ctx.boot}, {"host", ctx.host}, {"media", media.at("generation")}, {"role", ctx.role}, {"app", ctx.app}, {"client", fingerprint(ctx.client)}, {"uuid", ""}, {"deadline", now + seconds * 1000}, {"expires", ctx.expires}, {"tester", host.tester}, {"asset", host.asset}, {"mediaDigest", fingerprint(host.certificate)}, {"source", ctx.source}, {"address", host.address}, {"httpPort", host.http_port}, {"httpsPort", host.https_port}, {"version", ctx.version}, {"run", ""}, {"connected", false}, {"frame", false}};
+      state_["manualReview"] = manual;
       save("opening");
       return seconds;
     };
@@ -270,7 +302,7 @@ namespace denbar::instance {
     save("reporting");
     const auto valid = [&] {
       const auto now = now_();
-      return authority_.capable() && now >= started && now - issued < 90000 && now < state_.at("deadline").get<std::int64_t>();
+      return same_lifecycle() && now >= started && now - issued < 90000 && now < state_.at("deadline").get<std::int64_t>();
     };
     bool acknowledged = false;
     try {
@@ -371,10 +403,15 @@ namespace denbar::instance {
       return false;
     }
     try {
+      const auto &phase = state_.at("phase");
+      if (phase == "cleaned" || phase == "verified" || phase == "frozen") {
+        return false;
+      }
       const auto owner = binding();
       const auto host = probe_();
       const auto media = media_.observe();
-      if (state_.at("phase") == "opening" || state_.at("phase") == "reporting" || state_.at("phase") == "authorizing" || state_.at("phase") == "arming") {
+      const bool stale_boot = (phase == "waiting" || phase == "authorized") && host.boot != owner.boot;
+      if (stale_boot || !same_lifecycle() || phase == "opening" || phase == "reporting" || phase == "authorizing" || phase == "arming") {
         if (media.at("generation") == state_.at("media") && media.at("hostId") == state_.at("host")) {
           revoke();
         }
@@ -400,7 +437,7 @@ namespace denbar::instance {
     if (state_.is_null()) {
       return false;
     }
-    if (!authority_.capable() && !blocked_) {
+    if (!same_lifecycle() && !blocked_) {
       disconnected();
       return false;
     }
@@ -408,7 +445,7 @@ namespace denbar::instance {
       try {
         const auto &phase = state_.at("phase");
         const bool invite = phase == "waiting" || phase == "opening" || phase == "reporting" || phase == "authorizing" || phase == "arming";
-        if ((invite && (!authority_.capable() || now_() >= state_.at("deadline").get<std::int64_t>())) || (phase == "authorized" && now_() >= state_.at("expires").get<std::int64_t>()) || (phase == "frozen" && !state_.value("withdrawn", false))) {
+        if ((invite && (!same_lifecycle() || now_() >= state_.at("deadline").get<std::int64_t>())) || (phase == "authorized" && now_() >= state_.at("expires").get<std::int64_t>()) || (phase == "frozen" && !state_.value("withdrawn", false))) {
           revoke();
         }
       } catch (const std::exception &) {
@@ -445,11 +482,12 @@ namespace denbar::instance {
         save("authorizing");
         bool acknowledged = false;
         try {
-          acknowledged = authority_.report(binding(), "authorized");
+          // Reading trust and committing the UUID can consume the rest of a short invitation.
+          acknowledged = same_lifecycle() && now_() < owner.deadline && authority_.report(binding(), "authorized");
         } catch (const std::exception &) {
           // The client must not retain permission when report delivery is ambiguous.
         }
-        if (!acknowledged || !authority_.capable() || now_() >= owner.deadline) {
+        if (!acknowledged || !same_lifecycle() || now_() >= owner.deadline) {
           revoke();
           return false;
         }

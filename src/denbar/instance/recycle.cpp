@@ -13,7 +13,7 @@ namespace denbar::instance {
              state.at("tester") == host.tester && state.at("address") == host.address && state.at("source") == host.source &&
              state.at("mediaDigest") == fingerprint(host.certificate) && media.at("mediaSha256") == state.at("mediaDigest") &&
              media.at("generation") == state.at("media") && media.at("hostId") == host.host &&
-             media.at("httpPort") == state.at("httpPort") && media.at("httpsPort") == state.at("httpsPort");
+             host.matches_ports(media) && media.at("httpPort") == state.at("httpPort") && media.at("httpsPort") == state.at("httpsPort");
     }
   }  // namespace
 
@@ -68,7 +68,8 @@ namespace denbar::instance {
       proof.clean.reset();
     }
     try {
-      if (authority_.negotiated && authority_.cleanup(binding(), proof) && proof.complete() && state_.at("phase") == "verified") {
+      const auto &confirm = authority_.manual_review ? authority_.manual_review : authority_.cleanup;
+      if (same_lifecycle() && confirm(binding(), proof) && same_lifecycle() && proof.complete() && state_.at("phase") == "verified") {
         save("cleaned");
         return true;
       }
@@ -79,7 +80,7 @@ namespace denbar::instance {
   }
 
   bool lease_t::recheck(const std::string &session, const std::string &lease, const std::string &boot, const std::string &tester) {
-    if (!authority_.capable() || state_.is_null() || state_.at("phase") != "cleaned" || state_.at("session") != session || state_.at("lease") != lease || state_.at("boot") != boot || state_.at("tester") != tester) {
+    if (!same_lifecycle() || authority_.manual_review || state_.is_null() || state_.at("phase") != "cleaned" || state_.at("session") != session || state_.at("lease") != lease || state_.at("boot") != boot || state_.at("tester") != tester) {
       return false;
     }
     try {

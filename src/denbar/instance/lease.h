@@ -25,8 +25,17 @@ namespace denbar::instance {
     bool input_ready {};  ///< Input self-check passed.
     bool telemetry {};  ///< Current real GPU telemetry.
     bool clean {};  ///< No unknown files, outstanding save or unrelated processes.
-    unsigned http_port = 47989;  ///< Enrolled GameStream discovery port.
-    unsigned https_port = 47984;  ///< Enrolled GameStream certificate port.
+    unsigned http_port {};  ///< Enrolled GameStream discovery port, zero when unknown.
+    unsigned https_port {};  ///< Enrolled GameStream certificate port, zero when unknown.
+
+    /**
+     * @brief Bind both media endpoints to a protected local inventory independently of the management port.
+     * @param settings Local registration. Missing or ambiguous ports make the host ineligible.
+     */
+    void enroll_ports(const json &settings);
+
+    /** @brief Check strict integer equality against the media process serving this host. */
+    bool matches_ports(const json &media) const;
   };
 
   /** @brief Local normalized result of an approved context lookup, with no wire encoding. */
@@ -81,11 +90,12 @@ namespace denbar::instance {
     std::function<void(const json &)> event;  ///< Publish v1 events with a local evidence source.
     std::function<std::optional<bool>(const binding_t &)> save_required;  ///< Null for unknown ownership or unknown save requirement.
     std::function<bool(const binding_t &)> denied;  ///< Independent evidence that the former client was refused.
-    std::function<bool(const binding_t &, const cleanup_t &)> cleanup;  ///< Confirm itemized cleanup.
+    std::function<bool(const binding_t &, const cleanup_t &)> cleanup;  ///< Confirm itemized cleanup for the recheck lifecycle.
+    std::function<bool(const binding_t &, const cleanup_t &)> manual_review;  ///< Local D1 review of cleanup, with no route back to dispatch.
 
-    /** @brief Admission and recheck both require the full negotiated lifecycle. */
+    /** @brief Require exactly one agreed cleanup path before opening a window. */
     bool capable() const {
-      return negotiated && evidence && context && report && event && save_required && denied && cleanup;
+      return negotiated && evidence && context && report && event && save_required && denied && (bool(cleanup) != bool(manual_review));
     }
   };
 
@@ -142,6 +152,8 @@ namespace denbar::instance {
     void save(std::string_view phase);
     /** @brief Freeze before resolving the window/authorization race. */
     bool revoke();
+    /** @brief Never allow another lifecycle to inherit an outstanding invitation or cleanup. */
+    bool same_lifecycle() const;
     /** @brief Verify a stable host and empty managed state before accepting work. */
     bool idle(const host_t &host, const json &media) const;
     /** @brief Emit a media event only for the bound run and session. */

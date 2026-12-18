@@ -145,7 +145,7 @@ namespace denbar::instance {
             observed.clean = residue_free(settings.value("residueRoots", json(nullptr)));
             const auto digest = fingerprint(observed.certificate);
             const bool available = observed.telemetry && observed.input_ready && observed.clean &&
-                                   !digest.empty() && state.at("mediaSha256") == digest && state.at("httpPort") == observed.http_port && state.at("httpsPort") == observed.https_port &&
+                                   !digest.empty() && state.at("mediaSha256") == digest && observed.matches_ports(state) &&
                                    state.at("hostId") == settings.at("hostId") && state.at("encrypted") == true && state.at("idle") == true && state.at("persistent") == true &&
                                    state.at("desktop") == true && state.at("inputsIdle") == true && state.at("connected") == false &&
                                    state.at("appId") == "0" && state.at("streams") == 0 && state.at("pairingIdle") == true && media.clients().empty();
@@ -180,7 +180,7 @@ namespace denbar::instance {
 #endif
       command_journal_t journal(root / "commands.db", journal_key(false));
       const auto settings = read_json(root / "instance.json");
-      json inventory {{"instanceVersion", "0.1.0"}};
+      json inventory {{"instanceVersion", DENBAR_INSTANCE_VERSION}};
       for (const auto field : {"assetId", "privateIp", "gpuModel"}) {
         const auto value = settings.at(field).get<std::string>();
         if (value.empty() || value.find_first_not_of(" \r\n\t") == std::string::npos) {
@@ -205,7 +205,8 @@ namespace denbar::instance {
       // No v1 field can switch this authority on. Only a separately agreed lab adapter may negotiate it.
       lab_t authority;
       local_media_client_t media(management(settings));
-      const host_t enrollment {settings.at("assetId"), new_id(), settings.value("hostId", ""), settings.at("privateIp"), settings.value("mediaSha256", ""), settings.value("boxSource", ""), settings.value("tester", ""), settings.at("desktopVersion"), version};
+      host_t enrollment {settings.at("assetId"), new_id(), settings.value("hostId", ""), settings.at("privateIp"), settings.value("mediaSha256", ""), settings.value("boxSource", ""), settings.value("tester", ""), settings.at("desktopVersion"), version};
+      enrollment.enroll_ports(settings);
       lease_t lease(journal, media, authority, [&] {
         std::lock_guard guard(sample.lock);
         return sample.fresh() ? sample.observed : enrollment;
@@ -254,6 +255,12 @@ namespace denbar::instance {
                                check,
                                [&](const json &frame, bool replay) {
                                  std::lock_guard guard(policy);
+#ifdef DENBAR_TEST_PEER
+                                 // Keep the policy worker busy while the loopback gateway redelivers a command.
+                                 if (fs::exists(root / "slow-command")) {
+                                   pause(stop, 2600ms);
+                                 }
+#endif
                                  const auto reason = lease.execute(frame, replay);
                                  eligible.store(lease.available() && (!authority.negotiated || attested));
                                  return reason;

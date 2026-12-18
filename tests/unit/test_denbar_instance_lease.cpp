@@ -32,7 +32,7 @@ namespace {
     std::unique_ptr<command_journal_t> journal;  ///< Reopen between repeated gateway deliveries.
     std::unique_ptr<lease_t> lease;  ///< Fresh control process per restart.
     std::int64_t now = 1000000;  ///< Deterministic UTC for expiry tests.
-    host_t host {"fixture", new_id(), "host", "192.0.2.1", std::string(64, 'A'), "192.0.2.2", "test-subject", "1", "", true, true, true, true, true};  ///< Local evidence.
+    host_t host {"fixture", new_id(), "host", "192.0.2.1", std::string(64, 'A'), "192.0.2.2", "test-subject", "1", "", true, true, true, true, true, 47989, 47984};  ///< Local evidence.
     context_t context;  ///< Authenticated Java lookup double.
     lab_t lab;  ///< This fixture negotiates in memory only.
     json command;  ///< Simulated v1 prepare.
@@ -109,6 +109,9 @@ namespace {
           return {200, media_state};
         }
         if (path == "/api/clients/list") {
+          if (fault == "late_list" && !clients.empty()) {
+            now = journal->checkpoint().at("deadline");
+          }
           if (fault == "pair_in_list" && window.is_object() && window.at("status") == "waiting") {
             pair();
           }
@@ -370,6 +373,35 @@ namespace {
     EXPECT_EQ(ttl, 3);
   }
 
+  /** @brief Only two explicitly registered numeric media ports can pass the eligibility check. */
+  TEST_F(DenbarInstanceLease, ObservedPortsMustMatchExplicitEnrollment) {
+    const json ports {{"httpPort", 48989}, {"httpsPort", 48984}};
+    const auto invalid = [&](const json &value) {
+      host.enroll_ports(value);
+      EXPECT_EQ(host.http_port, 0u);
+      EXPECT_EQ(host.https_port, 0u);
+      EXPECT_FALSE(lease->announce());
+    };
+    invalid(nullptr);
+    invalid(json::object());
+    invalid({{"httpPort", 47989}});
+    for (const auto &bad : json::array({nullptr, false, 0, -1, 65536, 47989.0, "47989", 47984, UINT64_MAX})) {
+      invalid({{"httpPort", bad}, {"httpsPort", 47984}});
+    }
+    invalid({{"httpPort", 47989}, {"httpsPort", 0}});
+    host.enroll_ports(ports);
+    EXPECT_FALSE(lease->announce());
+    media_state.update(ports);
+    EXPECT_TRUE(lease->announce());
+    media_state["httpsPort"] = 48984.0;
+    EXPECT_FALSE(lease->announce());
+    media_state.update(ports);
+    ASSERT_EQ(deliver(command).at("success"), true);
+    EXPECT_EQ(posts, 1);
+    EXPECT_EQ(journal->checkpoint().at("httpPort"), 48989);
+    EXPECT_EQ(journal->checkpoint().at("httpsPort"), 48984);
+  }
+
   /** @brief Running wrappers do not compensate for missing desktop, input, real telemetry or persistent trust. */
   TEST_F(DenbarInstanceLease, UnknownHostStateFailsClosed) {
     for (auto field : {&host_t::captured, &host_t::media_running, &host_t::input_ready, &host_t::telemetry, &host_t::clean}) {
@@ -623,6 +655,16 @@ namespace {
       ASSERT_EQ(journal->checkpoint().at("gamePid"), 712);
     }
   };
+
+  /** @brief Even a present broker and correct installation cannot enable a title on D1. */
+  TEST_F(DenbarInstanceGame, ManualDesktopAuditNeverEnablesGames) {
+    title();
+    lease->attach_game(broker);
+    lab.manual_review = std::move(lab.cleanup);
+    EXPECT_EQ(deliver(command).at("reason"), "context_mismatch");
+    EXPECT_EQ(posts, 0);
+    EXPECT_EQ(arms, 0);
+  }
 
   /** @brief Only local subpaths with a regular executable suffix are eligible for hashing. */
   TEST_F(DenbarInstanceGame, NoArgumentsScriptsOrUntrustedPaths) {
@@ -953,6 +995,134 @@ namespace {
     EXPECT_FALSE(lease->available());
     EXPECT_EQ(deliver(recycle).at("success"), true);
     EXPECT_EQ(unpairs, 1);
+  }
+
+  /** @brief Even a successful list read cannot authorize a client after the original deadline. */
+  TEST_F(DenbarInstanceLease, DeadlineDuringClientLookupPreventsTheAuthorizationReport) {
+    ASSERT_EQ(deliver(command).at("success"), true);
+    pair();
+    fault = "late_list";
+    EXPECT_FALSE(lease->poll());
+    EXPECT_EQ(std::count(trace.begin(), trace.end(), "authorized"), 0);
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_TRUE(window.is_null());
+    EXPECT_TRUE(clients.empty());
+    EXPECT_FALSE(lease->available());
+  }
+
+  /** @brief A new boot must immediately withdraw a surviving invitation on the original media identity. */
+  TEST_F(DenbarInstanceLease, OldBootCannotLeaveAnInvitationForTheNextProcess) {
+    ASSERT_EQ(deliver(command).at("success"), true);
+    const auto deadline = journal->checkpoint().at("deadline");
+    host.boot = new_id();
+    restart();
+    EXPECT_FALSE(lease->reconcile());
+    EXPECT_TRUE(window.is_null());
+    EXPECT_EQ(deletes, 1);
+    EXPECT_FALSE(lease->available());
+    EXPECT_FALSE(lease->poll());
+    EXPECT_EQ(journal->checkpoint().at("deadline"), deadline);
+    EXPECT_EQ(posts, 1);
+    EXPECT_TRUE(events.empty());
+  }
+
+  /** @brief A surviving grant is revoked by its UUID when the instance boot changes. */
+  TEST_F(DenbarInstanceLease, OldBootCannotKeepAnAuthorizedDesktopOnTheOriginalMedia) {
+    ASSERT_EQ(deliver(command).at("success"), true);
+    pair();
+    ASSERT_TRUE(lease->poll());
+    host.boot = new_id();
+    restart();
+    EXPECT_FALSE(lease->reconcile());
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_TRUE(clients.empty());
+    EXPECT_FALSE(lease->available());
+    EXPECT_FALSE(recheck());
+  }
+
+  /** @brief D1 accepts a local audit in lieu of D2 reporting and never restores dispatch. */
+  TEST_F(DenbarInstanceLease, ManualDesktopAuditDoesNotPermitRecheckOrASecondSession) {
+    lab.cleanup = {};
+    lab.manual_review = [&](const binding_t &owner, const cleanup_t &proof) {
+      EXPECT_EQ(owner.uuid, uuid);
+      EXPECT_EQ(owner.session, context.session);
+      EXPECT_TRUE(proof.complete());
+      EXPECT_EQ(journal->checkpoint().at("phase"), "verified");
+      proofs.emplace_back(proof);
+      return true;
+    };
+    ASSERT_TRUE(lease->announce());
+    ASSERT_EQ(deliver(command).at("success"), true);
+    pair();
+    ASSERT_TRUE(lease->poll());
+    ASSERT_EQ(deliver(recycle).at("success"), true);
+    EXPECT_EQ(deliver(recycle).at("success"), true);
+    EXPECT_EQ(proofs.size(), 1u);
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_EQ(journal->checkpoint().at("phase"), "cleaned");
+    EXPECT_FALSE(recheck());
+    lab.cleanup = std::move(lab.manual_review);
+    restart();
+    EXPECT_FALSE(lease->announce());
+    EXPECT_FALSE(lease->reconcile());
+    EXPECT_EQ(journal->checkpoint().at("phase"), "cleaned");
+    EXPECT_FALSE(recheck());
+    next();
+    EXPECT_EQ(deliver(command).at("reason"), "host_isolated");
+    EXPECT_EQ(posts, 1);
+  }
+
+  /** @brief The evidence and context calls must not exchange the one-shot audit for the reusable path. */
+  TEST_F(DenbarInstanceLease, LifecycleChangedDuringContextLookupCannotOpen) {
+    lab.manual_review = std::move(lab.cleanup);
+    lab.context = [&](const auto &, const auto &) {
+      lab.cleanup = std::move(lab.manual_review);
+      return context;
+    };
+    EXPECT_EQ(deliver(command).at("reason"), "host_changed");
+    EXPECT_TRUE(journal->checkpoint().is_null());
+    EXPECT_EQ(posts, 0);
+    EXPECT_FALSE(lease->available());
+  }
+
+  /** @brief Neither a changed lifecycle nor a missing audit can confirm a one-shot lease. */
+  TEST_F(DenbarInstanceLease, ManualDesktopAuditCannotBeReplacedWithAutomaticCleanup) {
+    auto automatic = std::move(lab.cleanup);
+    lab.manual_review = [&](const binding_t &, const cleanup_t &proof) {
+      proofs.emplace_back(proof);
+      return false;
+    };
+    ASSERT_EQ(deliver(command).at("success"), true);
+    ASSERT_EQ(deliver(recycle).at("reason"), "cleanup_unconfirmed");
+    EXPECT_TRUE(window.is_null());
+    ASSERT_EQ(proofs.size(), 1u);
+    EXPECT_TRUE(proofs.front().complete());
+    lab.manual_review = {};
+    lab.cleanup = std::move(automatic);
+    restart();
+    EXPECT_FALSE(lease->retry_cleanup());
+    EXPECT_EQ(proofs.size(), 1u);
+    EXPECT_FALSE(recheck());
+    EXPECT_FALSE(lease->available());
+  }
+
+  /** @brief The two mutually exclusive cleanup paths cannot be negotiated together or switched in flight. */
+  TEST_F(DenbarInstanceLease, MixedLifecycleCannotOpenOrConfirmAnInvitation) {
+    lab.manual_review = lab.cleanup;
+    EXPECT_FALSE(lease->announce());
+    EXPECT_EQ(deliver(command).at("reason"), "capability_unavailable");
+    EXPECT_EQ(posts, 0);
+    lab.cleanup = {};
+    next();
+    ASSERT_EQ(deliver(command).at("success"), true);
+    lab.cleanup = std::move(lab.manual_review);
+    pair();
+    EXPECT_FALSE(lease->poll());
+    EXPECT_TRUE(window.is_null());
+    EXPECT_TRUE(clients.empty());
+    EXPECT_EQ(unpairs, 1);
+    EXPECT_EQ(std::count(trace.begin(), trace.end(), "authorized"), 0);
+    EXPECT_FALSE(recheck());
   }
 
   /** @brief Capability negotiation must include the ability to confirm cleanup and certificate rejection. */

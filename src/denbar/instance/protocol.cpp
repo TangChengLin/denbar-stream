@@ -5,6 +5,8 @@
 // local includes
 #include "protocol.h"
 
+#include "../ulid.h"
+
 // standard includes
 #include <algorithm>
 #include <array>
@@ -17,8 +19,6 @@
 
 namespace denbar::instance {
   namespace {
-    constexpr std::string_view alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";  ///< Crockford Base32.
-
     /** @brief Reject malformed input without reflecting its contents in exceptions or logs. */
     void require(bool valid) {
       if (!valid) {
@@ -46,7 +46,7 @@ namespace denbar::instance {
   }
 
   bool ulid(std::string_view id) {
-    return id.size() == 26 && id.front() <= '7' && id.find_first_not_of(alphabet) == std::string_view::npos;
+    return is_ulid(id);
   }
 
   std::string new_id() {
@@ -57,7 +57,7 @@ namespace denbar::instance {
     std::string result(26, '0');
     auto now = utc_ms();
     for (int i = 9; i >= 0; --i, now >>= 5) {
-      result[i] = alphabet[now & 31];
+      result[i] = ulid_alphabet[now & 31];
     }
     for (int bit = 0; bit < 80; ++bit) {
       const auto index = 10 + bit / 5;
@@ -66,7 +66,7 @@ namespace denbar::instance {
       }
       result[index] = static_cast<char>(result[index] * 2 + ((random[bit / 8] >> (7 - bit % 8)) & 1));
       if (bit % 5 == 4) {
-        result[index] = alphabet[static_cast<unsigned char>(result[index])];
+        result[index] = ulid_alphabet[static_cast<unsigned char>(result[index])];
       }
     }
     return result;

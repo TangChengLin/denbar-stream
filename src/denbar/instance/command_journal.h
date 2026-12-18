@@ -20,6 +20,7 @@ namespace denbar::instance {
   using json = nlohmann::json;  ///< JSON objects at protocol and storage boundaries.
   using receipt_t = std::function<void(const json &)>;  ///< Emit only the v1 acknowledgement payload.
   using executor_t = std::function<std::string(bool)>;  ///< Reconcile when true, execute once when false. Empty reason means success.
+  using pending_command_t = std::function<json()>;  ///< Execute on one serialized policy worker after acknowledging on the gateway.
 
   /** @brief One gateway dispatches commands. The lease watchdog may also read and commit checkpoints. */
   class command_journal_t {
@@ -31,6 +32,15 @@ namespace denbar::instance {
      * @param provision Create an empty database only during explicit initial enrollment.
      */
     command_journal_t(const std::filesystem::path &path, std::string key, bool provision = false);
+
+    /**
+     * @brief Commit a receipt without waiting for media I/O.
+     * @param message Validated and normalized instance command.
+     * @param acknowledge Send only after the command is durable.
+     * @param execute Policy task owning its input for the lifetime of this receipt.
+     * @return Deferred result. Run returned tasks serially in receive order while the journal is alive.
+     */
+    pending_command_t accept(const json &message, const receipt_t &acknowledge, executor_t execute);
 
     /**
      * @brief Persist the business command before acknowledgement and save its result before transmission.

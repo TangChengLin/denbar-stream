@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
-project(denbar_instance LANGUAGES CXX)
+project(denbar_instance VERSION 0.1.1 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "The instance service requires Windows")
 endif()
 
+enable_language(RC)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 get_filename_component(STREAM_ROOT "../../.." ABSOLUTE)
@@ -28,8 +29,9 @@ add_executable(denbar-instance
     local_media_client.cpp
     windows_probe.cpp)
 target_include_directories(denbar-instance SYSTEM PRIVATE "${STREAM_ROOT}/third-party")
-target_compile_definitions(denbar-instance PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(denbar-instance PRIVATE -Wall -Wextra -Wa,-mbig-obj)
+target_compile_definitions(denbar-instance PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN
+    DENBAR_INSTANCE_VERSION="${PROJECT_VERSION}")
+target_compile_options(denbar-instance PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wa,-mbig-obj>")
 target_link_libraries(denbar-instance PRIVATE
     Boost::headers OpenSSL::SSL OpenSSL::Crypto SQLite3::SQLite3 nlohmann_json::nlohmann_json
     ws2_32 mswsock iphlpapi advapi32 userenv wtsapi32 d3d11 dxgi ole32 shell32)
@@ -51,7 +53,9 @@ endif()
 if(DENBAR_TEST_PEER)
     target_compile_definitions(denbar-instance PRIVATE DENBAR_TEST_PEER)
     set_target_properties(denbar-instance PROPERTIES OUTPUT_NAME denbar-instance-test-peer)
+    set(INSTANCE_DESCRIPTION "Denbar loopback test peer")
 else()
+    set(INSTANCE_DESCRIPTION "Denbar instance service")
     # Stage only named build outputs. Enrollment, credentials and SCM registration are host-local.
     set(_instance_programs denbar-instance)
     if(DENBAR_LAB_GAME)
@@ -74,3 +78,5 @@ else()
         endforeach()
     endif()
 endif()
+configure_file(instance.rc.in instance.rc @ONLY)
+target_sources(denbar-instance PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/instance.rc")

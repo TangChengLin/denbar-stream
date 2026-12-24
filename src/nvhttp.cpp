@@ -13,14 +13,18 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <istream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 
 // lib includes
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/asio/read_until.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
+#include <boost/asio/streambuf.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
@@ -134,6 +138,40 @@ namespace nvhttp {
     }
 
     /**
+     * @brief Bind a certificate rejection to a known, read-only probe without routing its request.
+     * @details The TLS decision is final. Read one bounded header under a deadline into a separate
+     *          buffer. Never attach an identity, parse a body or echo query parameters.
+     * @param session Rejected TLS connection, closed after a single denial.
+     */
+    void reject_client(const std::shared_ptr<Session> &session) {
+      auto header = std::make_shared<boost::asio::streambuf>(16384);
+      session->connection->set_timeout(5);
+      boost::asio::async_read_until(*session->connection->socket, *header, "\r\n\r\n", [this, session, header](const SimpleWeb::error_code &ec, std::size_t) {
+        session->connection->cancel_timeout();
+        auto guard = session->connection->handler_runner->continue_lock();
+        if (!guard || ec) {
+          session->connection->close();
+          return;
+        }
+
+        std::istream input(header.get());
+        std::string line;
+        std::getline(input, line);
+        constexpr auto get = "GET "sv;
+        constexpr auto http11 = " HTTP/1.1\r"sv;
+        constexpr auto http10 = " HTTP/1.0\r"sv;
+        if (line.size() > get.size() + http11.size() && line.starts_with(get) && (line.ends_with(http11) || line.ends_with(http10))) {
+          const auto target = std::string_view(line).substr(get.size(), line.size() - get.size() - http11.size());
+          const auto path = target.substr(0, target.find('?'));
+          if (target.find_first_of(" \t\r\n"sv) == std::string_view::npos && (path == "/serverinfo"sv || path == "/applist"sv)) {
+            session->request->path = path;
+          }
+        }
+        this->write(session, on_verify_failed);
+      });
+    }
+
+    /**
      * @brief Process a completed TLS handshake under the callback's server lifetime guard.
      *
      * @param session Session whose TLS handshake has completed.
@@ -143,7 +181,7 @@ namespace nvhttp {
     void handle_handshake(const std::shared_ptr<Session> &session, const SimpleWeb::error_code &ec) {
       if (!ec) {
         if (verify && !verify(session->connection->socket->native_handle())) {
-          this->write(session, on_verify_failed);
+          reject_client(session);
         } else {
           crypto::x509_t certificate {SSL_get1_peer_certificate(session->connection->socket->native_handle())};
           if (certificate) {
@@ -810,6 +848,19 @@ namespace nvhttp {
     std::ostringstream data;
     pt::write_xml(data, tree);
     write_game_response(response, std::move(data).str());
+  }
+
+  /**
+   * @brief Send the GameStream certificate rejection and close this connection.
+   * @param response One-shot HTTPS response.
+   * @param request Request identified by its path, without the query string.
+   */
+  void write_certificate_denial(resp_https_t response, req_https_t request) {
+    pt::ptree tree;
+    tree.put("root.<xmlattr>.status_code"s, 401);
+    tree.put("root.<xmlattr>.query"s, request->path);
+    tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
+    write_game_xml(response, tree);
   }
 
   /**
@@ -2718,13 +2769,7 @@ namespace nvhttp {
       return verified;
     };
 
-    https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
-      pt::ptree tree;
-      tree.put("root.<xmlattr>.status_code"s, 401);
-      tree.put("root.<xmlattr>.query"s, req->path);
-      tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
-      write_game_xml(resp, tree);
-    };
+    https_server.on_verify_failed = write_certificate_denial;
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
@@ -2964,7 +3009,11 @@ namespace nvhttp {
           std::lock_guard lock(client_auth_mutex());
           return verify_client_certificate(certificate.get()) == nullptr ? 1 : 0;
         };
-        server->on_verify_failed = [](auto response, auto) {
+        server->on_verify_failed = [](auto response, auto request) {
+          if (request->path == "/serverinfo"sv || request->path == "/applist"sv) {
+            write_certificate_denial(response, request);
+            return;
+          }
           response->close_connection_after_response = true;
           response->write(SimpleWeb::StatusCode::client_error_unauthorized, "Unauthorized");
         };

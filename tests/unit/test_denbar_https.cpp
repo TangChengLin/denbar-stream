@@ -146,6 +146,26 @@ TEST_F(DenbarHttps, OriginalCertificateCannotReenterAfterTargetedWithdrawal) {
   EXPECT_FALSE(nvhttp::unpair_client(original));
 }
 
+/** @brief A new connection after withdrawal must bind each denial to its own GET path, without its query. */
+TEST_F(DenbarHttps, RevokedClientReceivesPathSpecificGameStreamDenials) {
+  auto client = connect("former-desktop");
+  ASSERT_TRUE(request(*client).ends_with("former-desktop"));
+  ASSERT_TRUE(nvhttp::unpair_client(clients.back()));
+  for (const auto *path : {"/serverinfo", "/applist"}) {
+    handshake(*client);
+    const auto reply = request(*client, std::string(path) + "?uniqueid=synthetic&uuid=never-reflect-this");
+    EXPECT_TRUE(reply.starts_with("HTTP/1.1 200"));
+    EXPECT_NE(reply.find("status_code=\"401\""), std::string::npos);
+    EXPECT_NE(reply.find(std::string("query=\"") + path + "\""), std::string::npos);
+    EXPECT_NE(reply.find("The client is not authorized. Certificate verification failed."), std::string::npos);
+    EXPECT_EQ(reply.find("never-reflect-this"), std::string::npos);
+  }
+  handshake(*client);
+  EXPECT_TRUE(request(*client, "/applist-other").starts_with("HTTP/1.1 401"));
+  auto next = connect("another-client");
+  EXPECT_TRUE(request(*next).ends_with("another-client"));
+}
+
 /** @brief Recheck current authorization after the handshake and before routing. */
 TEST_F(DenbarHttps, DisableOrUnpairAfterHandshakeRejectsTheDelayedRequest) {
   auto disabled = connect("disabled");

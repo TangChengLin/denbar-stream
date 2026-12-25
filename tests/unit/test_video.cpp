@@ -260,6 +260,47 @@ struct EncoderProbeResultsTest: testing::Test {
   }
 };
 
+TEST_F(EncoderProbeResultsTest, ManagedSdrProbeClearsExtendedFormatsWithoutChangingBaseResults) {
+  video::encoder_t encoder {"test"sv, {}, {}, {}, {}, 0};
+  for (auto *codec : {&encoder.h264, &encoder.hevc, &encoder.av1}) {
+    codec->capabilities.set();
+  }
+  encoder.hevc[video::encoder_t::REF_FRAMES_RESTRICT] = false;
+  encoder.av1[video::encoder_t::PASSED] = false;
+
+  EXPECT_FALSE(video::prepare_extended_color_probes(encoder, true));
+  for (const auto *codec : {&encoder.h264, &encoder.hevc, &encoder.av1}) {
+    EXPECT_FALSE((*codec)[video::encoder_t::YUV444]);
+    EXPECT_FALSE((*codec)[video::encoder_t::DYNAMIC_RANGE]);
+    EXPECT_FALSE((*codec)[video::encoder_t::DYNAMIC_RANGE_YUV444]);
+    EXPECT_TRUE((*codec)[video::encoder_t::VUI_PARAMETERS]);
+  }
+  EXPECT_TRUE(encoder.h264[video::encoder_t::PASSED]);
+  EXPECT_TRUE(encoder.h264[video::encoder_t::REF_FRAMES_RESTRICT]);
+  EXPECT_TRUE(encoder.hevc[video::encoder_t::PASSED]);
+  EXPECT_FALSE(encoder.hevc[video::encoder_t::REF_FRAMES_RESTRICT]);
+  EXPECT_FALSE(encoder.av1[video::encoder_t::PASSED]);
+
+  video::record_encoder_probe_results(encoder);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_FALSE(video::last_encoder_probe_supported_yuv444_for_codec[i]);
+    EXPECT_FALSE(video::last_encoder_probe_supported_dynamic_range_for_codec[i]);
+    EXPECT_FALSE(video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[i]);
+  }
+}
+
+TEST_F(EncoderProbeResultsTest, UnmanagedEncoderStillProbesExtendedFormats) {
+  video::encoder_t encoder {"test"sv, {}, {}, {}, {}, 0};
+  encoder.h264[video::encoder_t::YUV444] = true;
+  encoder.hevc[video::encoder_t::DYNAMIC_RANGE] = true;
+  encoder.av1[video::encoder_t::DYNAMIC_RANGE_YUV444] = true;
+
+  EXPECT_TRUE(video::prepare_extended_color_probes(encoder, false));
+  EXPECT_TRUE(encoder.h264[video::encoder_t::YUV444]);
+  EXPECT_TRUE(encoder.hevc[video::encoder_t::DYNAMIC_RANGE]);
+  EXPECT_TRUE(encoder.av1[video::encoder_t::DYNAMIC_RANGE_YUV444]);
+}
+
 TEST_F(EncoderProbeResultsTest, FailedCodecProbeDoesNotPublishCapabilities) {
   video::encoder_t encoder {"test"sv, {}, {}, {}, {}, 0};
   for (auto *codec : {&encoder.h264, &encoder.hevc, &encoder.av1}) {

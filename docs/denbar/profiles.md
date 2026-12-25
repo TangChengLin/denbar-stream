@@ -46,7 +46,14 @@ The client must request an enabled codec, width, height and frame rate exactly;
 its bitrate must be positive and within that tuple's limit. Bounds are even
 dimensions from 320x240 through 3840x2160, 1–560fps and 1–200,000Kbps. These are
 validation bounds, not hardware performance claims. H.264 is a compatibility
-codec; HEVC Main, 8-bit, 4:2:0 and SDR is the common phase-one candidate.
+codec. HEVC Main, 8-bit, 4:2:0 and SDR is the common phase-one candidate.
+
+An active phase-one profile accepts SDR 4:2:0 only. At startup and on each
+launch the host still checks the current output, encoder and SDR keyframes
+for the base codecs. It skips the optional HDR and 4:4:4 checks and clears
+those capability flags before advertising formats. The actual negotiated
+stream and the hardware identity still require separate runtime validation.
+Unmanaged sessions retain the full set of probes.
 
 Every new mode starts as `Experimental`. A controlled test may explicitly set
 `allowExperimental: true`; neither startup nor playback promotes it to

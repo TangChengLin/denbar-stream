@@ -721,6 +721,14 @@ namespace video {
   void record_encoder_probe_results(const encoder_t &encoder);
 
   /**
+   * @brief Decide whether to test optional HDR and 4:4:4 formats after SDR validation.
+   * @param encoder Candidate with fresh base codec results and provisional format flags.
+   * @param sdr_420_only True when the active policy permits only SDR 4:2:0.
+   * @return True to run the extended checks, or false after clearing unsupported format flags.
+   */
+  bool prepare_extended_color_probes(encoder_t &encoder, bool sdr_420_only);
+
+  /**
    * @brief Capture and encode video for a streaming session.
    *
    * @param mail Session mail bus.

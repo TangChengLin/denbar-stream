@@ -3170,12 +3170,27 @@ namespace video {
     return flag;
   }
 
+  bool prepare_extended_color_probes(encoder_t &encoder, bool sdr_420_only) {
+    if (!sdr_420_only) {
+      return true;
+    }
+
+    // The base probe seeds every capability bit. Do not advertise untested formats.
+    for (auto *codec : {&encoder.h264, &encoder.hevc, &encoder.av1}) {
+      (*codec)[encoder_t::YUV444] = false;
+      (*codec)[encoder_t::DYNAMIC_RANGE] = false;
+      (*codec)[encoder_t::DYNAMIC_RANGE_YUV444] = false;
+    }
+    return false;
+  }
+
   /**
    * @brief Validate encoder before it is used.
    */
   bool validate_encoder(encoder_t &encoder, bool expect_failure) {
     const auto output_name {display_device::map_output_name(config::video.output_name)};
-    if (denbar::active_profile() && !config::video.output_name.empty() && output_name.empty()) {
+    const auto profile = denbar::active_profile();
+    if (profile && !config::video.output_name.empty() && output_name.empty()) {
       return false;
     }
     std::shared_ptr<platf::display_t> disp;
@@ -3285,8 +3300,8 @@ namespace video {
       encoder.av1.capabilities.reset();
     }
 
-    // Test HDR and YUV444 support
-    {
+    // Managed ANNOUNCE accepts only SDR 4:2:0. Keep fresh device and base IDR checks above.
+    if (prepare_extended_color_probes(encoder, profile != nullptr)) {
       auto test_yuv444 = [&](auto &flag_map, auto video_format) {
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 1, video_format, 0, 1, 0};
 
